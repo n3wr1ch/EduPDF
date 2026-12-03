@@ -533,7 +533,7 @@
         display: flex;
         flex-wrap: wrap;
         gap: 6px;
-        margin-top: 12px;
+        margin-top: 10px;
       }
 
       .keep-tag {
@@ -555,10 +555,391 @@
       }
 
       .showcase-note {
-        margin: 12px 0 0;
-        font-size: 0.74rem;
+        margin: 10px 0 0;
+        font-size: 0.73rem;
         color: var(--subtle);
         word-break: keep-all;
+      }
+
+      /* 3-state Live Mini-App Simulator */
+      .pass-pill.is-running {
+        color: var(--primary-dark);
+        background: var(--primary-soft);
+        border-color: var(--primary-line);
+      }
+
+      .pass-pill.is-ready {
+        color: var(--muted);
+        background: var(--surface-muted);
+        border-color: var(--line);
+      }
+
+      .sim-stage {
+        min-height: 368px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+      }
+
+      .sim-panel[hidden] {
+        display: none;
+      }
+
+      /* Before / After Split Comparison Viewport */
+      .ba-stage {
+        --pos: 52%;
+        position: relative;
+        height: 152px;
+        border-radius: var(--radius-lg);
+        border: 1px solid var(--line);
+        background: #f8fafc;
+        overflow: hidden;
+        margin-bottom: 12px;
+        user-select: none;
+      }
+
+      .ba-stage:has(.ba-range:focus-visible) {
+        outline: 2px solid var(--primary);
+        outline-offset: 2px;
+      }
+
+      .ba-layer {
+        position: absolute;
+        inset: 0;
+        padding: 34px 14px 12px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        pointer-events: none;
+      }
+
+      .ba-after {
+        background: #ffffff;
+      }
+
+      .ba-before {
+        background: #f1f3f7;
+        clip-path: inset(0 calc(100% - var(--pos)) 0 0);
+        z-index: 2;
+      }
+
+      .ba-chip {
+        position: absolute;
+        top: 9px;
+        z-index: 3;
+        font-size: 0.68rem;
+        font-weight: 700;
+        padding: 3px 8px;
+        border-radius: 999px;
+        pointer-events: none;
+        white-space: nowrap;
+      }
+
+      .ba-chip-before {
+        left: 10px;
+        color: var(--muted);
+        background: rgba(255, 255, 255, 0.92);
+        border: 1px solid var(--line-strong);
+      }
+
+      .ba-chip-after {
+        right: 10px;
+        color: var(--emerald);
+        background: var(--emerald-bg);
+        border: 1px solid var(--emerald-line);
+      }
+
+      .ba-divider {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        left: var(--pos);
+        width: 2px;
+        background: var(--primary);
+        transform: translateX(-50%);
+        pointer-events: none;
+        z-index: 4;
+        box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.7);
+      }
+
+      .ba-knob {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        width: 30px;
+        height: 30px;
+        border-radius: 999px;
+        background: var(--surface);
+        border: 2px solid var(--primary);
+        color: var(--primary);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 0.76rem;
+        font-weight: 800;
+        letter-spacing: -1px;
+        box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16);
+      }
+
+      .ba-range {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        opacity: 0;
+        cursor: ew-resize;
+        z-index: 5;
+      }
+
+      .ba-hint {
+        position: absolute;
+        bottom: 7px;
+        right: 10px;
+        z-index: 3;
+        font-size: 0.66rem;
+        font-weight: 600;
+        color: var(--subtle);
+        background: rgba(255, 255, 255, 0.85);
+        padding: 2px 7px;
+        border-radius: 999px;
+        border: 1px solid var(--line);
+        pointer-events: none;
+      }
+
+      .sim-actions {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 8px;
+        margin-top: 12px;
+      }
+
+      .btn-sim {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        padding: 10px 16px;
+        border-radius: 11px;
+        border: 0;
+        background: var(--primary);
+        color: #ffffff;
+        font-size: 0.84rem;
+        font-weight: 700;
+        cursor: pointer;
+        box-shadow: 0 10px 20px -10px rgba(79, 70, 229, 0.6);
+        transition: transform 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+      }
+
+      .btn-sim:hover {
+        background: var(--primary-dark);
+        transform: translateY(-1px);
+      }
+
+      .btn-sim:active {
+        transform: scale(0.98);
+      }
+
+      .btn-sim-ghost {
+        border: 1px solid var(--line);
+        background: var(--surface);
+        color: var(--muted);
+        border-radius: 11px;
+        padding: 10px 13px;
+        font-size: 0.78rem;
+        font-weight: 600;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+      }
+
+      .btn-sim-ghost:hover {
+        background: var(--bg);
+        border-color: var(--line-strong);
+        color: var(--ink);
+      }
+
+      /* Running State */
+      .run-card {
+        background: var(--bg);
+        border: 1px solid var(--line);
+        border-radius: var(--radius-lg);
+        padding: 20px 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .run-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .run-status-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 0.85rem;
+        font-weight: 700;
+        color: var(--ink);
+      }
+
+      .run-spinner {
+        width: 14px;
+        height: 14px;
+        border-radius: 999px;
+        border: 2px solid var(--primary-line);
+        border-top-color: var(--primary);
+        animation: spin 0.7s linear infinite;
+        flex-shrink: 0;
+      }
+
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
+      .run-pct {
+        font-size: 0.92rem;
+        font-weight: 800;
+        color: var(--primary);
+      }
+
+      .run-live-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: var(--radius-md);
+        padding: 12px 14px;
+        gap: 10px;
+      }
+
+      .run-size-orig {
+        font-size: 0.86rem;
+        font-weight: 700;
+        color: var(--subtle);
+      }
+
+      .run-size-live {
+        font-size: 1.32rem;
+        font-weight: 800;
+        color: var(--primary);
+      }
+
+      .run-bar-rail {
+        height: 10px;
+        border-radius: 999px;
+        background: #e2e8f0;
+        overflow: hidden;
+      }
+
+      .run-bar-fill {
+        height: 100%;
+        width: 0%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, var(--primary) 0%, #6366f1 100%);
+      }
+
+      .run-steps {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: grid;
+        gap: 8px;
+      }
+
+      .run-step {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 0.8rem;
+        font-weight: 600;
+        color: var(--subtle);
+        padding: 7px 10px;
+        border-radius: 9px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+      }
+
+      .run-step.is-active {
+        color: var(--primary-dark);
+        background: var(--primary-soft);
+        border-color: var(--primary-line);
+      }
+
+      .run-step.is-done {
+        color: var(--emerald);
+        background: var(--emerald-bg);
+        border-color: var(--emerald-line);
+      }
+
+      .run-step-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: currentColor;
+        flex-shrink: 0;
+      }
+
+      /* Ready / Queue State */
+      .ready-card {
+        border: 1.5px dashed var(--primary-line);
+        background: linear-gradient(180deg, #f8faff 0%, #ffffff 100%);
+        border-radius: var(--radius-lg);
+        padding: 26px 18px;
+        text-align: center;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        min-height: 280px;
+      }
+
+      .ready-icon {
+        width: 46px;
+        height: 46px;
+        border-radius: 14px;
+        background: var(--primary-soft);
+        border: 1px solid var(--primary-line);
+        color: var(--primary);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .ready-title {
+        margin: 0;
+        font-size: 0.98rem;
+        font-weight: 800;
+        color: var(--ink);
+      }
+
+      .ready-meta {
+        margin: 0;
+        font-size: 0.82rem;
+        color: var(--muted);
+        word-break: keep-all;
+      }
+
+      .ready-queue-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        padding: 5px 12px;
+        font-size: 0.76rem;
+        font-weight: 700;
+        color: var(--ink);
       }
 
       /* Sections */
@@ -1003,8 +1384,12 @@
         .segmented-thumb,
         .bar-fill,
         .btn-primary,
-        .nav-cta {
+        .nav-cta,
+        .btn-sim {
           transition: none;
+        }
+        .run-spinner {
+          animation: none;
         }
       }
 
@@ -1058,6 +1443,9 @@
         .btn-secondary {
           width: 100%;
         }
+        .sim-actions {
+          grid-template-columns: 1fr;
+        }
       }
     </style>
   </head>
@@ -1102,7 +1490,7 @@
             <span class="accent">드래그 한 번</span>으로 선명하게.
           </h1>
           <p class="hero-lead">
-            한글(HWP) 대용량 PDF부터 빨간 직인 스캔, 사진 병합 문서까지.
+            한글(HWP)에서 PDF로 저장한 문서부터 빨간 직인 스캔, 사진 병합 PDF까지.
             외부 서버 전송 없이 내 PC 안에서 글자와 직인을 선명하게 지키며 목표 용량 아래로 자동 최적화합니다.
           </p>
           <div class="hero-actions">
@@ -1132,7 +1520,7 @@
           </div>
         </div>
 
-        <aside class="app-frame" aria-label="에듀PDF 압축 모드 및 문서 유형별 예시">
+        <aside class="app-frame" id="app-simulator" data-state="done" aria-label="에듀PDF 실시간 압축 체험 시뮬레이터">
           <div class="app-head">
             <div class="app-brand">
               <img src="appicon.png" alt="에듀PDF 앱 아이콘" />
@@ -1149,53 +1537,129 @@
           </div>
 
           <div class="scenario-tabs" role="tablist" aria-label="문서 유형 예시">
-            <button type="button" class="scenario-tab" role="tab" aria-selected="true" data-scenario="hwp">한글(HWP) 공문</button>
+            <button type="button" class="scenario-tab" role="tab" aria-selected="true" data-scenario="hwp">한글 저장 PDF</button>
             <button type="button" class="scenario-tab" role="tab" aria-selected="false" data-scenario="scan">직인·흑백 스캔</button>
-            <button type="button" class="scenario-tab" role="tab" aria-selected="false" data-scenario="mixed">혼합 대용량 문서</button>
+            <button type="button" class="scenario-tab" role="tab" aria-selected="false" data-scenario="mixed">혼합 대용량 PDF</button>
           </div>
 
           <div class="doc-row">
-            <span class="doc-name" id="sc-title">공모전 신청서 (10쪽)</span>
+            <span class="doc-name" id="sc-title">공모전_신청서_한글저장.pdf (10쪽)</span>
             <span class="pass-pill num" id="sc-badge">10MB 미만 통과</span>
           </div>
 
-          <div class="metric-box">
-            <div>
-              <div class="metric-label">원본 용량</div>
-              <div class="metric-val-orig num" id="sc-orig">63.3 MB</div>
-            </div>
-            <div>
-              <span class="saving-pill num" id="sc-saving">-88% 절감</span>
-            </div>
-            <div>
-              <div class="metric-label">최적화 용량</div>
-              <div class="metric-val-new num" id="sc-comp">7.3 MB</div>
-            </div>
-          </div>
+          <div class="sim-stage">
+            <!-- Completed View (Default) -->
+            <div class="sim-panel" id="panel-done">
+              <div class="ba-stage" id="ba-stage">
+                <span class="ba-chip ba-chip-before num" id="ba-label-before">원본 63.3 MB</span>
+                <span class="ba-chip ba-chip-after num" id="ba-label-after">최적화 7.3 MB</span>
+                <div class="ba-layer ba-before" id="ba-before-art" aria-hidden="true"></div>
+                <div class="ba-layer ba-after" id="ba-after-art" aria-hidden="true"></div>
+                <div class="ba-divider" aria-hidden="true"><span class="ba-knob">‹ ›</span></div>
+                <span class="ba-hint" aria-hidden="true">좌우 드래그 비교</span>
+                <input
+                  type="range"
+                  class="ba-range"
+                  id="ba-slider"
+                  min="12"
+                  max="88"
+                  value="52"
+                  aria-label="최적화 전후 품질 비교 슬라이더"
+                />
+              </div>
 
-          <div class="ratio-track">
-            <div class="ratio-head">
-              <span class="ratio-engine" id="sc-engine">jpegli + 이중 필터 직접 처리</span>
-              <span class="ratio-target num" id="sc-ratio-label">원본 대비 11.5% 크기</span>
-            </div>
-            <div class="bar-rail" aria-hidden="true">
-              <div class="bar-fill" id="sc-bar"></div>
-            </div>
-            <div class="keep-tags" id="sc-tags">
-              <span class="keep-tag">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                가로줄 없음
-              </span>
-              <span class="keep-tag">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                원본 텍스트 유지
-              </span>
-            </div>
-          </div>
+              <div class="metric-box">
+                <div>
+                  <div class="metric-label">원본 용량</div>
+                  <div class="metric-val-orig num" id="sc-orig">63.3 MB</div>
+                </div>
+                <div>
+                  <span class="saving-pill num" id="sc-saving">-88% 절감</span>
+                </div>
+                <div>
+                  <div class="metric-label">최적화 용량</div>
+                  <div class="metric-val-new num" id="sc-comp">7.3 MB</div>
+                </div>
+              </div>
 
-          <p class="showcase-note" id="sc-note">
-            * 한글(HWP) 63.3 MB → 7.3 MB 수치는 830개 이미지를 포함한 실제 HWP 내보내기 PDF 실측 결과입니다.
-          </p>
+              <div class="ratio-track">
+                <div class="ratio-head">
+                  <span class="ratio-engine" id="sc-engine">jpegli + 이중 필터 직접 처리</span>
+                  <span class="ratio-target num" id="sc-ratio-label">원본 대비 11.5% 크기</span>
+                </div>
+                <div class="bar-rail" aria-hidden="true">
+                  <div class="bar-fill" id="sc-bar"></div>
+                </div>
+                <div class="keep-tags" id="sc-tags">
+                  <span class="keep-tag">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
+                    가로줄 없음
+                  </span>
+                  <span class="keep-tag">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
+                    원본 텍스트 유지
+                  </span>
+                </div>
+              </div>
+
+              <div class="sim-actions">
+                <button type="button" class="btn-sim" id="btn-simulate">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" /></svg>
+                  압축 과정 실시간 체험
+                </button>
+                <button type="button" class="btn-sim-ghost" id="btn-reset-ready">대기 상태 보기</button>
+              </div>
+            </div>
+
+            <!-- Running Live Compression View -->
+            <div class="sim-panel" id="panel-running" hidden aria-live="polite">
+              <div class="run-card">
+                <div class="run-top">
+                  <span class="run-status-wrap">
+                    <span class="run-spinner" aria-hidden="true"></span>
+                    <span id="run-status-label">엔진 분석 중…</span>
+                  </span>
+                  <span class="run-pct num" id="run-pct">0%</span>
+                </div>
+
+                <div class="run-live-row">
+                  <span class="run-size-orig num" id="run-size-orig">원본 63.3 MB</span>
+                  <span class="run-size-live num" id="run-size-live">63.3 MB</span>
+                </div>
+
+                <div class="run-bar-rail" aria-hidden="true">
+                  <div class="run-bar-fill" id="run-progress-bar"></div>
+                </div>
+
+                <ul class="run-steps" id="run-steps"></ul>
+              </div>
+            </div>
+
+            <!-- Ready / Queue View -->
+            <div class="sim-panel" id="panel-ready" hidden>
+              <div class="ready-card">
+                <div class="ready-icon" aria-hidden="true">
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                    <polyline points="14 2 14 8 20 8" />
+                    <line x1="12" y1="18" x2="12" y2="12" />
+                    <line x1="9" y1="15" x2="15" y2="15" />
+                  </svg>
+                </div>
+                <div class="ready-queue-pill num" id="ready-file-pill">PDF 1개 대기 · 63.3 MB</div>
+                <h3 class="ready-title" id="ready-title">지금 바로 용량 최적화를 시작해 보세요</h3>
+                <p class="ready-meta" id="ready-meta">선택한 기준(9.5 MiB 이하)에 맞춰 화질을 유지하며 자동으로 줄입니다.</p>
+                <button type="button" class="btn-sim" id="btn-start-compress">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" /></svg>
+                  지금 바로 압축 체험하기
+                </button>
+              </div>
+            </div>
+
+            <p class="showcase-note" id="sc-note">
+              * 한글(HWP)에서 PDF로 저장한 63.3 MB 문서를 7.3 MB로 줄인 결과는 830개 이미지를 포함한 실제 실측치입니다.
+            </p>
+          </div>
         </aside>
       </section>
 
@@ -1203,7 +1667,7 @@
         <div class="section-head">
           <span class="section-kicker">3-STAGE COMPRESSION ENGINE</span>
           <h2>용량은 대폭 줄이고, 글자와 직인은 더 선명하게</h2>
-          <p>문서의 성격을 자동으로 판별해 흑백 공문, 직인 스캔, 컬러 사진, 한글(HWP) 문서를 각각 최적의 방식으로 처리합니다.</p>
+          <p>문서의 성격을 자동으로 판별해 흑백 공문 PDF, 직인 스캔, 컬러 사진, 한글 저장 PDF를 각각 최적의 방식으로 처리합니다.</p>
         </div>
 
         <div class="bento">
@@ -1312,14 +1776,14 @@
 
           <article class="panel">
             <span class="panel-tag">국내 행정 문서 호환</span>
-            <h3>한글(HWP) 가로줄과 교육청 PDF 색 반전을 막았습니다</h3>
+            <h3>한글 저장 PDF 가로줄과 교육청 PDF 색 반전을 막았습니다</h3>
             <p>
-              한글(HWP)과 교육부·교육청 인쇄용 PDF에서 흔히 생기는 이미지 깨짐과 색상 반전을 엔진 단계에서 직접 해결했습니다.
+              한글(HWP)에서 PDF로 저장할 때와 교육부·교육청 인쇄용 PDF에서 흔히 생기는 이미지 깨짐과 색상 반전을 엔진 단계에서 직접 해결했습니다.
             </p>
             <ul class="compat-list">
               <li>
                 <svg class="compat-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                <span><strong>HWP 분할 스트립 무링잉 처리</strong> — <code>/Subtype /Image</code> 생략 구조와 <code>[FlateDecode /DCTDecode]</code> 이중 필터를 직접 디코딩해 가로 흰 줄이 생기지 않습니다.</span>
+                <span><strong>한글 저장 PDF 분할 스트립 무링잉 처리</strong> — <code>/Subtype /Image</code> 생략 구조와 <code>[FlateDecode /DCTDecode]</code> 이중 필터를 직접 디코딩해 가로 흰 줄이 생기지 않습니다.</span>
               </li>
               <li>
                 <svg class="compat-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
@@ -1439,9 +1903,10 @@
           </details>
 
           <details class="faq">
-            <summary>한글(HWP) 사진 가로줄이나 교육청 PDF 색 반전 문제가 생기지 않나요?</summary>
+            <summary>한글(HWP) 파일도 바로 줄일 수 있나요? 저장된 PDF의 가로줄 문제는 괜찮나요?</summary>
             <p>
-              네. 1차 패스에서는 리사이징 없이 원본 픽셀을 유지하며, HWP의 분할 스트립 이미지와 <code>[FlateDecode /DCTDecode]</code> 이중 필터를 순수 Go 엔진이 직접 디코딩해 무링잉 보간으로 처리합니다. Adobe CMYK/YCCK 색 반전과 투명 마스크도 안전하게 보정·보존합니다.
+              에듀PDF는 <code>.hwp</code> 원본 파일 직접 변환이 아니라, <strong>한글(HWP)에서 PDF로 저장한 파일</strong>과 이미지를 입력받아 최적화합니다.
+              1차 패스에서는 리사이징 없이 원본 픽셀을 유지하며, 한글 저장 PDF의 분할 스트립 이미지와 <code>[FlateDecode /DCTDecode]</code> 이중 필터를 순수 Go 엔진이 직접 디코딩해 무링잉 보간으로 처리하므로 가로 흰 줄이 생기지 않습니다. Adobe CMYK/YCCK 색 반전과 투명 마스크도 안전하게 보정·보존합니다.
             </p>
           </details>
 
@@ -1530,86 +1995,244 @@
         var SCENARIOS = {
           general: {
             targetDesc: "일반 에듀파인 첨부 기준 (9.5 MiB 이하)",
+            readyMeta: "일반 에듀파인 기준(9.5 MiB 이하)에 맞춰 화질을 유지하며 자동 최적화합니다.",
             passBadge: "10MB 미만 통과",
             items: {
               hwp: {
-                title: "공모전 신청서 (10쪽)",
+                title: "공모전_신청서_한글저장.pdf (10쪽)",
+                origMb: 63.3,
+                compMb: 7.3,
                 orig: "63.3 MB",
                 comp: "7.3 MB",
                 saving: "-88% 절감",
                 ratio: "11.5%",
                 engine: "jpegli + 이중 필터 직접 처리",
                 tags: ["가로줄 없음", "원본 텍스트 유지"],
-                note: "* 한글(HWP) 63.3 MB → 7.3 MB 수치는 830개 이미지를 포함한 실제 HWP 내보내기 PDF 실측 결과입니다."
+                steps: [
+                  "분할 스트립 · 이중 필터 이미지 디코딩",
+                  "CTM 실표시 DPI 분석 및 무링잉 리샘플",
+                  "jpegli 이진 탐색 (9.5 MiB 안전선 맞춤)"
+                ],
+                note: "* 한글(HWP)에서 PDF로 저장한 63.3 MB 문서를 7.3 MB로 줄인 결과는 830개 이미지를 포함한 실제 실측치입니다."
               },
               scan: {
-                title: "학교 회계 결재 스캔 (300 DPI)",
+                title: "학교_회계_결재스캔_300dpi.pdf (4쪽)",
+                origMb: 18.4,
+                compMb: 1.9,
                 orig: "18.4 MB",
                 comp: "1.9 MB",
                 saving: "-90% 절감",
                 ratio: "10.3%",
                 engine: "Sauvola CCITT G4 + 경량 MRC",
                 tags: ["빨간 직인·형광펜 보존", "300 DPI 글자 선명도"],
+                steps: [
+                  "흑백 글자 · 빨간 직인 · 형광펜 영역 판별",
+                  "1비트 Sauvola G4 전경 + jpegli 배경 분리",
+                  "9.5 MiB 안전선 내 최적 화질 확정"
+                ],
                 note: "* 스캔·직인 예시는 3단계 Sauvola CCITT G4 및 경량 MRC 분리 엔진의 대표 처리 동작을 설명합니다."
               },
               mixed: {
-                title: "보고서 + 첨부 사진 (12쪽)",
+                title: "행사_결과보고서_사진첨부.pdf (12쪽)",
+                origMb: 25.5,
+                compMb: 4.2,
                 orig: "25.5 MB",
                 comp: "4.2 MB",
                 saving: "-84% 절감",
                 ratio: "16.5%",
                 engine: "페이지 선별 래스터 폴백 (무거운 1쪽만 변환)",
                 tags: ["나머지 11쪽 검색·복사 유지", "원본 비율 보존"],
-                note: "* 혼합 대용량 문서는 용량 비중이 큰 페이지만 교체해 나머지 텍스트 페이지의 검색·벡터 선명도를 유지합니다."
+                steps: [
+                  "12쪽 전체 이미지 네이티브 jpegli 최적화",
+                  "페이지별 기여 용량 분석 → 12쪽만 선별",
+                  "1~11쪽 텍스트·벡터 유지 + 12쪽 정밀 교체"
+                ],
+                note: "* 혼합 대용량 PDF는 용량 비중이 큰 페이지만 교체해 나머지 텍스트 페이지의 검색·벡터 선명도를 유지합니다."
               }
             }
           },
           poomui: {
             targetDesc: "품의 첨부 기준 (4.75 MiB 이하)",
+            readyMeta: "품의 첨부 기준(4.75 MiB 이하)에 맞춰 추가 패스로 빈틈없이 최적화합니다.",
             passBadge: "5MB 미만 통과",
             items: {
               hwp: {
-                title: "공모전 신청서 (10쪽)",
+                title: "공모전_신청서_한글저장.pdf (10쪽)",
+                origMb: 63.3,
+                compMb: 4.6,
                 orig: "63.3 MB",
                 comp: "4.6 MB",
                 saving: "-93% 절감",
                 ratio: "7.3%",
                 engine: "jpegli + 이중 필터 직접 처리",
                 tags: ["가로줄 없음", "원본 텍스트 유지"],
+                steps: [
+                  "분할 스트립 · 이중 필터 이미지 디코딩",
+                  "품의용 추가 DPI · 화질 이진 탐색 실행",
+                  "4.75 MiB 안전선 이하 무손상 저장 완료"
+                ],
                 note: "* 품의용 5MB 모드에서는 4.75 MiB 안전선에 맞춰 추가 패스와 적응형 이진 탐색으로 자동 최적화합니다."
               },
               scan: {
-                title: "학교 회계 결재 스캔 (300 DPI)",
+                title: "학교_회계_결재스캔_300dpi.pdf (4쪽)",
+                origMb: 18.4,
+                compMb: 1.9,
                 orig: "18.4 MB",
                 comp: "1.9 MB",
                 saving: "-90% 절감",
                 ratio: "10.3%",
                 engine: "Sauvola CCITT G4 + 경량 MRC",
                 tags: ["빨간 직인·형광펜 보존", "300 DPI 글자 선명도"],
+                steps: [
+                  "흑백 글자 · 빨간 직인 · 형광펜 영역 판별",
+                  "1비트 Sauvola G4 전경 + jpegli 배경 분리",
+                  "4.75 MiB 안전선 여유 있게 통과"
+                ],
                 note: "* 스캔·직인 예시는 3단계 Sauvola CCITT G4 및 경량 MRC 분리 엔진으로 5MB 이하까지 여유 있게 줄입니다."
               },
               mixed: {
-                title: "보고서 + 첨부 사진 (12쪽)",
+                title: "행사_결과보고서_사진첨부.pdf (12쪽)",
+                origMb: 25.5,
+                compMb: 3.4,
                 orig: "25.5 MB",
                 comp: "3.4 MB",
                 saving: "-87% 절감",
                 ratio: "13.3%",
                 engine: "페이지 선별 래스터 폴백 (무거운 1쪽만 변환)",
                 tags: ["나머지 11쪽 검색·복사 유지", "원본 비율 보존"],
+                steps: [
+                  "네이티브 jpegli 후 5MB 초과분 페이지 분석",
+                  "용량 비중 1위(12쪽)만 선별 래스터 교체",
+                  "1~11쪽 검색·복사 그대로 3.4 MB 확정"
+                ],
                 note: "* 선별 교체 후에도 5MB를 초과하는 경우에만 전체 페이지 래스터 폴백으로 자동 전환됩니다."
               }
             }
           }
         };
 
+        var PREVIEW_ART = {
+          hwp: {
+            before:
+              '<svg width="320" height="96" viewBox="0 0 320 96" fill="none">' +
+              '<rect x="6" y="4" width="308" height="88" rx="10" fill="#ffffff" stroke="#cbd5e1"/>' +
+              '<rect x="20" y="16" width="128" height="10" rx="3" fill="#94a3b8"/>' +
+              '<rect x="20" y="34" width="108" height="6" rx="2" fill="#cbd5e1"/>' +
+              '<rect x="20" y="46" width="118" height="6" rx="2" fill="#cbd5e1"/>' +
+              '<rect x="20" y="58" width="90" height="6" rx="2" fill="#cbd5e1"/>' +
+              '<rect x="164" y="14" width="136" height="66" rx="7" fill="#cbd5e1"/>' +
+              '<line x1="164" y1="30" x2="300" y2="30" stroke="#ffffff" stroke-width="2" stroke-dasharray="4 3"/>' +
+              '<line x1="164" y1="48" x2="300" y2="48" stroke="#ffffff" stroke-width="2" stroke-dasharray="4 3"/>' +
+              '<line x1="164" y1="65" x2="300" y2="65" stroke="#ffffff" stroke-width="2" stroke-dasharray="4 3"/>' +
+              '<text x="232" y="43" text-anchor="middle" font-size="10" font-weight="700" fill="#475569">분할 스트립 과대 용량</text>' +
+              '</svg>',
+            after:
+              '<svg width="320" height="96" viewBox="0 0 320 96" fill="none">' +
+              '<rect x="6" y="4" width="308" height="88" rx="10" fill="#ffffff" stroke="#c7d2fe"/>' +
+              '<rect x="20" y="16" width="128" height="10" rx="3" fill="#0f172a"/>' +
+              '<rect x="20" y="34" width="108" height="6" rx="2" fill="#475569"/>' +
+              '<rect x="20" y="46" width="118" height="6" rx="2" fill="#475569"/>' +
+              '<rect x="20" y="58" width="90" height="6" rx="2" fill="#475569"/>' +
+              '<rect x="164" y="14" width="136" height="66" rx="7" fill="#e0e7ff" stroke="#818cf8"/>' +
+              '<circle cx="188" cy="38" r="8" fill="#6366f1"/>' +
+              '<path d="M170 73 L204 47 L230 63 L252 48 L292 73 Z" fill="#4f46e5" opacity="0.88"/>' +
+              '<rect x="199" y="20" width="94" height="17" rx="8.5" fill="#ffffff" stroke="#c7d2fe"/>' +
+              '<text x="246" y="31.5" text-anchor="middle" font-size="9" font-weight="800" fill="#312e81">무링잉 · 가로줄 0</text>' +
+              '</svg>'
+          },
+          scan: {
+            before:
+              '<svg width="320" height="96" viewBox="0 0 320 96" fill="none">' +
+              '<rect x="6" y="4" width="308" height="88" rx="10" fill="#ebe8df" stroke="#cbd5e1"/>' +
+              '<rect x="22" y="36" width="112" height="12" rx="3" fill="#ece099"/>' +
+              '<line x1="22" y1="20" x2="188" y2="20" stroke="#64748b" stroke-width="4" stroke-linecap="round"/>' +
+              '<line x1="22" y1="42" x2="170" y2="42" stroke="#64748b" stroke-width="3.5" stroke-linecap="round"/>' +
+              '<line x1="22" y1="58" x2="152" y2="58" stroke="#64748b" stroke-width="3.5" stroke-linecap="round"/>' +
+              '<line x1="22" y1="73" x2="132" y2="73" stroke="#94a3b8" stroke-width="3" stroke-linecap="round"/>' +
+              '<circle cx="256" cy="50" r="21" stroke="#e18b8b" stroke-width="2.5" fill="#f5e3e3"/>' +
+              '<text x="256" y="54" text-anchor="middle" font-size="10" font-weight="700" fill="#b96363">배경 잡음</text>' +
+              '</svg>',
+            after:
+              '<svg width="320" height="96" viewBox="0 0 320 96" fill="none">' +
+              '<rect x="6" y="4" width="308" height="88" rx="10" fill="#ffffff" stroke="#c7d2fe"/>' +
+              '<rect x="22" y="35" width="112" height="13" rx="3" fill="#fef08a"/>' +
+              '<line x1="22" y1="20" x2="188" y2="20" stroke="#0f172a" stroke-width="4" stroke-linecap="round"/>' +
+              '<line x1="22" y1="42" x2="170" y2="42" stroke="#0f172a" stroke-width="3.5" stroke-linecap="round"/>' +
+              '<line x1="22" y1="58" x2="152" y2="58" stroke="#0f172a" stroke-width="3.5" stroke-linecap="round"/>' +
+              '<line x1="22" y1="73" x2="132" y2="73" stroke="#0f172a" stroke-width="3" stroke-linecap="round"/>' +
+              '<circle cx="256" cy="50" r="21" stroke="#dc2626" stroke-width="3" fill="#fef2f2"/>' +
+              '<text x="256" y="54" text-anchor="middle" font-size="10.5" font-weight="800" fill="#dc2626">직인 선명</text>' +
+              '</svg>'
+          },
+          mixed: {
+            before:
+              '<svg width="320" height="96" viewBox="0 0 320 96" fill="none">' +
+              '<rect x="6" y="4" width="308" height="88" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>' +
+              '<rect x="18" y="18" width="62" height="60" rx="8" fill="#ffffff" stroke="#cbd5e1"/>' +
+              '<rect x="90" y="18" width="62" height="60" rx="8" fill="#ffffff" stroke="#cbd5e1"/>' +
+              '<rect x="162" y="18" width="62" height="60" rx="8" fill="#ffffff" stroke="#cbd5e1"/>' +
+              '<rect x="234" y="18" width="68" height="60" rx="8" fill="#fef2f2" stroke="#fca5a5"/>' +
+              '<text x="49" y="47" text-anchor="middle" font-size="10" font-weight="700" fill="#475569">1쪽</text>' +
+              '<text x="121" y="47" text-anchor="middle" font-size="10" font-weight="700" fill="#475569">2쪽</text>' +
+              '<text x="193" y="47" text-anchor="middle" font-size="10" font-weight="700" fill="#475569">…11쪽</text>' +
+              '<text x="268" y="44" text-anchor="middle" font-size="10" font-weight="800" fill="#dc2626">12쪽</text>' +
+              '<text x="268" y="59" text-anchor="middle" font-size="9" font-weight="700" fill="#dc2626">초과 원인</text>' +
+              '</svg>',
+            after:
+              '<svg width="320" height="96" viewBox="0 0 320 96" fill="none">' +
+              '<rect x="6" y="4" width="308" height="88" rx="10" fill="#ffffff" stroke="#c7d2fe"/>' +
+              '<rect x="18" y="18" width="62" height="60" rx="8" fill="#eef2ff" stroke="#818cf8"/>' +
+              '<rect x="90" y="18" width="62" height="60" rx="8" fill="#eef2ff" stroke="#818cf8"/>' +
+              '<rect x="162" y="18" width="62" height="60" rx="8" fill="#eef2ff" stroke="#818cf8"/>' +
+              '<rect x="234" y="18" width="68" height="60" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>' +
+              '<text x="49" y="43" text-anchor="middle" font-size="10" font-weight="800" fill="#4338ca">1쪽</text>' +
+              '<text x="49" y="58" text-anchor="middle" font-size="8.5" font-weight="700" fill="#4f46e5">Aa 검색</text>' +
+              '<text x="121" y="43" text-anchor="middle" font-size="10" font-weight="800" fill="#4338ca">2쪽</text>' +
+              '<text x="121" y="58" text-anchor="middle" font-size="8.5" font-weight="700" fill="#4f46e5">Aa 벡터</text>' +
+              '<text x="193" y="43" text-anchor="middle" font-size="10" font-weight="800" fill="#4338ca">…11쪽</text>' +
+              '<text x="193" y="58" text-anchor="middle" font-size="8.5" font-weight="700" fill="#4f46e5">텍스트 유지</text>' +
+              '<text x="268" y="43" text-anchor="middle" font-size="10" font-weight="800" fill="#059669">12쪽만</text>' +
+              '<text x="268" y="58" text-anchor="middle" font-size="8.5" font-weight="700" fill="#059669">선별 교체</text>' +
+              '</svg>'
+          }
+        };
+
         var currentMode = "general";
         var currentScenario = "hwp";
+        var currentState = "done";
+        var animFrameId = null;
+
+        var simEl = document.getElementById("app-simulator");
         var modeSwitch = document.getElementById("mode-switch");
+        var panelDone = document.getElementById("panel-done");
+        var panelRunning = document.getElementById("panel-running");
+        var panelReady = document.getElementById("panel-ready");
+        var baStage = document.getElementById("ba-slider") ? document.getElementById("ba-stage") : null;
+        var baSlider = document.getElementById("ba-slider");
         var checkIcon = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>';
 
-        function renderShowcase() {
+        function prefersReducedMotion() {
+          return window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        }
+
+        function cancelActiveRun() {
+          if (animFrameId !== null) {
+            cancelAnimationFrame(animFrameId);
+            animFrameId = null;
+          }
+        }
+
+        function setSimState(nextState) {
+          currentState = nextState;
+          if (simEl) simEl.setAttribute("data-state", nextState);
+          if (panelDone) panelDone.hidden = nextState !== "done";
+          if (panelRunning) panelRunning.hidden = nextState !== "running";
+          if (panelReady) panelReady.hidden = nextState !== "ready";
+        }
+
+        function syncHeaderControls() {
           var modeData = SCENARIOS[currentMode];
-          var item = modeData.items[currentScenario];
+          var item = modeData && modeData.items[currentScenario];
           if (!modeData || !item) return;
 
           if (modeSwitch) modeSwitch.setAttribute("data-mode", currentMode);
@@ -1621,37 +2244,198 @@
           });
 
           document.getElementById("showcase-target-desc").textContent = modeData.targetDesc;
-          document.getElementById("sc-badge").textContent = modeData.passBadge;
           document.getElementById("sc-title").textContent = item.title;
+          document.getElementById("sc-note").textContent = item.note;
+
+          var badge = document.getElementById("sc-badge");
+          badge.classList.remove("is-running", "is-ready");
+          if (currentState === "running") {
+            badge.textContent = "엔진 최적화 중…";
+            badge.classList.add("is-running");
+          } else if (currentState === "ready") {
+            badge.textContent = "대기 중 · 압축 전";
+            badge.classList.add("is-ready");
+          } else {
+            badge.textContent = modeData.passBadge;
+          }
+        }
+
+        function renderDoneData() {
+          var modeData = SCENARIOS[currentMode];
+          var item = modeData && modeData.items[currentScenario];
+          var art = PREVIEW_ART[currentScenario];
+          if (!modeData || !item) return;
+
           document.getElementById("sc-orig").textContent = item.orig;
           document.getElementById("sc-comp").textContent = item.comp;
           document.getElementById("sc-saving").textContent = item.saving;
           document.getElementById("sc-engine").textContent = item.engine;
           document.getElementById("sc-ratio-label").textContent = "원본 대비 " + item.ratio + " 크기";
           document.getElementById("sc-bar").style.width = item.ratio;
-          document.getElementById("sc-note").textContent = item.note;
           document.getElementById("sc-tags").innerHTML = item.tags
             .map(function (t) {
               return '<span class="keep-tag">' + checkIcon + t + "</span>";
             })
             .join("");
+
+          var lblBefore = document.getElementById("ba-label-before");
+          var lblAfter = document.getElementById("ba-label-after");
+          var artBefore = document.getElementById("ba-before-art");
+          var artAfter = document.getElementById("ba-after-art");
+          if (lblBefore) lblBefore.textContent = "원본 " + item.orig;
+          if (lblAfter) lblAfter.textContent = "최적화 " + item.comp;
+          if (art && artBefore && artAfter) {
+            artBefore.innerHTML = art.before;
+            artAfter.innerHTML = art.after;
+          }
+        }
+
+        function renderReadyData() {
+          var modeData = SCENARIOS[currentMode];
+          var item = modeData && modeData.items[currentScenario];
+          if (!modeData || !item) return;
+          document.getElementById("ready-file-pill").textContent = "PDF 1개 대기 · " + item.orig;
+          document.getElementById("ready-meta").textContent = modeData.readyMeta;
+        }
+
+        function runSimulation(durationMs) {
+          cancelActiveRun();
+          var modeData = SCENARIOS[currentMode];
+          var item = modeData && modeData.items[currentScenario];
+          if (!modeData || !item) return;
+
+          if (prefersReducedMotion()) {
+            setSimState("done");
+            syncHeaderControls();
+            renderDoneData();
+            return;
+          }
+
+          setSimState("running");
+          syncHeaderControls();
+
+          var pctEl = document.getElementById("run-pct");
+          var barEl = document.getElementById("run-progress-bar");
+          var sizeOrigEl = document.getElementById("run-size-orig");
+          var sizeLiveEl = document.getElementById("run-size-live");
+          var statusLabelEl = document.getElementById("run-status-label");
+          var stepsEl = document.getElementById("run-steps");
+
+          sizeOrigEl.textContent = "원본 " + item.orig;
+          stepsEl.innerHTML = item.steps
+            .map(function (label, idx) {
+              return (
+                '<li class="run-step" data-step-idx="' +
+                idx +
+                '"><span class="run-step-dot" aria-hidden="true"></span><span>' +
+                (idx + 1) +
+                ". " +
+                label +
+                "</span></li>"
+              );
+            })
+            .join("");
+
+          var stepNodes = Array.prototype.slice.call(stepsEl.querySelectorAll(".run-step"));
+          var startTime = null;
+          var total = durationMs || 1550;
+
+          function frame(now) {
+            if (startTime === null) startTime = now;
+            var elapsed = now - startTime;
+            var t = Math.min(1, elapsed / total);
+            var eased = 1 - Math.pow(1 - t, 3);
+
+            var pct = Math.round(eased * 100);
+            var liveMb = item.origMb + (item.compMb - item.origMb) * eased;
+            pctEl.textContent = pct + "%";
+            barEl.style.width = pct + "%";
+            sizeLiveEl.textContent = liveMb.toFixed(1) + " MB";
+
+            var activeIdx = t < 0.34 ? 0 : t < 0.72 ? 1 : 2;
+            statusLabelEl.textContent = item.steps[activeIdx];
+            stepNodes.forEach(function (node, idx) {
+              node.classList.toggle("is-done", idx < activeIdx || t >= 1);
+              node.classList.toggle("is-active", idx === activeIdx && t < 1);
+            });
+
+            if (t < 1) {
+              animFrameId = requestAnimationFrame(frame);
+            } else {
+              animFrameId = null;
+              setSimState("done");
+              syncHeaderControls();
+              renderDoneData();
+            }
+          }
+
+          animFrameId = requestAnimationFrame(frame);
+        }
+
+        if (baSlider && baStage) {
+          var updateSplit = function () {
+            baStage.style.setProperty("--pos", baSlider.value + "%");
+          };
+          baSlider.addEventListener("input", updateSplit);
+          updateSplit();
+        }
+
+        var btnSimulate = document.getElementById("btn-simulate");
+        if (btnSimulate) {
+          btnSimulate.addEventListener("click", function () {
+            runSimulation(1550);
+          });
+        }
+
+        var btnStartCompress = document.getElementById("btn-start-compress");
+        if (btnStartCompress) {
+          btnStartCompress.addEventListener("click", function () {
+            runSimulation(1550);
+          });
+        }
+
+        var btnResetReady = document.getElementById("btn-reset-ready");
+        if (btnResetReady) {
+          btnResetReady.addEventListener("click", function () {
+            cancelActiveRun();
+            setSimState("ready");
+            syncHeaderControls();
+            renderReadyData();
+          });
         }
 
         document.querySelectorAll("[data-mode-btn]").forEach(function (btn) {
           btn.addEventListener("click", function () {
-            currentMode = btn.getAttribute("data-mode-btn") || "general";
-            renderShowcase();
+            var next = btn.getAttribute("data-mode-btn") || "general";
+            if (next === currentMode) return;
+            currentMode = next;
+            if (currentState === "ready") {
+              syncHeaderControls();
+              renderReadyData();
+            } else {
+              runSimulation(720);
+            }
           });
         });
 
         document.querySelectorAll("[data-scenario]").forEach(function (tab) {
           tab.addEventListener("click", function () {
-            currentScenario = tab.getAttribute("data-scenario") || "hwp";
-            renderShowcase();
+            var next = tab.getAttribute("data-scenario") || "hwp";
+            if (next === currentScenario) return;
+            currentScenario = next;
+            if (currentState === "ready") {
+              syncHeaderControls();
+              renderReadyData();
+            } else {
+              runSimulation(720);
+            }
           });
         });
 
-        renderShowcase();
+        setSimState("done");
+        syncHeaderControls();
+        renderDoneData();
+        renderReadyData();
       })();
 
       (function syncLatestRelease() {
