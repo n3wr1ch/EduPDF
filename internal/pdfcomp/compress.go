@@ -492,6 +492,9 @@ func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64) {
 			job.mode = decodeRawOrFlate
 			job.isGray = isGray
 			job.colorComp = comp
+			if comp == 4 {
+				job.cmykInverted = isCMYKDecodeInverted(ctx, &sd)
+			}
 			sdCopy := sd
 			sdCopy.Dict = sd.Dict.Clone().(types.Dict)
 			sdCopy.Content = nil
@@ -541,6 +544,25 @@ func decodeJobImage(job *imageJob) (image.Image, bool, bool) {
 		data := sdCopy.Content
 		pix := rgba.Pix
 		pixels := job.w * job.h
+		if job.colorComp == 4 {
+			for i := 0; i < pixels; i++ {
+				srcIdx := i * 4
+				dstIdx := i * 4
+				c, m, y, k := data[srcIdx], data[srcIdx+1], data[srcIdx+2], data[srcIdx+3]
+				if job.cmykInverted {
+					c = 255 - c
+					m = 255 - m
+					y = 255 - y
+					k = 255 - k
+				}
+				r, g, bl := color.CMYKToRGB(c, m, y, k)
+				pix[dstIdx] = r
+				pix[dstIdx+1] = g
+				pix[dstIdx+2] = bl
+				pix[dstIdx+3] = 255
+			}
+			return rgba, false, true
+		}
 		for i := 0; i < pixels; i++ {
 			srcIdx := i * 3
 			dstIdx := i * 4
@@ -837,6 +859,8 @@ func resolveColorComponents(ctx *model.Context, sd *types.StreamDict) (comp int,
 			return 3, false, true
 		case "DeviceGray":
 			return 1, true, true
+		case "DeviceCMYK":
+			return 4, false, true
 		default:
 			return 0, false, false
 		}
@@ -865,6 +889,8 @@ func resolveColorComponents(ctx *model.Context, sd *types.StreamDict) (comp int,
 			return 1, true, true
 		case 3:
 			return 3, false, true
+		case 4:
+			return 4, false, true
 		default:
 			return 0, false, false
 		}

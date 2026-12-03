@@ -404,3 +404,151 @@ func TestCompressFlateDCTDualFilter(t *testing.T) {
 		}
 	}
 }
+
+func TestCompressFlateCMYK(t *testing.T) {
+	dir := t.TempDir()
+	const w, h = 1200, 800
+	baseImg := makeScannedPageImage(55, w, h)
+	pngPath := filepath.Join(dir, "base.png")
+	pf, err := os.Create(pngPath)
+	if err != nil {
+		t.Fatalf("create png: %v", err)
+	}
+	if err := png.Encode(pf, baseImg); err != nil {
+		pf.Close()
+		t.Fatalf("encode png: %v", err)
+	}
+	pf.Close()
+
+	basePDF := filepath.Join(dir, "base_cmyk.pdf")
+	if err := api.ImportImagesFile(context.Background(), []string{pngPath}, basePDF, api.DefaultImportConfig(), newRelaxedConfig()); err != nil {
+		t.Fatalf("import png: %v", err)
+	}
+
+	fIn, err := os.Open(basePDF)
+	if err != nil {
+		t.Fatalf("open base pdf: %v", err)
+	}
+	ctxIn, err := api.ReadAndValidate(context.Background(), fIn, newRelaxedConfig())
+	fIn.Close()
+	if err != nil {
+		t.Fatalf("read base pdf: %v", err)
+	}
+
+	// Build raw 8-bit CMYK data: top half bright white with subtle noise, bottom half deep black with noise.
+	rawCMYK := make([]byte, w*h*4)
+	state := uint32(1234567)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			state = state*1664525 + 1013904223
+			jitter := uint8((state >> 24) & 0x07)
+			idx := (y*w + x) * 4
+			if y < h/2 {
+				rawCMYK[idx] = jitter
+				rawCMYK[idx+1] = jitter
+				rawCMYK[idx+2] = jitter
+				rawCMYK[idx+3] = jitter
+			} else {
+				rawCMYK[idx] = jitter
+				rawCMYK[idx+1] = jitter
+				rawCMYK[idx+2] = jitter
+				rawCMYK[idx+3] = 255 - jitter
+			}
+		}
+	}
+
+	var zbuf bytes.Buffer
+	zw := zlib.NewWriter(&zbuf)
+	if _, err := zw.Write(rawCMYK); err != nil {
+		t.Fatalf("zlib write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zlib close: %v", err)
+	}
+	zBytes := zbuf.Bytes()
+	if len(zBytes) < minImageBytesToProcess {
+		t.Fatalf("expected compressed CMYK stream >= %d, got %d", minImageBytesToProcess, len(zBytes))
+	}
+
+	replaced := 0
+	for _, entry := range ctxIn.XRefTable.Table {
+		if entry == nil || entry.Free {
+			continue
+		}
+		sd, ok := entry.Object.(types.StreamDict)
+		if !ok || !sd.Image() {
+			continue
+		}
+		l := int64(len(zBytes))
+		sd.Raw = zBytes
+		sd.Content = nil
+		sd.StreamLength = &l
+		sd.StreamLengthObjNr = nil
+		sd.FilterPipeline = []types.PDFFilter{{Name: "FlateDecode"}}
+		sd.Dict.Update("Filter", types.Name("FlateDecode"))
+		sd.Dict.Update("ColorSpace", types.Name("DeviceCMYK"))
+		sd.Dict.Update("BitsPerComponent", types.Integer(8))
+		sd.Dict.Update("Width", types.Integer(w))
+		sd.Dict.Update("Height", types.Integer(h))
+		sd.Dict.Update("Length", types.Integer(l))
+		entry.Object = sd
+		replaced++
+	}
+	if replaced != 1 {
+		t.Fatalf("expected 1 image replaced, got %d", replaced)
+	}
+
+	cmykIn := filepath.Join(dir, "cmyk_flate.pdf")
+	if err := api.WriteContextFile(context.Background(), ctxIn, cmykIn); err != nil {
+		t.Fatalf("write cmyk pdf: %v", err)
+	}
+
+	outPDF := filepath.Join(dir, "cmyk_out.pdf")
+	res, err := CompressAndMerge([]string{cmykIn}, outPDF, nil)
+	if err != nil {
+		t.Fatalf("CompressAndMerge cmyk failed: %v", err)
+	}
+	t.Logf("Flate CMYK: %.2f KB -> %.2f KB (engine=%s)",
+		float64(res.OriginalSize)/1024, float64(res.CompressedSize)/1024, res.Engine)
+
+	if res.Engine != "go-native" || res.NeedsRasterFallback {
+		t.Fatalf("expected go-native without raster fallback, got engine=%s fallback=%v", res.Engine, res.NeedsRasterFallback)
+	}
+	if res.CompressedSize >= res.OriginalSize {
+		t.Fatalf("expected size reduction: comp=%d orig=%d", res.CompressedSize, res.OriginalSize)
+	}
+
+	fOut, err := os.Open(outPDF)
+	if err != nil {
+		t.Fatalf("open cmyk_out: %v", err)
+	}
+	defer fOut.Close()
+	ctxOut, err := api.ReadAndValidate(context.Background(), fOut, newRelaxedConfig())
+	if err != nil {
+		t.Fatalf("read cmyk_out: %v", err)
+	}
+	for _, entry := range ctxOut.XRefTable.Table {
+		if entry == nil || entry.Free {
+			continue
+		}
+		sd, ok := entry.Object.(types.StreamDict)
+		if !ok || !sd.Image() {
+			continue
+		}
+		if !sd.HasSoleFilterNamed("DCTDecode") {
+			t.Fatalf("expected DCTDecode after compression, got %+v", sd.FilterPipeline)
+		}
+		decodedImg, err := jpeg.Decode(bytes.NewReader(sd.Raw))
+		if err != nil {
+			t.Fatalf("decode output jpeg: %v", err)
+		}
+		topR, topG, topB, _ := decodedImg.At(w/2, h/4).RGBA()
+		botR, botG, botB, _ := decodedImg.At(w/2, 3*h/4).RGBA()
+		if uint8(topR>>8) < 225 || uint8(topG>>8) < 225 || uint8(topB>>8) < 225 {
+			t.Fatalf("expected bright white top half, got RGB=(%d,%d,%d)", topR>>8, topG>>8, topB>>8)
+		}
+		if uint8(botR>>8) > 30 || uint8(botG>>8) > 30 || uint8(botB>>8) > 30 {
+			t.Fatalf("expected dark bottom half, got RGB=(%d,%d,%d)", botR>>8, botG>>8, botB>>8)
+		}
+	}
+}
