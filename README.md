@@ -52,6 +52,7 @@
 
 ```text
 EduPDF/
+├─ .github/workflows/release.yml # 태그 푸시 시 자동 테스트·빌드·ZIP·GitHub Release 배포
 ├─ main.go                       # Wails v2 앱 진입점, 버전 주입 & /api/pdf/ AssetServer 핸들러
 ├─ app.go                        # 파일 선택·드롭 검사·미리보기·압축·폴더 열기 바인딩
 ├─ app_update.go                 # 자동 업데이트 확인·적용·재시작 Wails 바인딩
@@ -93,6 +94,14 @@ wails build -clean
 # GitHub Releases 배포용 ZIP 패키징
 Compress-Archive -Path build\bin\에듀PDF.exe -DestinationPath build\bin\EduPDF-windows-x64.zip -Force
 ```
+
+### 자동 릴리스 (GitHub Actions)
+- `v*` 태그를 푸시하면(`.github/workflows/release.yml`) GitHub 서버에서 테스트, Windows 빌드, `EduPDF-windows-x64.zip` 압축, GitHub Release 게시까지 자동으로 실행됩니다.
+```bash
+git tag v1.2.0
+git push origin main --tags
+```
+- 또는 GitHub 저장소 **Actions → Release → Run workflow** 버튼으로도 새 버전 릴리스를 바로 생성할 수 있습니다.
 
 ---
 

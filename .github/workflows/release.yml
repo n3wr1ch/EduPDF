@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '릴리스 태그 (예: v1.2.0, 비우면 wails.json 버전 사용)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version and sync wails.json
+        run: |
+          $raw = ""
+          if ("${{ github.event_name }}" -eq "push") {
+            $raw = "${{ github.ref_name }}"
+          } else {
+            $raw = "${{ inputs.tag }}".Trim()
+            if ([string]::IsNullOrWhiteSpace($raw)) {
+              $cfg = Get-Content "wails.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+              $raw = [string]$cfg.info.productVersion
+            }
+          }
+
+          $appVersion = $raw.Trim().TrimStart('v', 'V')
+          if ($appVersion -notmatch '^\d+\.\d+(\.\d+)?(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid semantic version: '$raw'"
+          }
+          $releaseTag = "v$appVersion"
+
+          # Keep Windows PE version metadata in wails.json aligned with the release tag.
+          $wailsCfg = Get-Content "wails.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($wailsCfg.info.productVersion -ne $appVersion) {
+            $wailsCfg.info.productVersion = $appVersion
+            $json = ($wailsCfg | ConvertTo-Json -Depth 10) + "`n"
+            [System.IO.File]::WriteAllText((Resolve-Path "wails.json").Path, $json, [System.Text.UTF8Encoding]::new($false))
+          }
+
+          "APP_VERSION=$appVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_TAG=$releaseTag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Resolved release: $releaseTag (appVersion=$appVersion)"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install and build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Go tests
+        run: go test -count=1 -v ./...
+
+      - name: Install Wails CLI
+        run: |
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
+          $goBin = Join-Path (go env GOPATH) "bin"
+          $goBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build Windows executable and package ZIP
+        run: |
+          wails build -clean -s -ldflags "-X main.buildVersion=$env:APP_VERSION"
+          if (-not (Test-Path "build\bin\에듀PDF.exe")) {
+            throw "Expected executable build\bin\에듀PDF.exe was not generated."
+          }
+          Compress-Archive -Path "build\bin\에듀PDF.exe" -DestinationPath "build\bin\EduPDF-windows-x64.zip" -Force
+          Get-Item "build\bin\에듀PDF.exe", "build\bin\EduPDF-windows-x64.zip" | Select-Object Name, Length
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          gh release view "$env:RELEASE_TAG" *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+
+          if ($exists) {
+            gh release upload "$env:RELEASE_TAG" "build\bin\EduPDF-windows-x64.zip" --clobber
+          } else {
+            gh release create "$env:RELEASE_TAG" "build\bin\EduPDF-windows-x64.zip" `
+              --target "${{ github.sha }}" `
+              --title "에듀PDF $env:RELEASE_TAG" `
+              --generate-notes `
+              --latest
+          }
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
