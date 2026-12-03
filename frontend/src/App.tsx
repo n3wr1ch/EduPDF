@@ -95,6 +95,7 @@ export default function App() {
     percent: 0,
     downloaded: 0,
     total: 0,
+    speedBps: 0,
     message: "",
   });
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -154,6 +155,7 @@ export default function App() {
           percent: ev.percent,
           downloaded: ev.downloaded || 0,
           total: ev.total || 0,
+          speedBps: ev.speedBps || 0,
           message: ev.message || "",
         });
       }
@@ -359,11 +361,12 @@ export default function App() {
     setUpdateError(null);
     setUpdateStatus("updating");
     setUpdateProgress({
-      stage: "downloading",
+      stage: "connecting",
       percent: 0,
       downloaded: 0,
       total: updateInfo?.assetSize || 0,
-      message: "업데이트를 준비하는 중...",
+      speedBps: 0,
+      message: "업데이트 서버에 연결하는 중...",
     });
     try {
       await ApplyUpdate();
@@ -414,30 +417,9 @@ export default function App() {
           </div>
         </div>
 
-        {files.length > 0 && !lastResult && (
-          <div
-            className={`px-3 py-1.5 rounded-full text-xs font-semibold tabular-nums border ${
-              isOverEdufineLimit
-                ? "bg-amber-50 text-amber-700 border-amber-200"
-                : "bg-emerald-50 text-emerald-700 border-emerald-200"
-            }`}
-          >
-            {files.length}개 · {formatSize(totalOriginalSize)}
-          </div>
-        )}
-      </header>
-
-      {/* Main Content Studio */}
-      <main className="w-full max-w-[720px] mx-auto flex-1 min-h-0 flex flex-col justify-center py-4">
-        {updateInfo?.available && !isUpdateBannerDismissed && !isCompressing && (
-          <div className="mb-3 px-4 py-2 rounded-xl bg-indigo-50/90 border border-indigo-200/80 text-indigo-900 flex items-center justify-between text-xs shrink-0">
-            <div className="flex items-center gap-2 min-w-0">
-              <ArrowUpCircle className="w-4 h-4 text-indigo-600 shrink-0" />
-              <span className="truncate font-medium">
-                새 버전 <strong className="font-bold">v{updateInfo.latestVersion}</strong> 업데이트가 있습니다
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0 ml-2">
+        <div className="flex items-center gap-2 shrink-0">
+          {updateInfo?.available && !isUpdateBannerDismissed && !isCompressing && (
+            <div className="inline-flex items-center gap-1 pl-2.5 pr-1 py-1 rounded-full bg-indigo-50 border border-indigo-200/80 text-indigo-700 text-xs font-semibold shadow-xs">
               <button
                 type="button"
                 onClick={() => {
@@ -446,21 +428,38 @@ export default function App() {
                   }
                   setIsUpdateDialogOpen(true);
                 }}
-                className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold transition"
+                className="inline-flex items-center gap-1.5 hover:text-indigo-900 transition tabular-nums"
               >
-                업데이트
+                <ArrowUpCircle className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                <span>v{updateInfo.latestVersion} 업데이트</span>
               </button>
               <button
                 type="button"
                 onClick={() => setIsUpdateBannerDismissed(true)}
-                className="p-1 text-indigo-400 hover:text-indigo-700 hover:bg-indigo-100 rounded-md transition"
+                className="p-0.5 text-indigo-400 hover:text-indigo-700 hover:bg-indigo-100 rounded-full transition"
                 aria-label="업데이트 알림 닫기"
               >
-                <X className="w-3.5 h-3.5" />
+                <X className="w-3 h-3" />
               </button>
             </div>
-          </div>
-        )}
+          )}
+
+          {files.length > 0 && !lastResult && (
+            <div
+              className={`px-3 py-1.5 rounded-full text-xs font-semibold tabular-nums border ${
+                isOverEdufineLimit
+                  ? "bg-amber-50 text-amber-700 border-amber-200"
+                  : "bg-emerald-50 text-emerald-700 border-emerald-200"
+              }`}
+            >
+              {files.length}개 · {formatSize(totalOriginalSize)}
+            </div>
+          )}
+        </div>
+      </header>
+
+      {/* Main Content Studio */}
+      <main className="w-full max-w-[720px] mx-auto flex-1 min-h-0 flex flex-col justify-center py-4">
         {errorMsg && (
           <div className="mb-3 px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 flex items-center justify-between text-xs shrink-0">
             <div className="flex items-center gap-2 min-w-0">
@@ -476,7 +475,7 @@ export default function App() {
           </div>
         )}
 
-        <div className="bg-white/95 backdrop-blur-xl rounded-3xl border border-slate-200/80 shadow-[0_20px_50px_-15px_rgba(79,70,229,0.12)] p-6 flex flex-col max-h-full overflow-hidden">
+        <div className="bg-white/95 backdrop-blur-xl rounded-3xl border border-slate-200/80 shadow-[0_20px_50px_-15px_rgba(79,70,229,0.12)] p-6 flex flex-col max-h-full overflow-y-auto custom-scrollbar">
           {/* STATE 1: Processing */}
           {isCompressing ? (
             <div className="py-12 px-4 flex flex-col items-center text-center">
@@ -600,7 +599,7 @@ export default function App() {
             /* STATE 3: Empty Dropzone */
             <div
               onClick={handleSelectFiles}
-              className="rounded-2xl border-2 border-dashed border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/25 transition-all duration-200 py-11 px-6 flex flex-col items-center justify-center text-center cursor-pointer group"
+              className="rounded-2xl border-2 border-dashed border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/25 transition-all duration-200 py-9 px-6 flex flex-col items-center justify-center text-center cursor-pointer group"
             >
               <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-indigo-50 to-violet-50 border border-indigo-100 text-indigo-600 flex items-center justify-center mb-4 group-hover:scale-105 group-hover:shadow-md group-hover:shadow-indigo-500/10 transition-all">
                 <FileUp className="w-8 h-8" />
@@ -623,7 +622,7 @@ export default function App() {
                 PDF 파일 선택하기
               </Button>
 
-              <div className="flex flex-wrap items-center justify-center gap-2 mt-7">
+              <div className="flex flex-wrap items-center justify-center gap-2 mt-6">
                 {["10MB 이하 자동 맞춤", "사진 화질 최대 보존", "다중 PDF 자동 병합"].map(
                   (label) => (
                     <span

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -46,6 +47,7 @@ type Progress struct {
 	Percent    int    `json:"percent"`
 	Downloaded int64  `json:"downloaded"`
 	Total      int64  `json:"total"`
+	SpeedBps   int64  `json:"speedBps"`
 	Message    string `json:"message"`
 }
 
@@ -345,17 +347,21 @@ func (u *Updater) DownloadAndReplace(ctx context.Context, info *UpdateInfo, targ
 		}
 	}()
 
+	var emitMu sync.Mutex
 	emit := func(p Progress) {
-		if onProgress != nil {
-			onProgress(p)
+		if onProgress == nil {
+			return
 		}
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		onProgress(p)
 	}
 
 	emit(Progress{
-		Stage:   "downloading",
+		Stage:   "connecting",
 		Percent: 0,
 		Total:   info.AssetSize,
-		Message: fmt.Sprintf("v%s 다운로드 연결 중...", info.LatestVersion),
+		Message: fmt.Sprintf("v%s 다운로드 서버 연결 중...", info.LatestVersion),
 	})
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.AssetURL, nil)
@@ -364,7 +370,51 @@ func (u *Updater) DownloadAndReplace(ctx context.Context, info *UpdateInfo, targ
 	}
 	req.Header.Set("User-Agent", "EduPDF/"+NormalizeVersion(u.CurrentVersion))
 
-	resp, err := u.downloadClient().Do(req)
+	heartbeatDone := make(chan struct{})
+	var hbOnce sync.Once
+	stopHeartbeat := func() {
+		hbOnce.Do(func() {
+			close(heartbeatDone)
+		})
+	}
+	var hbWG sync.WaitGroup
+	hbWG.Add(1)
+	go func() {
+		defer hbWG.Done()
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+		startWait := time.Now()
+		for {
+			select {
+			case <-heartbeatDone:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				secs := int(time.Since(startWait).Seconds())
+				if secs < 1 {
+					secs = 1
+				}
+				emit(Progress{
+					Stage:   "connecting",
+					Percent: 2,
+					Total:   info.AssetSize,
+					Message: fmt.Sprintf("GitHub 다운로드 서버 응답 대기 중... (%d초)", secs),
+				})
+			}
+		}
+	}()
+
+	resp, err := u.downloadClient(func() {
+		emit(Progress{
+			Stage:   "connecting",
+			Percent: 3,
+			Total:   info.AssetSize,
+			Message: "다운로드 서버로 연결 중...",
+		})
+	}).Do(req)
+	stopHeartbeat()
+	hbWG.Wait()
 	if err != nil {
 		return fmt.Errorf("업데이트 파일 다운로드에 실패했습니다: %w", err)
 	}
@@ -379,10 +429,19 @@ func (u *Updater) DownloadAndReplace(ctx context.Context, info *UpdateInfo, targ
 		totalSize = resp.ContentLength
 	}
 
+	emit(Progress{
+		Stage:   "downloading",
+		Percent: 5,
+		Total:   totalSize,
+		Message: fmt.Sprintf("v%s 다운로드 시작...", info.LatestVersion),
+	})
+
 	hasher := sha256.New()
 	buf := make([]byte, 32*1024)
 	var written int64
-	lastPercent := -1
+	var speedBps int64
+	downloadStart := time.Now()
+	lastPercent := 5
 	lastEmit := time.Time{}
 
 	for {
@@ -395,15 +454,18 @@ func (u *Updater) DownloadAndReplace(ctx context.Context, info *UpdateInfo, targ
 			_, _ = hasher.Write(chunk)
 			written += int64(n)
 
-			pct := 0
+			pct := 5
 			if totalSize > 0 {
-				pct = int((written * 90) / totalSize)
-				if pct > 90 {
-					pct = 90
+				pct = 5 + int((written*80)/totalSize)
+				if pct > 85 {
+					pct = 85
 				}
 			}
+			if elapsed := time.Since(downloadStart); elapsed >= 150*time.Millisecond && written > 0 {
+				speedBps = int64(float64(written) / elapsed.Seconds())
+			}
 			now := time.Now()
-			if pct != lastPercent || lastEmit.IsZero() || now.Sub(lastEmit) >= 150*time.Millisecond {
+			if pct != lastPercent || lastEmit.IsZero() || now.Sub(lastEmit) >= 80*time.Millisecond {
 				lastPercent = pct
 				lastEmit = now
 				emit(Progress{
@@ -411,6 +473,7 @@ func (u *Updater) DownloadAndReplace(ctx context.Context, info *UpdateInfo, targ
 					Percent:    pct,
 					Downloaded: written,
 					Total:      totalSize,
+					SpeedBps:   speedBps,
 					Message:    fmt.Sprintf("v%s 업데이트를 내려받는 중...", info.LatestVersion),
 				})
 			}
@@ -423,9 +486,20 @@ func (u *Updater) DownloadAndReplace(ctx context.Context, info *UpdateInfo, targ
 		}
 	}
 
+	if lastPercent < 85 {
+		emit(Progress{
+			Stage:      "downloading",
+			Percent:    85,
+			Downloaded: written,
+			Total:      totalSize,
+			SpeedBps:   speedBps,
+			Message:    fmt.Sprintf("v%s 업데이트를 내려받는 중...", info.LatestVersion),
+		})
+	}
+
 	emit(Progress{
 		Stage:      "verifying",
-		Percent:    92,
+		Percent:    87,
 		Downloaded: written,
 		Total:      totalSize,
 		Message:    "다운로드 파일 무결성을 검증하는 중...",
@@ -457,8 +531,10 @@ func (u *Updater) DownloadAndReplace(ctx context.Context, info *UpdateInfo, targ
 		return err
 	}
 
-	if err := tmpFile.Sync(); err != nil {
-		return fmt.Errorf("임시 파일 디스크 기록 실패: %w", err)
+	if !isZip {
+		if err := tmpFile.Sync(); err != nil {
+			return fmt.Errorf("임시 파일 디스크 기록 실패: %w", err)
+		}
 	}
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("임시 파일 닫기 실패: %w", err)
@@ -477,12 +553,34 @@ func (u *Updater) DownloadAndReplace(ctx context.Context, info *UpdateInfo, targ
 	if isZip {
 		emit(Progress{
 			Stage:      "verifying",
-			Percent:    94,
+			Percent:    88,
 			Downloaded: written,
 			Total:      totalSize,
 			Message:    "압축 파일에서 실행 파일을 추출하는 중...",
 		})
-		extractedPath, err = extractExeFromZip(tmpPath, exeDir)
+		lastExtractPct := 88
+		lastExtractEmit := time.Time{}
+		extractedPath, err = extractExeFromZip(tmpPath, exeDir, func(extracted, uncompressed int64) {
+			pct := 88
+			if uncompressed > 0 {
+				pct = 88 + int((extracted*8)/uncompressed)
+				if pct > 96 {
+					pct = 96
+				}
+			}
+			now := time.Now()
+			if pct != lastExtractPct || lastExtractEmit.IsZero() || now.Sub(lastExtractEmit) >= 80*time.Millisecond {
+				lastExtractPct = pct
+				lastExtractEmit = now
+				emit(Progress{
+					Stage:      "verifying",
+					Percent:    pct,
+					Downloaded: written,
+					Total:      totalSize,
+					Message:    "압축 파일에서 실행 파일을 추출하는 중...",
+				})
+			}
+		})
 		if err != nil {
 			return err
 		}
@@ -492,10 +590,10 @@ func (u *Updater) DownloadAndReplace(ctx context.Context, info *UpdateInfo, targ
 
 	emit(Progress{
 		Stage:      "applying",
-		Percent:    96,
+		Percent:    97,
 		Downloaded: written,
 		Total:      totalSize,
-		Message:    "새 버전으로 교체하는 중...",
+		Message:    "실행 파일 교체 및 적용 준비 중...",
 	})
 
 	oldPath := exePath + ".old"
@@ -525,7 +623,7 @@ func (u *Updater) DownloadAndReplace(ctx context.Context, info *UpdateInfo, targ
 	return nil
 }
 
-func extractExeFromZip(zipPath string, exeDir string) (string, error) {
+func extractExeFromZip(zipPath string, exeDir string, onExtract func(extracted, uncompressed int64)) (string, error) {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return "", fmt.Errorf("업데이트 ZIP 파일을 열지 못했습니다: %w", err)
@@ -581,12 +679,30 @@ func extractExeFromZip(zipPath string, exeDir string) (string, error) {
 	}()
 
 	const maxExeBytes = 200 << 20
-	written, err := io.Copy(outFile, io.LimitReader(rc, maxExeBytes+1))
-	if err != nil {
-		return "", fmt.Errorf("실행 파일 압축 해제 중 오류가 발생했습니다: %w", err)
-	}
-	if written > maxExeBytes {
-		return "", fmt.Errorf("압축 해제된 실행 파일 크기가 허용 한도를 초과했습니다")
+	uncompressedSize := int64(chosen.UncompressedSize64)
+	limitR := io.LimitReader(rc, maxExeBytes+1)
+	buf := make([]byte, 32*1024)
+	var written int64
+	for {
+		n, readErr := limitR.Read(buf)
+		if n > 0 {
+			if _, wErr := outFile.Write(buf[:n]); wErr != nil {
+				return "", fmt.Errorf("실행 파일 압축 해제 중 오류가 발생했습니다: %w", wErr)
+			}
+			written += int64(n)
+			if written > maxExeBytes {
+				return "", fmt.Errorf("압축 해제된 실행 파일 크기가 허용 한도를 초과했습니다")
+			}
+			if onExtract != nil {
+				onExtract(written, uncompressedSize)
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return "", fmt.Errorf("실행 파일 압축 해제 중 오류가 발생했습니다: %w", readErr)
+		}
 	}
 
 	var magic [2]byte
@@ -706,13 +822,17 @@ func (u *Updater) apiClient() *http.Client {
 	}
 }
 
-func (u *Updater) downloadClient() *http.Client {
+func (u *Updater) downloadClient(onRedirect func()) *http.Client {
 	var transport http.RoundTripper
 	if u.HTTPClient != nil && u.HTTPClient.Transport != nil {
 		transport = u.HTTPClient.Transport
+	} else if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := dt.Clone()
+		cloned.ResponseHeaderTimeout = 20 * time.Second
+		transport = cloned
 	} else {
 		transport = &http.Transport{
-			ResponseHeaderTimeout: 15 * time.Second,
+			ResponseHeaderTimeout: 20 * time.Second,
 		}
 	}
 
@@ -722,7 +842,13 @@ func (u *Updater) downloadClient() *http.Client {
 			if len(via) >= 10 {
 				return fmt.Errorf("리다이렉트 횟수가 너무 많습니다")
 			}
-			return ValidateDownloadURL(req.URL.String(), u.AllowInsecureForTest)
+			if err := ValidateDownloadURL(req.URL.String(), u.AllowInsecureForTest); err != nil {
+				return err
+			}
+			if onRedirect != nil {
+				onRedirect()
+			}
+			return nil
 		},
 	}
 }

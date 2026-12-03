@@ -268,14 +268,25 @@ func TestDownloadAndReplace(t *testing.T) {
 		}
 
 		var stages []string
+		var lastPct int
 		err := u.DownloadAndReplace(context.Background(), info, exePath, func(p Progress) {
-			stages = append(stages, p.Stage)
+			if len(stages) == 0 || stages[len(stages)-1] != p.Stage {
+				stages = append(stages, p.Stage)
+			}
+			if p.Percent < lastPct {
+				t.Fatalf("progress percent went backwards: %d -> %d", lastPct, p.Percent)
+			}
+			lastPct = p.Percent
 		})
 		if err != nil {
 			t.Fatalf("DownloadAndReplace failed: %v", err)
 		}
-		if len(stages) == 0 || stages[len(stages)-1] != "restarting" {
-			t.Fatalf("expected final stage restarting, got: %v", stages)
+		wantStages := []string{"connecting", "downloading", "verifying", "applying", "restarting"}
+		if strings.Join(stages, ",") != strings.Join(wantStages, ",") {
+			t.Fatalf("unexpected stage sequence: got %v, want %v", stages, wantStages)
+		}
+		if lastPct != 100 {
+			t.Fatalf("expected final progress 100, got %d", lastPct)
 		}
 
 		gotBytes, err := os.ReadFile(exePath)
@@ -449,8 +460,17 @@ func TestDownloadAndReplace(t *testing.T) {
 			AssetDigest:    zipDigest,
 		}
 
-		if err := u.DownloadAndReplace(context.Background(), info, exePath, nil); err != nil {
+		var zipLastPct int
+		if err := u.DownloadAndReplace(context.Background(), info, exePath, func(p Progress) {
+			if p.Percent < zipLastPct {
+				t.Fatalf("zip progress went backwards: %d -> %d", zipLastPct, p.Percent)
+			}
+			zipLastPct = p.Percent
+		}); err != nil {
 			t.Fatalf("ZIP DownloadAndReplace failed: %v", err)
+		}
+		if zipLastPct != 100 {
+			t.Fatalf("expected final zip progress 100, got %d", zipLastPct)
 		}
 
 		gotBytes, err := os.ReadFile(exePath)

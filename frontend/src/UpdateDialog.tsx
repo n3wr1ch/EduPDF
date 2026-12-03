@@ -15,7 +15,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Progress } from "@/components/ui/progress";
 import { updater } from "../wailsjs/go/models";
 
 export type UpdateStatus =
@@ -31,6 +30,7 @@ export interface UpdateProgressState {
   percent: number;
   downloaded: number;
   total: number;
+  speedBps?: number;
   message: string;
 }
 
@@ -54,6 +54,11 @@ function formatBytes(bytes: number): string {
   const sizes = ["B", "KB", "MB", "GB"];
   const i = Math.floor(Math.log(bytes) / Math.log(k));
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
+}
+
+function formatSpeed(bps?: number): string {
+  if (!bps || bps <= 0) return "";
+  return `${formatBytes(bps)}/s`;
 }
 
 function formatDate(iso: string): string {
@@ -214,25 +219,56 @@ export function UpdateDialog({
           </div>
         )}
 
-        {status === "updating" && (
-          <div className="py-6 flex flex-col items-center text-center">
-            <div className="w-12 h-12 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center mb-3">
-              <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
-            </div>
-            <p className="text-2xl font-extrabold text-slate-900 tabular-nums">
-              {progress.percent}%
-            </p>
-            <p className="text-xs font-medium text-slate-600 mt-1 mb-4">
-              {progress.message || "업데이트를 준비하는 중..."}
-            </p>
-            <Progress value={progress.percent} className="w-full" />
-            {progress.total > 0 && (
-              <p className="text-[11px] text-slate-400 mt-2.5 tabular-nums">
-                {formatBytes(progress.downloaded)} / {formatBytes(progress.total)}
+        {status === "updating" && (() => {
+          const pct = Math.min(100, Math.max(0, progress.percent || 0));
+          const isIndeterminate =
+            progress.stage === "connecting" ||
+            (progress.stage === "downloading" && progress.total <= 0 && progress.downloaded === 0);
+          const speedText =
+            progress.stage === "downloading" ? formatSpeed(progress.speedBps) : "";
+
+          return (
+            <div className="py-6 flex flex-col items-center text-center">
+              <div className="w-12 h-12 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center mb-3">
+                <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
+              </div>
+              <p className="text-2xl font-extrabold text-slate-900 tabular-nums">
+                {isIndeterminate ? "연결 중..." : `${pct}%`}
               </p>
-            )}
-          </div>
-        )}
+              <p className="text-xs font-medium text-slate-600 mt-1 mb-4">
+                {progress.message || "업데이트를 준비하는 중..."}
+              </p>
+              <div className="w-full h-2.5 rounded-full bg-slate-200/80 overflow-hidden">
+                {isIndeterminate ? (
+                  <div className="h-full w-2/5 rounded-full bg-gradient-to-r from-indigo-500 via-violet-500 to-indigo-500 animate-pulse" />
+                ) : (
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-indigo-600 to-violet-600 transition-[width] duration-150 ease-out"
+                    style={{ width: `${pct}%` }}
+                  />
+                )}
+              </div>
+              <div className="mt-2.5 min-h-[1rem] text-[11px] text-slate-500 tabular-nums">
+                {progress.total > 0 ? (
+                  <span>
+                    {formatBytes(progress.downloaded)} / {formatBytes(progress.total)}
+                    {speedText ? ` · ${speedText}` : ""}
+                  </span>
+                ) : progress.downloaded > 0 ? (
+                  <span>
+                    {formatBytes(progress.downloaded)} 내려받음
+                    {speedText ? ` · ${speedText}` : ""}
+                  </span>
+                ) : null}
+              </div>
+              {(progress.stage === "connecting" || progress.stage === "applying") && (
+                <p className="text-[11px] text-slate-400 mt-1.5">
+                  네트워크 또는 보안 프로그램 검사로 잠시 대기할 수 있습니다
+                </p>
+              )}
+            </div>
+          );
+        })()}
 
         {status === "error" && (
           <div className="py-2 flex flex-col gap-4">
