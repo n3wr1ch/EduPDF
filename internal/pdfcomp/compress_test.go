@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
@@ -85,15 +86,17 @@ func TestCompressEdufineUnder10MB(t *testing.T) {
 	}
 
 	outPDF := filepath.Join(dir, "out_edufine.pdf")
+	start := time.Now()
 	res, err := CompressAndMerge([]string{inPDF}, outPDF, nil)
+	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("CompressAndMerge failed: %v", err)
 	}
 
-	t.Logf("Edufine mode: %.2f MB -> %.2f MB (passes=%d, dpi=%d, q=%d, pages=%d)",
+	t.Logf("Edufine mode: %.2f MB -> %.2f MB (passes=%d, dpi=%d, q=%d, pages=%d, elapsed=%v)",
 		float64(res.OriginalSize)/(1024*1024),
 		float64(res.CompressedSize)/(1024*1024),
-		res.Passes, res.UsedDPI, res.UsedQuality, res.PageCount)
+		res.Passes, res.UsedDPI, res.UsedQuality, res.PageCount, elapsed)
 
 	if res.PageCount != 4 {
 		t.Fatalf("expected 4 pages, got %d", res.PageCount)
@@ -103,6 +106,37 @@ func TestCompressEdufineUnder10MB(t *testing.T) {
 	}
 	if res.CompressedSize >= res.OriginalSize/2 {
 		t.Fatalf("expected >50%% reduction, orig=%d comp=%d", res.OriginalSize, res.CompressedSize)
+	}
+	if res.NeedsRasterFallback {
+		t.Fatalf("expected NeedsRasterFallback=false, got true")
+	}
+}
+
+func TestCompressMultiPassParallel(t *testing.T) {
+	dir := t.TempDir()
+	inPDF := buildLargeScannedPDF(t, dir, "multi_pass_scan", 8, 2200, 3000)
+
+	outPDF := filepath.Join(dir, "out_multipass.pdf")
+	start := time.Now()
+	res, err := CompressAndMerge([]string{inPDF}, outPDF, nil)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("CompressAndMerge multi-pass failed: %v", err)
+	}
+
+	t.Logf("Multi-pass parallel: %.2f MB -> %.2f MB (passes=%d, dpi=%d, q=%d, pages=%d, elapsed=%v)",
+		float64(res.OriginalSize)/(1024*1024),
+		float64(res.CompressedSize)/(1024*1024),
+		res.Passes, res.UsedDPI, res.UsedQuality, res.PageCount, elapsed)
+
+	if res.PageCount != 8 {
+		t.Fatalf("expected 8 pages, got %d", res.PageCount)
+	}
+	if res.Passes < 2 {
+		t.Fatalf("expected multi-pass compression (passes >= 2), got %d", res.Passes)
+	}
+	if res.CompressedSize > TargetEdufineBytes {
+		t.Fatalf("expected compressed size <= %d, got %d", TargetEdufineBytes, res.CompressedSize)
 	}
 	if res.NeedsRasterFallback {
 		t.Fatalf("expected NeedsRasterFallback=false, got true")

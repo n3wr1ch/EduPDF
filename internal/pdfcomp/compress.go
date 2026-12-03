@@ -13,7 +13,10 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
@@ -27,6 +30,9 @@ const (
 
 	minImageBytesToProcess = 4096
 	maxStreamDecodeBytes   = 256 * 1024 * 1024
+	maxDecodedCacheBytes   = 256 << 20
+	estimateMarginBytes    = 256 * 1024
+	maxParallelWorkers     = 8
 )
 
 func init() {
@@ -164,38 +170,89 @@ func CompressAndMerge(inputPaths []string, outputPath string, onProgress Progres
 	bestSize := srcStat.Size()
 	bestDPI := 0
 	bestQuality := 0
+	bestPageCount := 0
 	hasBest := false
 	passesRun := 0
 
-	for idx, spec := range passes {
-		passesRun = idx + 1
-		pct := 18 + int(float64(idx+1)/float64(len(passes))*68)
-		if spec.DPI == 0 {
-			reportProgress(onProgress, pct, fmt.Sprintf("최적화 %d/%d단계 진행 중 (원본 해상도 보존 · 고화질 압축)...", idx+1, len(passes)))
+	ctx, err := readPDFContext(srcPath)
+	if err == nil {
+		jobs, totalImageRawBytes, totalDecodedBytes := collectImageJobs(ctx)
+		defer func() {
+			for i := range jobs {
+				jobs[i].decoded = nil
+			}
+		}()
+
+		nonImageOverhead := srcStat.Size() - totalImageRawBytes
+		if nonImageOverhead < 0 {
+			nonImageOverhead = 0
+		}
+		useDecodedCache := totalDecodedBytes <= maxDecodedCacheBytes
+		ctxDirty := false
+
+		if len(jobs) == 0 {
+			passesRun = 1
+			reportProgress(onProgress, 65, "PDF 구조 경량 최적화 중...")
+			passOut := filepath.Join(workDir, "pass_1.pdf")
+			if size, pages, wErr := applyEncodedResultsAndWrite(ctx, nil, nil, passOut); wErr == nil {
+				bestPath = passOut
+				bestSize = size
+				bestDPI = passes[0].DPI
+				bestQuality = passes[0].Quality
+				bestPageCount = pages
+				hasBest = true
+			}
 		} else {
-			reportProgress(onProgress, pct, fmt.Sprintf("최적화 %d/%d단계 진행 중 (해상도 %d DPI · 품질 %d)...", idx+1, len(passes), spec.DPI, spec.Quality))
-		}
+			for idx, spec := range passes {
+				passesRun = idx + 1
+				pct := 18 + int(float64(idx+1)/float64(len(passes))*68)
+				if spec.DPI == 0 {
+					reportProgress(onProgress, pct, fmt.Sprintf("최적화 %d/%d단계 진행 중 (원본 해상도 보존 · 고화질 압축)...", idx+1, len(passes)))
+				} else {
+					reportProgress(onProgress, pct, fmt.Sprintf("최적화 %d/%d단계 진행 중 (해상도 %d DPI · 품질 %d)...", idx+1, len(passes), spec.DPI, spec.Quality))
+				}
 
-		passOut := filepath.Join(workDir, fmt.Sprintf("pass_%d.pdf", idx+1))
-		if err := compressOnce(srcPath, passOut, spec); err != nil {
-			continue
-		}
+				results, totalImgBytes := encodePassParallel(jobs, spec, useDecodedCache)
+				estimatedSize := nonImageOverhead + totalImgBytes
+				isFinalPass := idx == len(passes)-1
+				mayShrinkNonImage := idx == 0 && nonImageOverhead > TargetEdufineBytes/2
 
-		st, err := os.Stat(passOut)
-		if err != nil {
-			continue
-		}
+				if estimatedSize > TargetEdufineBytes+estimateMarginBytes && !isFinalPass && !mayShrinkNonImage {
+					continue
+				}
 
-		if !hasBest || st.Size() < bestSize {
-			bestPath = passOut
-			bestSize = st.Size()
-			bestDPI = spec.DPI
-			bestQuality = spec.Quality
-			hasBest = true
-		}
+				if ctxDirty {
+					ctx, err = readPDFContext(srcPath)
+					if err != nil {
+						break
+					}
+					ctxDirty = false
+				}
 
-		if bestSize <= TargetEdufineBytes {
-			break
+				passOut := filepath.Join(workDir, fmt.Sprintf("pass_%d.pdf", idx+1))
+				size, pages, wErr := applyEncodedResultsAndWrite(ctx, jobs, results, passOut)
+				ctxDirty = true
+				if wErr != nil {
+					continue
+				}
+
+				if adjusted := size - totalImgBytes; adjusted >= 0 {
+					nonImageOverhead = adjusted
+				}
+
+				if !hasBest || size < bestSize {
+					bestPath = passOut
+					bestSize = size
+					bestDPI = spec.DPI
+					bestQuality = spec.Quality
+					bestPageCount = pages
+					hasBest = true
+				}
+
+				if bestSize <= TargetEdufineBytes {
+					break
+				}
+			}
 		}
 	}
 
@@ -203,9 +260,11 @@ func CompressAndMerge(inputPaths []string, outputPath string, onProgress Progres
 	if len(inputPaths) == 1 && bestSize >= originalSize {
 		bestPath = srcPath
 		bestSize = originalSize
+		bestPageCount = 0
 	} else if len(inputPaths) > 1 && srcStat.Size() < bestSize {
 		bestPath = srcPath
 		bestSize = srcStat.Size()
+		bestPageCount = 0
 	}
 
 	reportProgress(onProgress, 92, "최종 PDF 파일 저장 중...")
@@ -213,9 +272,12 @@ func CompressAndMerge(inputPaths []string, outputPath string, onProgress Progres
 		return nil, fmt.Errorf("결과 파일 저장 실패: %w", err)
 	}
 
-	pageCount, err := countPagesRelaxed(outputPath)
-	if err != nil {
-		return nil, fmt.Errorf("생성된 PDF 검증 실패: %w", err)
+	pageCount := bestPageCount
+	if pageCount <= 0 {
+		pageCount, err = countPagesRelaxed(outputPath)
+		if err != nil {
+			return nil, fmt.Errorf("생성된 PDF 검증 실패: %w", err)
+		}
 	}
 
 	finalStat, err := os.Stat(outputPath)
@@ -252,55 +314,342 @@ func MergeFiles(inputPaths []string, outPath string) error {
 	return api.MergeCreateFile(context.Background(), inputPaths, outPath, false, conf)
 }
 
-func compressOnce(srcPath, outPath string, spec passSpec) error {
-	c := context.Background()
+type imageDecodeMode uint8
+
+const (
+	decodeDCT imageDecodeMode = iota
+	decodeFlateDCT
+	decodeRawOrFlate
+)
+
+type imageJob struct {
+	objNr        int
+	origRawLen   int
+	w            int
+	h            int
+	hasSMask     bool
+	isStrip      bool
+	mode         imageDecodeMode
+	rawBytes     []byte
+	isGray       bool
+	colorComp    int
+	cmykInverted bool
+	sdForDecode  types.StreamDict
+	decodeTried  bool
+	decodeOK     bool
+	decoded      image.Image
+	decodedGray  bool
+}
+
+type encodedImageResult struct {
+	changed   bool
+	jpegBytes []byte
+	newW      int
+	newH      int
+	isGray    bool
+}
+
+func readPDFContext(srcPath string) (*model.Context, error) {
 	f, err := os.Open(srcPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer f.Close()
 
-	conf := newRelaxedConfig()
-	ctx, err := api.ReadAndValidate(c, f, conf)
-	if err != nil {
-		return err
-	}
+	return api.ReadAndValidate(context.Background(), f, newRelaxedConfig())
+}
 
+func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64) {
 	maskObjNrs := collectMaskObjectNumbers(ctx)
-	maxLongEdge := 0
-	if spec.DPI > 0 {
-		maxLongEdge = int(math.Round(11.69 * float64(spec.DPI)))
-	}
+	var jobs []imageJob
+	var totalOrigRaw int64
+	var totalDecoded int64
 
 	for objNr, entry := range ctx.XRefTable.Table {
-		if entry == nil || entry.Free {
-			continue
-		}
-		if maskObjNrs[objNr] {
+		if entry == nil || entry.Free || maskObjNrs[objNr] {
 			continue
 		}
 		sd, ok := entry.Object.(types.StreamDict)
 		if !ok || !isImageStream(sd) {
 			continue
 		}
-		if updated, changed := recompressImageStream(ctx, &sd, maxLongEdge, spec); changed {
-			entry.Object = updated
+		if len(sd.Raw) < minImageBytesToProcess {
+			continue
 		}
+		if im := sd.BooleanEntry("ImageMask"); im != nil && *im {
+			continue
+		}
+		// Color-key or stencil Mask depends on exact lossless pixel values.
+		if sd.Dict.HasEntry("Mask") {
+			continue
+		}
+		if sd.HasEntry("SMaskInData") {
+			if v := sd.IntEntry("SMaskInData"); v != nil && *v != 0 {
+				continue
+			}
+		}
+
+		w, h, ok := resolveImageDimensions(ctx, &sd)
+		if !ok || (w <= 64 && h <= 64) {
+			continue
+		}
+
+		fpl := nonCryptFilters(&sd)
+		job := imageJob{
+			objNr:      objNr,
+			origRawLen: len(sd.Raw),
+			w:          w,
+			h:          h,
+			hasSMask:   sd.Dict.HasEntry("SMask"),
+			isStrip:    isTiledStripImage(w, h),
+		}
+
+		switch {
+		case len(fpl) == 1 && fpl[0].Name == "DCTDecode":
+			job.mode = decodeDCT
+			job.rawBytes = sd.Raw
+			job.cmykInverted = isCMYKDecodeInverted(ctx, &sd)
+		case isFlateDCTPipeline(&sd):
+			job.mode = decodeFlateDCT
+			job.rawBytes = sd.Raw
+			job.cmykInverted = isCMYKDecodeInverted(ctx, &sd)
+		case len(fpl) == 0 || (len(fpl) == 1 && fpl[0].Name == "FlateDecode"):
+			bpc := 8
+			if bpcPtr := sd.IntEntry("BitsPerComponent"); bpcPtr != nil {
+				bpc = *bpcPtr
+			}
+			if bpc != 8 {
+				continue
+			}
+			comp, isGray, ok := resolveColorComponents(ctx, &sd)
+			if !ok {
+				continue
+			}
+			job.mode = decodeRawOrFlate
+			job.isGray = isGray
+			job.colorComp = comp
+			sdCopy := sd
+			sdCopy.Dict = sd.Dict.Clone().(types.Dict)
+			sdCopy.Content = nil
+			job.sdForDecode = sdCopy
+		default:
+			continue
+		}
+
+		bytesPerPixel := int64(4)
+		if job.isGray {
+			bytesPerPixel = 1
+		}
+		totalOrigRaw += int64(job.origRawLen)
+		totalDecoded += int64(w) * int64(h) * bytesPerPixel
+		jobs = append(jobs, job)
 	}
 
+	return jobs, totalOrigRaw, totalDecoded
+}
+
+func decodeJobImage(job *imageJob) (image.Image, bool, bool) {
+	switch job.mode {
+	case decodeDCT:
+		return decodeJPEGBytes(job.rawBytes, job.w, job.h, job.cmykInverted)
+	case decodeFlateDCT:
+		jpegBytes, err := decompressZlib(job.rawBytes)
+		if err != nil {
+			return nil, false, false
+		}
+		return decodeJPEGBytes(jpegBytes, job.w, job.h, job.cmykInverted)
+	case decodeRawOrFlate:
+		sdCopy := job.sdForDecode
+		sdCopy.Content = nil
+		if err := sdCopy.DecodeWithLimit(maxStreamDecodeBytes); err != nil {
+			return nil, false, false
+		}
+		expected := job.w * job.h * job.colorComp
+		if len(sdCopy.Content) < expected {
+			return nil, false, false
+		}
+		if job.isGray {
+			gray := image.NewGray(image.Rect(0, 0, job.w, job.h))
+			copy(gray.Pix, sdCopy.Content[:expected])
+			return gray, true, true
+		}
+		rgba := image.NewRGBA(image.Rect(0, 0, job.w, job.h))
+		data := sdCopy.Content
+		pix := rgba.Pix
+		pixels := job.w * job.h
+		for i := 0; i < pixels; i++ {
+			srcIdx := i * 3
+			dstIdx := i * 4
+			pix[dstIdx] = data[srcIdx]
+			pix[dstIdx+1] = data[srcIdx+1]
+			pix[dstIdx+2] = data[srcIdx+2]
+			pix[dstIdx+3] = 255
+		}
+		return rgba, false, true
+	default:
+		return nil, false, false
+	}
+}
+
+func encodeOneJob(job *imageJob, maxLongEdge int, quality int, useDecodedCache bool) encodedImageResult {
+	var img image.Image
+	var isGray bool
+	var ok bool
+
+	if useDecodedCache {
+		if !job.decodeTried {
+			job.decoded, job.decodedGray, job.decodeOK = decodeJobImage(job)
+			job.decodeTried = true
+		}
+		img, isGray, ok = job.decoded, job.decodedGray, job.decodeOK
+	} else {
+		img, isGray, ok = decodeJobImage(job)
+	}
+	if !ok {
+		return encodedImageResult{}
+	}
+
+	effectiveLongEdge := 0
+	if maxLongEdge > 0 && !job.hasSMask {
+		effectiveLongEdge = maxLongEdge
+	}
+
+	resized := resizeIfNeeded(img, effectiveLongEdge, isGray, job.isStrip)
+	bounds := resized.Bounds()
+	newW, newH := bounds.Dx(), bounds.Dy()
+
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, resized, &jpeg.Options{Quality: quality}); err != nil {
+		return encodedImageResult{}
+	}
+
+	jpegBytes := buf.Bytes()
+	if len(jpegBytes) >= job.origRawLen {
+		return encodedImageResult{}
+	}
+
+	return encodedImageResult{
+		changed:   true,
+		jpegBytes: jpegBytes,
+		newW:      newW,
+		newH:      newH,
+		isGray:    isGray,
+	}
+}
+
+func encodePassParallel(jobs []imageJob, spec passSpec, useDecodedCache bool) ([]encodedImageResult, int64) {
+	maxLongEdge := 0
+	if spec.DPI > 0 {
+		maxLongEdge = int(math.Round(11.69 * float64(spec.DPI)))
+	}
+
+	results := make([]encodedImageResult, len(jobs))
+	workers := runtime.GOMAXPROCS(0)
+	if workers > maxParallelWorkers {
+		workers = maxParallelWorkers
+	}
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+
+	if workers <= 1 {
+		for i := range jobs {
+			results[i] = encodeOneJob(&jobs[i], maxLongEdge, spec.Quality, useDecodedCache)
+		}
+	} else {
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(jobs) {
+						return
+					}
+					results[idx] = encodeOneJob(&jobs[idx], maxLongEdge, spec.Quality, useDecodedCache)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	var totalImgBytes int64
+	for i := range jobs {
+		if results[i].changed {
+			totalImgBytes += int64(len(results[i].jpegBytes))
+		} else {
+			totalImgBytes += int64(jobs[i].origRawLen)
+		}
+	}
+	return results, totalImgBytes
+}
+
+func applyEncodedResultsAndWrite(ctx *model.Context, jobs []imageJob, results []encodedImageResult, outPath string) (int64, int, error) {
+	for i := range jobs {
+		if !results[i].changed {
+			continue
+		}
+		entry := ctx.XRefTable.Table[jobs[i].objNr]
+		if entry == nil || entry.Free {
+			continue
+		}
+		sd, ok := entry.Object.(types.StreamDict)
+		if !ok {
+			continue
+		}
+
+		res := results[i]
+		l := int64(len(res.jpegBytes))
+		updated := sd
+		updated.Raw = res.jpegBytes
+		updated.Content = nil
+		updated.StreamLength = &l
+		updated.StreamLengthObjNr = nil
+		updated.FilterPipeline = []types.PDFFilter{{Name: "DCTDecode"}}
+
+		newDict := updated.Dict.Clone().(types.Dict)
+		newDict.Update("Filter", types.Name("DCTDecode"))
+		newDict.Update("Width", types.Integer(res.newW))
+		newDict.Update("Height", types.Integer(res.newH))
+		newDict.Update("BitsPerComponent", types.Integer(8))
+		if res.isGray {
+			newDict.Update("ColorSpace", types.Name("DeviceGray"))
+		} else {
+			newDict.Update("ColorSpace", types.Name("DeviceRGB"))
+		}
+		newDict.Update("Length", types.Integer(l))
+		newDict.Delete("DecodeParms")
+		newDict.Delete("Decode")
+		newDict.Delete("Intent")
+		newDict.Delete("ColorTransform")
+		newDict.Delete("Interpolate")
+		updated.Dict = newDict
+
+		entry.Object = updated
+	}
+
+	c := context.Background()
 	if err := api.OptimizeContext(c, ctx); err != nil {
-		return err
+		return 0, 0, err
 	}
 
 	if err := api.WriteContextFile(c, ctx, outPath); err != nil {
-		return err
+		return 0, 0, err
 	}
 
-	if _, err := countPagesRelaxed(outPath); err != nil {
-		return err
+	pages, err := countPagesRelaxed(outPath)
+	if err != nil {
+		return 0, 0, err
 	}
 
-	return nil
+	st, err := os.Stat(outPath)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	return st.Size(), pages, nil
 }
 
 func collectMaskObjectNumbers(ctx *model.Context) map[int]bool {
@@ -349,82 +698,23 @@ func isFlateDCTPipeline(sd *types.StreamDict) bool {
 	return len(fpl) == 2 && fpl[0].Name == "FlateDecode" && fpl[1].Name == "DCTDecode"
 }
 
-func recompressImageStream(ctx *model.Context, sd *types.StreamDict, maxLongEdge int, spec passSpec) (types.StreamDict, bool) {
-	if len(sd.Raw) < minImageBytesToProcess {
-		return *sd, false
+func decodeJPEGBytes(rawJPEG []byte, w, h int, cmykInverted bool) (image.Image, bool, bool) {
+	img, err := jpeg.Decode(bytes.NewReader(rawJPEG))
+	if err != nil {
+		return nil, false, false
 	}
-	if im := sd.BooleanEntry("ImageMask"); im != nil && *im {
-		return *sd, false
+	b := img.Bounds()
+	if b.Dx() != w || b.Dy() != h {
+		return nil, false, false
 	}
-	// Color-key or stencil Mask depends on exact lossless pixel values.
-	if sd.Dict.HasEntry("Mask") {
-		return *sd, false
+	switch v := img.(type) {
+	case *image.Gray:
+		return v, true, true
+	case *image.CMYK:
+		return cmykToRGBA(v, cmykInverted), false, true
+	default:
+		return img, false, true
 	}
-	if sd.HasEntry("SMaskInData") {
-		if v := sd.IntEntry("SMaskInData"); v != nil && *v != 0 {
-			return *sd, false
-		}
-	}
-
-	w, h, ok := resolveImageDimensions(ctx, sd)
-	if !ok || (w <= 64 && h <= 64) {
-		return *sd, false
-	}
-
-	img, isGray, ok := decodePDFImage(ctx, sd, w, h)
-	if !ok {
-		return *sd, false
-	}
-
-	hasSMask := sd.Dict.HasEntry("SMask")
-	isStrip := isTiledStripImage(w, h)
-
-	effectiveLongEdge := 0
-	if maxLongEdge > 0 && !hasSMask {
-		effectiveLongEdge = maxLongEdge
-	}
-
-	resized := resizeIfNeeded(img, effectiveLongEdge, isGray, isStrip)
-	bounds := resized.Bounds()
-	newW, newH := bounds.Dx(), bounds.Dy()
-
-	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, resized, &jpeg.Options{Quality: spec.Quality}); err != nil {
-		return *sd, false
-	}
-
-	jpegBytes := buf.Bytes()
-	if len(jpegBytes) >= len(sd.Raw) {
-		return *sd, false
-	}
-
-	l := int64(len(jpegBytes))
-	updated := *sd
-	updated.Raw = jpegBytes
-	updated.Content = nil
-	updated.StreamLength = &l
-	updated.StreamLengthObjNr = nil
-	updated.FilterPipeline = []types.PDFFilter{{Name: "DCTDecode"}}
-
-	newDict := updated.Dict.Clone().(types.Dict)
-	newDict.Update("Filter", types.Name("DCTDecode"))
-	newDict.Update("Width", types.Integer(newW))
-	newDict.Update("Height", types.Integer(newH))
-	newDict.Update("BitsPerComponent", types.Integer(8))
-	if isGray {
-		newDict.Update("ColorSpace", types.Name("DeviceGray"))
-	} else {
-		newDict.Update("ColorSpace", types.Name("DeviceRGB"))
-	}
-	newDict.Update("Length", types.Integer(l))
-	newDict.Delete("DecodeParms")
-	newDict.Delete("Decode")
-	newDict.Delete("Intent")
-	newDict.Delete("ColorTransform")
-	newDict.Delete("Interpolate")
-	updated.Dict = newDict
-
-	return updated, true
 }
 
 func resolveImageDimensions(ctx *model.Context, sd *types.StreamDict) (int, int, bool) {
@@ -463,89 +753,6 @@ func decompressZlib(raw []byte) ([]byte, error) {
 		return nil, fmt.Errorf("decoded stream exceeds limit")
 	}
 	return out.Bytes(), nil
-}
-
-func decodeJPEGImage(ctx *model.Context, sd *types.StreamDict, rawJPEG []byte, w, h int) (image.Image, bool, bool) {
-	img, err := jpeg.Decode(bytes.NewReader(rawJPEG))
-	if err != nil {
-		return nil, false, false
-	}
-	b := img.Bounds()
-	if b.Dx() != w || b.Dy() != h {
-		return nil, false, false
-	}
-	switch v := img.(type) {
-	case *image.Gray:
-		return v, true, true
-	case *image.CMYK:
-		inverted := isCMYKDecodeInverted(ctx, sd)
-		return cmykToRGBA(v, inverted), false, true
-	default:
-		return img, false, true
-	}
-}
-
-func decodePDFImage(ctx *model.Context, sd *types.StreamDict, w, h int) (image.Image, bool, bool) {
-	fpl := nonCryptFilters(sd)
-
-	if len(fpl) == 1 && fpl[0].Name == "DCTDecode" {
-		return decodeJPEGImage(ctx, sd, sd.Raw, w, h)
-	}
-
-	if isFlateDCTPipeline(sd) {
-		jpegBytes, err := decompressZlib(sd.Raw)
-		if err != nil {
-			return nil, false, false
-		}
-		return decodeJPEGImage(ctx, sd, jpegBytes, w, h)
-	}
-
-	if len(fpl) == 0 || (len(fpl) == 1 && fpl[0].Name == "FlateDecode") {
-		bpc := 8
-		if bpcPtr := sd.IntEntry("BitsPerComponent"); bpcPtr != nil {
-			bpc = *bpcPtr
-		}
-		if bpc != 8 {
-			return nil, false, false
-		}
-
-		comp, isGray, ok := resolveColorComponents(ctx, sd)
-		if !ok {
-			return nil, false, false
-		}
-
-		sdCopy := *sd
-		sdCopy.Content = nil
-		if err := sdCopy.DecodeWithLimit(maxStreamDecodeBytes); err != nil {
-			return nil, false, false
-		}
-
-		expected := w * h * comp
-		if len(sdCopy.Content) < expected {
-			return nil, false, false
-		}
-
-		if isGray {
-			gray := image.NewGray(image.Rect(0, 0, w, h))
-			copy(gray.Pix, sdCopy.Content[:expected])
-			return gray, true, true
-		}
-
-		rgba := image.NewRGBA(image.Rect(0, 0, w, h))
-		data := sdCopy.Content
-		pix := rgba.Pix
-		for i := 0; i < w*h; i++ {
-			srcIdx := i * 3
-			dstIdx := i * 4
-			pix[dstIdx] = data[srcIdx]
-			pix[dstIdx+1] = data[srcIdx+1]
-			pix[dstIdx+2] = data[srcIdx+2]
-			pix[dstIdx+3] = 255
-		}
-		return rgba, false, true
-	}
-
-	return nil, false, false
 }
 
 func resolveColorComponents(ctx *model.Context, sd *types.StreamDict) (comp int, isGray bool, ok bool) {
@@ -620,18 +827,26 @@ func isCMYKDecodeInverted(ctx *model.Context, sd *types.StreamDict) bool {
 
 func cmykToRGBA(src *image.CMYK, inverted bool) *image.RGBA {
 	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
 	dst := image.NewRGBA(b)
-	for y := b.Min.Y; y < b.Max.Y; y++ {
-		for x := b.Min.X; x < b.Max.X; x++ {
-			c := src.CMYKAt(x, y)
+	for y := 0; y < h; y++ {
+		srcRow := y * src.Stride
+		dstRow := y * dst.Stride
+		for x := 0; x < w; x++ {
+			si := srcRow + x*4
+			di := dstRow + x*4
+			c, m, yel, k := src.Pix[si], src.Pix[si+1], src.Pix[si+2], src.Pix[si+3]
 			if inverted {
-				c.C = 255 - c.C
-				c.M = 255 - c.M
-				c.Y = 255 - c.Y
-				c.K = 255 - c.K
+				c = 255 - c
+				m = 255 - m
+				yel = 255 - yel
+				k = 255 - k
 			}
-			r, g, bl := color.CMYKToRGB(c.C, c.M, c.Y, c.K)
-			dst.SetRGBA(x, y, color.RGBA{R: r, G: g, B: bl, A: 255})
+			r, g, bl := color.CMYKToRGB(c, m, yel, k)
+			dst.Pix[di] = r
+			dst.Pix[di+1] = g
+			dst.Pix[di+2] = bl
+			dst.Pix[di+3] = 255
 		}
 	}
 	return dst
