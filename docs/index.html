@@ -548,6 +548,7 @@
         </nav>
         <a
           class="nav-cta"
+          data-latest-download
           href="https://github.com/n3wr1ch/EduPDF/releases/latest/download/EduPDF-windows-x64.zip"
         >
           무료 다운로드 (ZIP)
@@ -560,7 +561,7 @@
         <div>
           <div class="badge">
             <span class="badge-dot"></span>
-            Windows 64-bit 단독 실행 · 무료 오픈소스 · v1.1.0
+            Windows 64-bit 단독 실행 · 무료 오픈소스 · <span data-latest-version>v1.1.0</span>
           </div>
           <h1>
             에듀파인 10MB 제한,<br />
@@ -573,9 +574,10 @@
           <div class="hero-actions">
             <a
               class="btn-primary"
+              data-latest-download
               href="https://github.com/n3wr1ch/EduPDF/releases/latest/download/EduPDF-windows-x64.zip"
             >
-              Windows 무료 다운로드 (v1.1.0 · ZIP)
+              Windows 무료 다운로드 (<span data-latest-version>v1.1.0</span> · ZIP)
             </a>
             <a
               class="btn-secondary"
@@ -587,7 +589,7 @@
             </a>
           </div>
           <div class="hero-meta">
-            ZIP 압축 배포 (~7 MB) · 압축 해제 후 <code>에듀PDF.exe</code> 바로 실행 · 자동 업데이트 지원 · MIT 오픈소스
+            ZIP 압축 배포 (<span data-latest-size>~7.2 MB</span>) · 압축 해제 후 <code>에듀PDF.exe</code> 바로 실행 · 자동 업데이트 지원 · MIT 오픈소스
           </div>
         </div>
 
@@ -784,5 +786,74 @@
         </div>
       </div>
     </footer>
+
+    <script>
+      (function syncLatestRelease() {
+        var apiUrl = "https://api.github.com/repos/n3wr1ch/EduPDF/releases/latest";
+
+        function pickWindowsAsset(assets) {
+          if (!Array.isArray(assets)) return null;
+          var valid = assets.filter(function (a) {
+            if (!a || !a.name || !a.browser_download_url) return false;
+            var lower = a.name.toLowerCase();
+            return lower.endsWith(".zip") || lower.endsWith(".exe");
+          });
+          var isOtherOS = function (n) {
+            return /(linux|darwin|macos|osx|arm64|386|x86)/.test(n);
+          };
+          var tier1 = valid.find(function (a) {
+            var n = a.name.toLowerCase();
+            return n.endsWith(".zip") && n.includes("windows") && (n.includes("x64") || n.includes("amd64")) && !isOtherOS(n);
+          });
+          if (tier1) return tier1;
+          var tier2 = valid.find(function (a) {
+            var n = a.name.toLowerCase();
+            return n.endsWith(".zip") && !isOtherOS(n);
+          });
+          if (tier2) return tier2;
+          return (
+            valid.find(function (a) {
+              var n = a.name.toLowerCase();
+              return n.endsWith(".exe") && !isOtherOS(n);
+            }) || null
+          );
+        }
+
+        fetch(apiUrl, { headers: { Accept: "application/vnd.github+json" } })
+          .then(function (res) {
+            if (!res.ok) throw new Error("status " + res.status);
+            return res.json();
+          })
+          .then(function (data) {
+            if (data && typeof data.tag_name === "string" && data.tag_name.trim()) {
+              var tag = data.tag_name.trim();
+              if (!tag.startsWith("v")) tag = "v" + tag;
+              document.querySelectorAll("[data-latest-version]").forEach(function (el) {
+                el.textContent = tag;
+              });
+            }
+            var asset = pickWindowsAsset(data && data.assets);
+            if (
+              asset &&
+              typeof asset.browser_download_url === "string" &&
+              (asset.browser_download_url.startsWith("https://github.com/") ||
+                asset.browser_download_url.startsWith("https://objects.githubusercontent.com/"))
+            ) {
+              document.querySelectorAll("[data-latest-download]").forEach(function (el) {
+                el.setAttribute("href", asset.browser_download_url);
+              });
+              if (typeof asset.size === "number" && asset.size > 0) {
+                var mb = (asset.size / (1024 * 1024)).toFixed(1) + " MB";
+                document.querySelectorAll("[data-latest-size]").forEach(function (el) {
+                  el.textContent = mb;
+                });
+              }
+            }
+          })
+          .catch(function () {
+            // Keep static fallback URLs and version labels when offline or rate-limited.
+          });
+      })();
+    </script>
   </body>
 </html>

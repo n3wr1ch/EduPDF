@@ -8,7 +8,7 @@
       <img src="https://img.shields.io/badge/홈페이지-GitHub%20Pages-4f46e5?style=for-the-badge" alt="공식 홈페이지" />
     </a>
     <a href="https://github.com/n3wr1ch/EduPDF/releases/latest">
-      <img src="https://img.shields.io/badge/다운로드-Windows%20v1.1.0-059669?style=for-the-badge" alt="최신 릴리스 다운로드" />
+      <img src="https://img.shields.io/github/v/release/n3wr1ch/EduPDF?label=%EB%8B%A4%EC%9A%B4%EB%A1%9C%EB%93%9C&color=059669&style=for-the-badge" alt="최신 릴리스 다운로드" />
     </a>
     <img src="https://img.shields.io/badge/Go-1.26-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go" />
     <img src="https://img.shields.io/badge/Wails-v2.12-df0000?style=for-the-badge" alt="Wails v2" />
@@ -20,7 +20,7 @@
   <p>
     <a href="https://n3wr1ch.github.io/EduPDF/"><strong>🌐 공식 홈페이지 바로가기</strong></a>
     &nbsp;·&nbsp;
-    <a href="https://github.com/n3wr1ch/EduPDF/releases/latest/download/EduPDF-windows-x64.zip"><strong>⬇️ Windows 다운로드 (v1.1.0 · ZIP 압축 해제 후 실행)</strong></a>
+    <a href="https://github.com/n3wr1ch/EduPDF/releases/latest/download/EduPDF-windows-x64.zip"><strong>⬇️ Windows 최신 버전 다운로드 (ZIP 압축 해제 후 실행)</strong></a>
   </p>
 </div>
 
