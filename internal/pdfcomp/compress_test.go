@@ -10,6 +10,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"math/bits"
 	"os"
 	"path/filepath"
@@ -802,17 +803,17 @@ func verifyTopWhiteBottomBlackOutput(t *testing.T, outPDF string, wantW, wantH i
 	}
 }
 
-func TestCompressDCTCMYKWithAdobeDecode(t *testing.T) {
-	const w, h = 128, 128
+type adobeCMYKTestCase struct {
+	name           string
+	adobeTransform byte
+	topVal         [4]byte
+	botVal         [4]byte
+	withDecode10   bool
+	dualFlateDCT   bool
+}
 
-	cases := []struct {
-		name           string
-		adobeTransform byte
-		topVal         [4]byte
-		botVal         [4]byte
-		withDecode10   bool
-		dualFlateDCT   bool
-	}{
+func TestCompressDCTCMYKWithAdobeDecode(t *testing.T) {
+	cases := []adobeCMYKTestCase{
 		{
 			name:           "CMYK_APP14_0_WithDecode10",
 			adobeTransform: 0,
@@ -856,59 +857,70 @@ func TestCompressDCTCMYKWithAdobeDecode(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			jpgBytes := build4CompAdobeJPEG(w, h, tc.adobeTransform, tc.topVal, tc.botVal)
-
-			inPDF := makeSingleImageTestPDF(t, dir, tc.name, w, h, func(sd *types.StreamDict, _ *model.Context) {
-				raw := jpgBytes
-				if tc.dualFlateDCT {
-					var zbuf bytes.Buffer
-					zw := zlib.NewWriter(&zbuf)
-					if _, err := zw.Write(jpgBytes); err != nil {
-						t.Fatalf("zlib write: %v", err)
-					}
-					if err := zw.Close(); err != nil {
-						t.Fatalf("zlib close: %v", err)
-					}
-					raw = zbuf.Bytes()
-					sd.FilterPipeline = []types.PDFFilter{
-						{Name: "FlateDecode"},
-						{Name: "DCTDecode"},
-					}
-					sd.Dict.Update("Filter", types.NewNameArray("FlateDecode", "DCTDecode"))
-				} else {
-					sd.FilterPipeline = []types.PDFFilter{{Name: "DCTDecode"}}
-					sd.Dict.Update("Filter", types.Name("DCTDecode"))
-				}
-				l := int64(len(raw))
-				sd.Raw = raw
-				sd.Content = nil
-				sd.StreamLength = &l
-				sd.StreamLengthObjNr = nil
-				sd.Dict.Update("ColorSpace", types.Name("DeviceCMYK"))
-				sd.Dict.Update("BitsPerComponent", types.Integer(8))
-				sd.Dict.Update("Width", types.Integer(w))
-				sd.Dict.Update("Height", types.Integer(h))
-				sd.Dict.Update("Length", types.Integer(l))
-				if tc.withDecode10 {
-					sd.Dict.Update("Decode", types.NewIntegerArray(1, 0, 1, 0, 1, 0, 1, 0))
-				} else {
-					sd.Dict.Delete("Decode")
-				}
-			})
-
-			outPDF := filepath.Join(dir, tc.name+"_out.pdf")
-			res, err := CompressAndMerge([]string{inPDF}, outPDF, nil)
-			if err != nil {
-				t.Fatalf("CompressAndMerge failed: %v", err)
-			}
-			if res.CompressedSize >= res.OriginalSize {
-				t.Fatalf("expected size reduction: comp=%d orig=%d", res.CompressedSize, res.OriginalSize)
-			}
-			verifyTopWhiteBottomBlackOutput(t, outPDF, w, h, false)
-		})
+		t.Run(tc.name, func(t *testing.T) { verifyNeutralAdobeCMYK(t, tc) })
 	}
+}
+
+func TestCompressNeutralAdobeCMYKBecomesGray(t *testing.T) {
+	verifyNeutralAdobeCMYK(t, adobeCMYKTestCase{
+		name: "neutral_adobe_cmyk", withDecode10: true,
+		topVal: [4]byte{255, 255, 255, 240}, botVal: [4]byte{255, 255, 255, 16},
+	})
+}
+
+func verifyNeutralAdobeCMYK(t *testing.T, tc adobeCMYKTestCase) {
+	t.Helper()
+	const w, h = 128, 128
+	dir := t.TempDir()
+	jpgBytes := build4CompAdobeJPEG(w, h, tc.adobeTransform, tc.topVal, tc.botVal)
+
+	inPDF := makeSingleImageTestPDF(t, dir, tc.name, w, h, func(sd *types.StreamDict, _ *model.Context) {
+		raw := jpgBytes
+		if tc.dualFlateDCT {
+			var zbuf bytes.Buffer
+			zw := zlib.NewWriter(&zbuf)
+			if _, err := zw.Write(jpgBytes); err != nil {
+				t.Fatalf("zlib write: %v", err)
+			}
+			if err := zw.Close(); err != nil {
+				t.Fatalf("zlib close: %v", err)
+			}
+			raw = zbuf.Bytes()
+			sd.FilterPipeline = []types.PDFFilter{
+				{Name: "FlateDecode"},
+				{Name: "DCTDecode"},
+			}
+			sd.Dict.Update("Filter", types.NewNameArray("FlateDecode", "DCTDecode"))
+		} else {
+			sd.FilterPipeline = []types.PDFFilter{{Name: "DCTDecode"}}
+			sd.Dict.Update("Filter", types.Name("DCTDecode"))
+		}
+		l := int64(len(raw))
+		sd.Raw = raw
+		sd.Content = nil
+		sd.StreamLength = &l
+		sd.StreamLengthObjNr = nil
+		sd.Dict.Update("ColorSpace", types.Name("DeviceCMYK"))
+		sd.Dict.Update("BitsPerComponent", types.Integer(8))
+		sd.Dict.Update("Width", types.Integer(w))
+		sd.Dict.Update("Height", types.Integer(h))
+		sd.Dict.Update("Length", types.Integer(l))
+		if tc.withDecode10 {
+			sd.Dict.Update("Decode", types.NewIntegerArray(1, 0, 1, 0, 1, 0, 1, 0))
+		} else {
+			sd.Dict.Delete("Decode")
+		}
+	})
+
+	outPDF := filepath.Join(dir, tc.name+"_out.pdf")
+	res, err := CompressAndMerge([]string{inPDF}, outPDF, nil)
+	if err != nil {
+		t.Fatalf("CompressAndMerge failed: %v", err)
+	}
+	if res.CompressedSize >= res.OriginalSize {
+		t.Fatalf("expected size reduction: comp=%d orig=%d", res.CompressedSize, res.OriginalSize)
+	}
+	verifyTopWhiteBottomBlackOutput(t, outPDF, w, h, true)
 }
 
 func TestCompressFlateCMYKInvertedDecode(t *testing.T) {
@@ -968,7 +980,7 @@ func TestCompressFlateCMYKInvertedDecode(t *testing.T) {
 	if _, err := CompressAndMerge([]string{inPDF}, outPDF, nil); err != nil {
 		t.Fatalf("CompressAndMerge failed: %v", err)
 	}
-	verifyTopWhiteBottomBlackOutput(t, outPDF, w, h, false)
+	verifyTopWhiteBottomBlackOutput(t, outPDF, w, h, true)
 }
 
 func TestCompressGrayAndRGBInvertedDecode(t *testing.T) {
@@ -1379,6 +1391,98 @@ func TestSmallBudgetUsesSeventhPass(t *testing.T) {
 	if r.Passes != 7 {
 		t.Fatalf("got %d passes, want 7", r.Passes)
 	}
+}
+
+func TestMinQualityForDPI(t *testing.T) {
+	for _, tc := range []struct{ dpi, want int }{
+		{0, 76}, {201, 68}, {200, 68}, {199, 58}, {150, 58},
+		{149, 48}, {120, 48}, {119, 36}, {95, 36}, {94, 30}, {60, 30},
+	} {
+		if got := minQualityForDPI(tc.dpi); got != tc.want {
+			t.Errorf("%d DPI: minimum quality = %d, want %d", tc.dpi, got, tc.want)
+		}
+	}
+}
+
+func TestBinarySearchRefinesQualityToUseTargetBudget(t *testing.T) {
+	dir := t.TempDir()
+	var pngData, pdfData bytes.Buffer
+	if err := png.Encode(&pngData, makeScannedPageImage(83, 1000, 1000)); err != nil {
+		t.Fatal(err)
+	}
+	// A four-inch square scan needs 800 pixels at 200 DPI or 600 at 150 DPI.
+	imp := api.DefaultImportConfig()
+	imp.Pos, imp.Scale = types.Center, 1
+	imp.PageDim = &types.Dim{Width: 288, Height: 288}
+	if err := api.ImportImages(context.Background(), nil, &pdfData, []io.Reader{&pngData}, imp, newRelaxedConfig()); err != nil {
+		t.Fatal(err)
+	}
+	in := filepath.Join(dir, "scan.pdf")
+	if err := os.WriteFile(in, pdfData.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Use actual candidate PDF sizes so metadata and encoder versions don't set the budget.
+	measure := func(t *testing.T, dpi, quality int) (int64, []byte) {
+		t.Helper()
+		ctx, err := readPDFContext(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs, _, _, _ := collectImageJobs(ctx)
+		encoded, _ := encodePassParallel(jobs, passSpec{DPI: dpi, Quality: quality}, false)
+		if len(encoded) != 1 || !encoded[0].changed {
+			t.Fatalf("fixture must produce one JPEG at %d DPI Q%d", dpi, quality)
+		}
+		size, _, err := applyEncodedResultsAndWrite(ctx, jobs, encoded, filepath.Join(dir, "measured.pdf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return size, encoded[0].jpegBytes
+	}
+	high, _ := measure(t, 200, 82)
+	coarse, _ := measure(t, 150, 74)
+	run := func(t *testing.T, target int64, dpi, quality int, wantJPEG []byte) {
+		t.Helper()
+		if high <= target || coarse*100 >= target*88 {
+			t.Fatalf("unexpected coarse sizes: 200 DPI Q82=%d, 150 DPI Q74=%d, target=%d", high, coarse, target)
+		}
+		out := filepath.Join(t.TempDir(), "result.pdf")
+		r, err := CompressAndMergeWithTarget([]string{in}, out, target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.CompressedSize <= coarse || r.CompressedSize > target || r.UsedDPI != dpi || r.UsedQuality != quality || r.NeedsRasterFallback {
+			t.Fatalf("coarse=%d, target=%d, want %d DPI Q%d, got %+v", coarse, target, dpi, quality, r)
+		}
+		ctx, err := readPDFContext(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs, _, _, _ := collectImageJobs(ctx)
+		if len(jobs) != 1 || jobs[0].w != 4*dpi || jobs[0].h != 4*dpi || !bytes.Equal(jobs[0].rawBytes, wantJPEG) {
+			t.Fatalf("output PDF does not contain the winning %d DPI Q%d JPEG", dpi, quality)
+		}
+		t.Logf("200 DPI Q82=%d, 150 DPI Q74=%d, target=%d, saved=%d at %d DPI Q%d", high, coarse, target, r.CompressedSize, dpi, quality)
+	}
+	t.Run("previous DPI", func(t *testing.T) {
+		fit, wantJPEG := measure(t, 200, 76)
+		miss, _ := measure(t, 200, 77)
+		target := (fit + miss) / 2
+		if fit >= target || miss <= target || coarse*4 > target*3 {
+			t.Fatalf("fixture needs Q76 <= target < Q77 and coarse <= 75%%: sizes %d, %d, %d", fit, miss, coarse)
+		}
+		run(t, target, 200, 76, wantJPEG)
+	})
+	t.Run("same DPI", func(t *testing.T) {
+		fit, wantJPEG := measure(t, 150, 82)
+		floor, _ := measure(t, 200, 68)
+		target := (fit + floor) / 2
+		if fit >= target || floor <= target {
+			t.Fatalf("fixture needs 150 DPI Q82=%d to fit below the 200 DPI Q68 floor=%d", fit, floor)
+		}
+		run(t, target, 150, 82, wantJPEG)
+	})
 }
 
 func TestOriginalCandidateHasNoLossySettings(t *testing.T) {
