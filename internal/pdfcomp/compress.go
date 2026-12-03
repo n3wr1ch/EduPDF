@@ -469,6 +469,7 @@ type imageJob struct {
 	objNr                 int
 	origRawLen            int
 	duplicate             bool
+	duplicateKind         encodedKind
 	w                     int
 	h                     int
 	displayWPt            float64
@@ -487,14 +488,40 @@ type imageJob struct {
 	decodeOK              bool
 	decoded               image.Image
 	decodedGray           bool
+	bilevel               bilevelCache
+	mrc                   mrcCache
+	mrcEligible           bool
 }
+
+var enableBilevelG4 = true
+var enableMRC = true
+
+type encodedKind uint8
+
+const (
+	kindJPEG encodedKind = iota
+	kindG4
+	kindMRC
+)
 
 type encodedImageResult struct {
 	changed   bool
+	kind      encodedKind
 	jpegBytes []byte
+	maskG4    []byte
+	maskW     int
+	maskH     int
 	newW      int
 	newH      int
 	isGray    bool
+}
+
+func (r *encodedImageResult) payloadBytes() int64 {
+	size := int64(len(r.jpegBytes))
+	if r.kind == kindMRC {
+		size += int64(len(r.maskG4)) + mrcFormOverhead
+	}
+	return size
 }
 
 func readPDFContext(srcPath string) (*model.Context, error) {
@@ -609,19 +636,40 @@ func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64, bool) {
 			imageGroups[hash] = append(imageGroups[hash], dict)
 		}
 		totalOrigRaw += int64(job.origRawLen)
-		totalDecoded += job.decodedBytes()
 		jobs = append(jobs, job)
 	}
 
 	if len(jobs) > 0 {
 		sizes := collectImageDisplaySizes(ctx)
+		var xobjectOnly map[int]bool
 		for i := range jobs {
-			size, ok := sizes[jobs[i].objNr]
-			jobs[i].displayWPt, jobs[i].displayHPt = size.wPt, size.hPt
-			jobs[i].hasDisplaySize = ok
+			job := &jobs[i]
+			size, ok := sizes[job.objNr]
+			job.displayWPt, job.displayHPt = size.wPt, size.hPt
+			job.hasDisplaySize = ok
+			if enableMRC && !job.isGray && job.scanResolutionEligible() {
+				if xobjectOnly == nil {
+					xobjectOnly = collectImageXObjectOnlyRefs(ctx)
+				}
+				sd := ctx.Table[job.objNr].Object.(types.StreamDict)
+				job.mrcEligible = mrcStructureEligible(job, sd.Dict, xobjectOnly[job.objNr])
+			}
+			totalDecoded += job.decodedBytes()
 		}
 	}
 	return jobs, totalOrigRaw, totalDecoded, hasDuplicateCandidates
+}
+
+func (job *imageJob) sourceDPI() float64 {
+	if !job.hasDisplaySize || job.displayWPt <= 0 || job.displayHPt <= 0 {
+		return 0
+	}
+	return min(float64(job.w)*72/job.displayWPt, float64(job.h)*72/job.displayHPt)
+}
+
+func (job *imageJob) scanResolutionEligible() bool {
+	dpi := job.sourceDPI()
+	return !job.hasSMask && !job.isStrip && int64(job.w)*int64(job.h) <= 40_000_000 && dpi >= 200 && !math.IsInf(dpi, 0)
 }
 
 func (job *imageJob) decodedBytes() int64 {
@@ -768,6 +816,27 @@ func encodeOneJob(job *imageJob, spec passSpec, useDecodedCache bool) encodedIma
 		return encodedImageResult{}
 	}
 
+	if enableBilevelG4 && isGray && job.scanResolutionEligible() {
+		if !job.bilevel.tried {
+			if gray, ok := img.(*image.Gray); ok {
+				job.bilevel = prepareBilevel(gray, job.sourceDPI())
+			}
+		}
+		b := &job.bilevel
+		jpegFraction := 0.70
+		if spec.DPI > 0 && spec.DPI <= 150 {
+			jpegFraction = 1
+		}
+		if b.ok && len(b.g4)+512 < job.origRawLen && float64(len(b.g4)) <= jpegFraction*float64(len(jpegBytes)) {
+			return encodedImageResult{changed: true, kind: kindG4, jpegBytes: b.g4, newW: b.w, newH: b.h, isGray: true}
+		}
+	}
+	if enableMRC && !isGray && job.mrcEligible {
+		if r := job.encodeMRC(img, job.sourceDPI(), spec.Quality, len(jpegBytes), useDecodedCache); r.changed {
+			return r
+		}
+	}
+
 	if len(jpegBytes) >= job.origRawLen {
 		return encodedImageResult{}
 	}
@@ -810,7 +879,7 @@ func encodePassParallel(jobs []imageJob, spec passSpec, useDecodedCache bool) ([
 					if idx >= len(jobs) {
 						return
 					}
-					weight := min(jobs[idx].decodedBytes(), int64(maxDecodedCacheBytes))
+					weight := min(jobs[idx].parallelWorkBytes(spec.DPI), int64(maxDecodedCacheBytes))
 					budget.L.Lock()
 					for weight > available {
 						budget.Wait()
@@ -828,7 +897,25 @@ func encodePassParallel(jobs []imageJob, spec passSpec, useDecodedCache bool) ([
 		wg.Wait()
 	}
 
+	updatePassDuplicates(jobs, results)
 	return results, effectiveImageBytes(jobs, results)
+}
+
+// pdfcpu discovers ordinary image duplicates on write. For MRC the shared
+// layers are known exactly, even before deciding whether this pass fits.
+func updatePassDuplicates(jobs []imageJob, results []encodedImageResult) {
+	seen := make(map[mrcLayerKey]bool)
+	for i := range jobs {
+		job, r := &jobs[i], &results[i]
+		if r.kind == kindMRC {
+			key := r.mrcLayerKey()
+			job.duplicate = seen[key]
+			seen[key] = true
+		} else if job.duplicateKind != r.kind {
+			job.duplicate = false
+		}
+		job.duplicateKind = r.kind
+	}
 }
 
 func hasDuplicateEncodedResults(jobs []imageJob, results []encodedImageResult) bool {
@@ -836,9 +923,12 @@ func hasDuplicateEncodedResults(jobs []imageJob, results []encodedImageResult) b
 		return false
 	}
 	type imageKey struct {
-		hash   [sha256.Size]byte
-		w, h   int
-		isGray bool
+		hash         [sha256.Size]byte
+		maskHash     [sha256.Size]byte
+		kind         encodedKind
+		maskW, maskH int
+		w, h         int
+		isGray       bool
 	}
 	seen := make(map[imageKey]struct{})
 	for i := range jobs {
@@ -846,7 +936,11 @@ func hasDuplicateEncodedResults(jobs []imageJob, results []encodedImageResult) b
 		if !r.changed {
 			continue
 		}
-		key := imageKey{sha256.Sum256(r.jpegBytes), r.newW, r.newH, r.isGray}
+		key := imageKey{hash: sha256.Sum256(r.jpegBytes), kind: r.kind, w: r.newW, h: r.newH, isGray: r.isGray}
+		if r.kind == kindMRC {
+			key.maskHash = sha256.Sum256(r.maskG4)
+			key.maskW, key.maskH = r.maskW, r.maskH
+		}
 		if _, ok := seen[key]; ok {
 			return true
 		}
@@ -862,7 +956,7 @@ func effectiveImageBytes(jobs []imageJob, results []encodedImageResult) int64 {
 			continue
 		}
 		if results[i].changed {
-			totalImgBytes += int64(len(results[i].jpegBytes))
+			totalImgBytes += results[i].payloadBytes()
 		} else {
 			totalImgBytes += int64(jobs[i].origRawLen)
 		}
@@ -870,43 +964,81 @@ func effectiveImageBytes(jobs []imageJob, results []encodedImageResult) int64 {
 	return totalImgBytes
 }
 
+// setEncodedStream installs already encoded bytes without invoking pdfcpu's decoder or encoder.
+func setEncodedStream(sd *types.StreamDict, raw []byte, filter string, parms types.Dict) {
+	length := int64(len(raw))
+	sd.Raw, sd.Content = raw, nil
+	sd.StreamLength, sd.StreamLengthObjNr = &length, nil
+	sd.FilterPipeline = []types.PDFFilter{{Name: filter, DecodeParms: parms}}
+	sd.Update("Filter", types.Name(filter))
+	sd.Update("Length", types.Integer(length))
+	sd.Delete("DecodeParms")
+	if parms != nil {
+		sd.Update("DecodeParms", parms)
+	}
+}
+
+func applyJPEG(sd types.StreamDict, r *encodedImageResult) types.StreamDict {
+	sd.Dict = jpegBaseDict(sd.Dict)
+	sd.Update("Width", types.Integer(r.newW))
+	sd.Update("Height", types.Integer(r.newH))
+	sd.Update("BitsPerComponent", types.Integer(8))
+	if r.isGray {
+		sd.Update("ColorSpace", types.Name("DeviceGray"))
+	} else {
+		sd.Update("ColorSpace", types.Name("DeviceRGB"))
+	}
+	setEncodedStream(&sd, r.jpegBytes, "DCTDecode", nil)
+	return sd
+}
+
+func g4DecodeParms(w, h int) types.Dict {
+	return types.Dict{
+		"K": types.Integer(-1), "Columns": types.Integer(w), "Rows": types.Integer(h),
+		"BlackIs1": types.Boolean(false), "EndOfBlock": types.Boolean(true),
+	}
+}
+
+func applyG4(sd types.StreamDict, r *encodedImageResult) types.StreamDict {
+	sd.Dict = jpegBaseDict(sd.Dict)
+	for _, key := range []string{"ImageMask", "Mask", "SMask"} {
+		sd.Delete(key)
+	}
+	sd.Update("Width", types.Integer(r.newW))
+	sd.Update("Height", types.Integer(r.newH))
+	sd.Update("BitsPerComponent", types.Integer(1))
+	sd.Update("ColorSpace", types.Name("DeviceGray"))
+	setEncodedStream(&sd, r.jpegBytes, "CCITTFaxDecode", g4DecodeParms(r.newW, r.newH))
+	return sd
+}
+
 func applyEncodedResultsAndWrite(ctx *model.Context, jobs []imageJob, results []encodedImageResult, outPath string) (int64, int, error) {
+	layers := make(map[mrcLayerKey]mrcLayerRefs)
 	for i := range jobs {
-		if !results[i].changed {
+		r := &results[i]
+		if !r.changed {
 			continue
 		}
-		entry := ctx.XRefTable.Table[jobs[i].objNr]
+		entry := ctx.Table[jobs[i].objNr]
 		if entry == nil || entry.Free {
 			continue
 		}
 		sd, ok := entry.Object.(types.StreamDict)
-		if !ok {
+		if !ok || !isImageStream(sd) {
 			continue
 		}
-
-		res := results[i]
-		l := int64(len(res.jpegBytes))
-		updated := sd
-		updated.Raw = res.jpegBytes
-		updated.Content = nil
-		updated.StreamLength = &l
-		updated.StreamLengthObjNr = nil
-		updated.FilterPipeline = []types.PDFFilter{{Name: "DCTDecode"}}
-
-		newDict := jpegBaseDict(updated.Dict)
-		newDict.Update("Filter", types.Name("DCTDecode"))
-		newDict.Update("Width", types.Integer(res.newW))
-		newDict.Update("Height", types.Integer(res.newH))
-		newDict.Update("BitsPerComponent", types.Integer(8))
-		if res.isGray {
-			newDict.Update("ColorSpace", types.Name("DeviceGray"))
-		} else {
-			newDict.Update("ColorSpace", types.Name("DeviceRGB"))
+		switch r.kind {
+		case kindJPEG:
+			entry.Object = applyJPEG(sd, r)
+		case kindG4:
+			entry.Object = applyG4(sd, r)
+		case kindMRC:
+			dup, err := applyMRC(ctx, jobs[i].objNr, r, layers)
+			if err != nil {
+				return 0, 0, err
+			}
+			jobs[i].duplicate = dup
 		}
-		newDict.Update("Length", types.Integer(l))
-		updated.Dict = newDict
-
-		entry.Object = updated
 	}
 
 	c := context.Background()
@@ -914,7 +1046,9 @@ func applyEncodedResultsAndWrite(ctx *model.Context, jobs []imageJob, results []
 		return 0, 0, err
 	}
 	for i := range jobs {
-		jobs[i].duplicate = ctx.Optimize != nil && ctx.Optimize.DuplicateImages[jobs[i].objNr] != nil
+		if results[i].kind != kindMRC {
+			jobs[i].duplicate = ctx.Optimize != nil && ctx.Optimize.DuplicateImages[jobs[i].objNr] != nil
+		}
 	}
 
 	if err := api.WriteContextFile(c, ctx, outPath); err != nil {
@@ -1358,25 +1492,20 @@ func cmykToRGBA(src *image.CMYK, inverted bool) *image.RGBA {
 	return dst
 }
 
+func resizeDimensions(w, h, maxLongEdge int) (int, int) {
+	longEdge := max(w, h)
+	if maxLongEdge <= 0 || longEdge <= maxLongEdge {
+		return w, h
+	}
+	scale := float64(maxLongEdge) / float64(longEdge)
+	return max(1, int(math.Round(float64(w)*scale))), max(1, int(math.Round(float64(h)*scale)))
+}
+
 func resizeIfNeeded(src image.Image, maxLongEdge int, isGray bool, isStrip bool) image.Image {
 	b := src.Bounds()
-	w, h := b.Dx(), b.Dy()
-	longEdge := w
-	if h > longEdge {
-		longEdge = h
-	}
-	if maxLongEdge <= 0 || longEdge <= maxLongEdge {
+	newW, newH := resizeDimensions(b.Dx(), b.Dy(), maxLongEdge)
+	if newW == b.Dx() && newH == b.Dy() {
 		return src
-	}
-
-	scale := float64(maxLongEdge) / float64(longEdge)
-	newW := int(math.Round(float64(w) * scale))
-	newH := int(math.Round(float64(h) * scale))
-	if newW < 1 {
-		newW = 1
-	}
-	if newH < 1 {
-		newH = 1
 	}
 
 	scaler := xdraw.CatmullRom
@@ -1398,6 +1527,19 @@ func resizeIfNeeded(src image.Image, maxLongEdge int, isGray bool, isStrip bool)
 type PageDim struct {
 	WidthPt  float64 `json:"widthPt"`
 	HeightPt float64 `json:"heightPt"`
+}
+
+// DecodeBase64JPEG accepts the data URL or bare base64 supplied by a WebView canvas.
+// pageIndex is zero-based for consistency with indexing the supplied JPEG slices.
+func DecodeBase64JPEG(pageIndex int, raw string) ([]byte, error) {
+	if idx := strings.Index(raw, ","); idx != -1 && strings.HasPrefix(raw[:idx], "data:") {
+		raw = raw[idx+1:]
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, fmt.Errorf("페이지 %d 디코딩 실패: %w", pageIndex+1, err)
+	}
+	return data, nil
 }
 
 // BuildPDFFromJPEGs assembles base64-encoded JPEG pages into a multi-page PDF.
@@ -1423,13 +1565,9 @@ func BuildPDFFromJPEGsWithOptions(jpegBase64Pages []string, pageDims []PageDim, 
 
 	pages := make([]jpegPDFPage, 0, len(jpegBase64Pages))
 	for i, raw := range jpegBase64Pages {
-		payload := raw
-		if idx := strings.Index(payload, ","); idx != -1 && strings.HasPrefix(payload[:idx], "data:") {
-			payload = payload[idx+1:]
-		}
-		imgBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(payload))
+		imgBytes, err := DecodeBase64JPEG(i, raw)
 		if err != nil {
-			return nil, fmt.Errorf("페이지 %d 디코딩 실패: %w", i+1, err)
+			return nil, err
 		}
 		page, err := newJPEGPDFPage(imgBytes)
 		if err != nil {

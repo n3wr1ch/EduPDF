@@ -21,8 +21,10 @@ import (
 	"time"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
+	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
+	"golang.org/x/image/ccitt"
 )
 
 func makeScannedPageImage(seed uint32, w, h int) *image.RGBA {
@@ -1485,6 +1487,80 @@ func TestBinarySearchRefinesQualityToUseTargetBudget(t *testing.T) {
 	})
 }
 
+func TestMRCEligibilityKeepsDecodedCacheDecision(t *testing.T) {
+	const pages, w, h = 6, 2480, 3508
+	dir := t.TempDir()
+	photos := make([]jpegPDFPage, pages)
+	img := image.NewYCbCr(image.Rect(0, 0, w, h), image.YCbCrSubsampleRatio420)
+	var seed uint32 = 42
+	for y := range h {
+		for x := range w {
+			seed = seed*1664525 + 1013904223
+			img.Y[y*img.YStride+x] = byte(24+80*x/w+80*y/h) + byte(seed>>27)
+		}
+	}
+	for i := range photos {
+		for j := range img.Cb {
+			img.Cb[j], img.Cr[j] = 96, byte(145+6*i)
+		}
+		page, err := newJPEGPDFPage(stdJPEGBytes(t, img, 95))
+		if err != nil {
+			t.Fatal(err)
+		}
+		page.dim = types.Dim{Width: w * 72.0 / 300, Height: h * 72.0 / 300}
+		photos[i] = page
+	}
+	in := filepath.Join(dir, "photos.pdf")
+	if err := importJPEGPagesToPDF(photos, in, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	old := enableMRC
+	t.Cleanup(func() { enableMRC = old })
+	ctx := scanOutputContext(t, in)
+	for _, enabled := range []bool{false, true} {
+		enableMRC = enabled
+		jobs, _, decoded, _ := collectImageJobs(ctx)
+		if len(jobs) != pages {
+			t.Fatalf("got %d image jobs, want %d distinct photos", len(jobs), pages)
+		}
+		for _, job := range jobs {
+			if job.mrcEligible != enabled {
+				t.Fatalf("MRC %t: photo %d eligibility = %t", enabled, job.objNr, job.mrcEligible)
+			}
+		}
+		t.Logf("MRC %t: decoded cache = %d bytes (limit %d)", enabled, decoded, maxDecodedCacheBytes)
+		if decoded != pages*w*h*4 || decoded > maxDecodedCacheBytes {
+			t.Errorf("MRC %t: decoded cache = %d, want %d within budget", enabled, decoded, pages*w*h*4)
+		}
+	}
+
+	enableMRC = false
+	first := measureDuplicateImagePass(t, dir, in, passSpec{Quality: 85}, pages, pages)
+	target := first * 9 / 10
+	var baseline *CompressResult
+	for _, enabled := range []bool{false, true} {
+		enableMRC = enabled
+		refined := false
+		res, err := CompressAndMergeWithTarget([]string{in}, filepath.Join(dir, fmt.Sprintf("mrc-%t.pdf", enabled)), target, func(percent int, _ string) {
+			if percent == 87 {
+				refined = true
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("MRC %t: Q85=%d target=%d refined=%t passes=%d quality=%d size=%d", enabled, first, target, refined, res.Passes, res.UsedQuality, res.CompressedSize)
+		if !refined || res.NeedsRasterFallback {
+			t.Errorf("MRC %t: expected a fitting later pass with enough headroom to refine", enabled)
+		}
+		if baseline != nil && (res.Passes != baseline.Passes || res.UsedQuality != baseline.UsedQuality || res.CompressedSize != baseline.CompressedSize) {
+			t.Errorf("MRC changed photo compression: disabled %+v, enabled %+v", baseline, res)
+		}
+		baseline = res
+	}
+}
+
 func TestOriginalCandidateHasNoLossySettings(t *testing.T) {
 	dir := t.TempDir()
 	// This minimal page is smaller than a pdfcpu rewrite, independent of its timestamp.
@@ -1792,6 +1868,25 @@ func TestParallelPassLimitsDecodedBytes(t *testing.T) {
 	})
 }
 
+func TestScanResizeReservesExclusiveWorkerForOversizedScratch(t *testing.T) {
+	// At 600 DPI even the full-resolution JPEG pass can build a 300 DPI mask.
+	scan := imageJob{w: 5000, h: 6000, isGray: true, hasDisplaySize: true, displayWPt: 600, displayHPt: 720}
+	weight := scan.parallelWorkBytes(0)
+	reserved := min(weight, int64(maxDecodedCacheBytes))
+	t.Logf("600 DPI scan: worker weight %d, reserved %d bytes", weight, reserved)
+	if reserved != maxDecodedCacheBytes {
+		t.Fatalf("worker weight %d reserves %d bytes, want exclusive budget %d", weight, reserved, maxDecodedCacheBytes)
+	}
+	// A 120 DPI image is ineligible for a mask, but its JPEG can still be resized.
+	photo := imageJob{w: 1000, h: 1200, hasDisplaySize: true, displayWPt: 600, displayHPt: 720}
+	if got, want := photo.parallelWorkBytes(60), photo.decodedBytes()+500*1200*32; got != want {
+		t.Errorf("60 DPI JPEG worker weight = %d, want %d", got, want)
+	}
+	if got, want := photo.parallelWorkBytes(0), photo.decodedBytes(); got != want {
+		t.Errorf("full-resolution JPEG worker weight = %d, want %d", got, want)
+	}
+}
+
 func TestRasterMixedPageDimsAndMeasuredTarget(t *testing.T) {
 	dir := t.TempDir()
 	var b bytes.Buffer
@@ -1853,4 +1948,372 @@ func TestRasterMixedPageDimsDoNotCreatePartBookmarks(t *testing.T) {
 	if len(bookmarks) != 0 {
 		t.Fatalf("expected 0 bookmarks on mixed raster output, got %+v", bookmarks)
 	}
+}
+
+const scanTestW, scanTestH = 800, 900
+
+// The logical ink mask is calculated from the strokes before either scanner
+// noise or the PDF's optional reverse Decode array is applied.
+func documentScanGray() (*image.Gray, []byte) {
+	gray := image.NewGray(image.Rect(0, 0, scanTestW, scanTestH))
+	ink := bytes.Repeat([]byte{0xff}, scanTestW*scanTestH/8)
+	var state uint32 = 42
+	for y := 0; y < scanTestH; y++ {
+		for x := 0; x < scanTestW; x++ {
+			state = 1664525*state + 1013904223
+			noise := byte(state >> 28)
+			v := 240 + noise
+			row, col := (y-32)%32, (x-32)%17
+			if x >= 32 && x < 752 && y >= 32 && y < 736 && row < 17 &&
+				(col < 3 || (row < 3 || row >= 8 && row < 11) && col < 12) {
+				v = 8 + noise
+				ink[(y*scanTestW+x)/8] &^= 0x80 >> uint(x%8)
+			}
+			gray.Pix[y*gray.Stride+x] = v
+		}
+	}
+	return gray, ink
+}
+
+func makeDocumentScanPDF(t *testing.T, dir string, seal, inverted bool, pages int, sealColor ...color.RGBA) (string, []int, []byte) {
+	t.Helper()
+	gray, ink := documentScanGray()
+	cs, pixels := "DeviceGray", gray.Pix
+	if seal {
+		cs, pixels = "DeviceRGB", make([]byte, len(gray.Pix)*3)
+		for i, v := range gray.Pix {
+			x, y := i%scanTestW, i/scanTestW
+			r, g, b := v, v, v
+			// Both colored marks are below the text, on paper with a base value of 240.
+			noise := v - 240
+			dist2 := (x-680)*(x-680) + (y-810)*(y-810)
+			switch {
+			case dist2 >= 42*42 && dist2 <= 45*45:
+				r, g, b = 200+noise, 16, 30
+				if len(sealColor) > 0 {
+					r, g, b = sealColor[0].R, sealColor[0].G, sealColor[0].B
+				}
+			case y >= 768 && y < 784 && x >= 64 && x < 450:
+				r, g, b = 250, 245, 60+noise
+			}
+			pixels[3*i], pixels[3*i+1], pixels[3*i+2] = r, g, b
+		}
+	} else if inverted {
+		for i, v := range pixels {
+			pixels[i] = 255 - v
+		}
+	}
+	path, objects := writeDocumentScanPDF(t, dir, pixels, cs, inverted, pages)
+	return path, objects, ink
+}
+
+func writeDocumentScanPDF(t *testing.T, dir string, pixels []byte, cs string, inverted bool, pages int) (string, []int) {
+	t.Helper()
+	// A 192 × 216 pt page displays the 800 × 900 scan at exactly 300 DPI.
+	ctx, err := pdfcpu.CreateContextWithXRefTable(newRelaxedConfig(), &types.Dim{Width: 192, Height: 216})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := ctx.Pages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := ctx.DereferenceDict(*parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sd, err := ctx.NewStreamDictForBuf(pixels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sd.InsertName("Type", "XObject")
+	sd.InsertName("Subtype", "Image")
+	sd.InsertName("ColorSpace", cs)
+	sd.InsertInt("BitsPerComponent", 8)
+	sd.InsertInt("Width", scanTestW)
+	sd.InsertInt("Height", scanTestH)
+	if inverted {
+		sd.Update("Decode", types.NewIntegerArray(1, 0))
+	}
+	if err := sd.Encode(); err != nil {
+		t.Fatal(err)
+	}
+	content := ctmTestStream(t, ctx, "q 192 0 0 216 0 0 cm /Scan Do Q", nil)
+	var objects []int
+	for range pages {
+		// Deliberately use distinct source objects, even on identical pages.
+		imageRef, err := ctx.IndRefForNewObject(sd.Clone())
+		if err != nil {
+			t.Fatal(err)
+		}
+		objects = append(objects, imageRef.ObjectNumber.Value())
+		pageRef, err := ctx.IndRefForNewObject(types.Dict{
+			"Type": types.Name("Page"), "Parent": *parent,
+			"MediaBox":  types.NewIntegerArray(0, 0, 192, 216),
+			"Resources": types.Dict{"XObject": types.Dict{"Scan": *imageRef}}, "Contents": content,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := model.AppendPageTree(pageRef, 1, tree); err != nil {
+			t.Fatal(err)
+		}
+		ctx.PageCount++
+	}
+	path := filepath.Join(dir, "scan.pdf")
+	if err := api.WriteContextFile(context.Background(), ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	return path, objects
+}
+
+func compressDocumentScan(t *testing.T, path, name string) *CompressResult {
+	t.Helper()
+	out, err := CompressAndMergeWithTarget([]string{path}, filepath.Join(filepath.Dir(path), name), TargetEdufineBytes, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func scanOutputContext(t *testing.T, path string) *model.Context {
+	t.Helper()
+	ctx, err := readPDFContext(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx
+}
+
+func scanOutputStream(t *testing.T, ctx *model.Context, nr int) types.StreamDict {
+	t.Helper()
+	sd, _, err := ctx.DereferenceStreamDict(*types.NewIndirectRef(nr, 0))
+	if err != nil || sd == nil {
+		t.Fatalf("expected stream object %d: %v", nr, err)
+	}
+	return *sd
+}
+
+func checkScanG4(t *testing.T, sd types.StreamDict, mask bool) []byte {
+	t.Helper()
+	if !sd.HasSoleFilterNamed("CCITTFaxDecode") || sd.Dict["Width"] != types.Integer(scanTestW) ||
+		sd.Dict["Height"] != types.Integer(scanTestH) || sd.Dict["BitsPerComponent"] != types.Integer(1) || sd.HasEntry("Decode") {
+		t.Fatalf("invalid 1-bit image dictionary: %s", sd.Dict)
+	}
+	parms := sd.FilterPipeline[0].DecodeParms
+	if parms["K"] != types.Integer(-1) || parms["Columns"] != types.Integer(scanTestW) || parms["Rows"] != types.Integer(scanTestH) ||
+		parms["BlackIs1"] != types.Boolean(false) || parms["EndOfBlock"] != types.Boolean(true) {
+		t.Fatalf("incorrect CCITT parameters: %s", parms)
+	}
+	if mask {
+		if sd.Dict["ImageMask"] != types.Boolean(true) || sd.HasEntry("ColorSpace") {
+			t.Fatalf("incorrect stencil dictionary: %s", sd.Dict)
+		}
+	} else if sd.Dict["ColorSpace"] != types.Name("DeviceGray") || sd.HasEntry("ImageMask") {
+		t.Fatalf("incorrect grayscale dictionary: %s", sd.Dict)
+	}
+	pixels, err := io.ReadAll(ccitt.NewReader(bytes.NewReader(sd.Raw), ccitt.MSB, ccitt.Group4, scanTestW, scanTestH, nil))
+	if err != nil || len(pixels) != scanTestW*scanTestH/8 {
+		t.Fatalf("G4 decode returned %d bytes: %v", len(pixels), err)
+	}
+	return pixels
+}
+
+func TestCompressBilevelScanUsesCCITT(t *testing.T) {
+	path, images, want := makeDocumentScanPDF(t, t.TempDir(), false, false, 1)
+	out := compressDocumentScan(t, path, "g4.pdf")
+	sd := scanOutputStream(t, scanOutputContext(t, out.OutputPath), images[0])
+	if !bytes.Equal(checkScanG4(t, sd, false), want) {
+		t.Fatal("CCITT round-trip differs from ink mask")
+	}
+	old := enableBilevelG4
+	t.Cleanup(func() { enableBilevelG4 = old })
+	enableBilevelG4 = false
+	baseline := compressDocumentScan(t, path, "jpeg.pdf")
+	jpegImage := scanOutputStream(t, scanOutputContext(t, baseline.OutputPath), images[0])
+	if !jpegImage.HasSoleFilterNamed("DCTDecode") || 10*out.CompressedSize >= 7*baseline.CompressedSize {
+		t.Fatalf("G4 %d bytes, JPEG-only %d bytes (filter %v)", out.CompressedSize, baseline.CompressedSize, jpegImage.FilterPipeline)
+	}
+	t.Logf("G4 %d bytes, JPEG-only %d bytes, %.1f%%", out.CompressedSize, baseline.CompressedSize, 100*float64(out.CompressedSize)/float64(baseline.CompressedSize))
+}
+
+func TestCompressBilevelInvertedDecodeSource(t *testing.T) {
+	path, images, want := makeDocumentScanPDF(t, t.TempDir(), false, true, 1)
+	out := compressDocumentScan(t, path, "g4.pdf")
+	g4 := scanOutputStream(t, scanOutputContext(t, out.OutputPath), images[0])
+	if !bytes.Equal(checkScanG4(t, g4, false), want) {
+		t.Fatal("inverted source did not reproduce black ink and white paper")
+	}
+}
+
+func scanFormLayerRefs(t *testing.T, ctx *model.Context, imageNr int) (int, int) {
+	t.Helper()
+	form := scanOutputStream(t, ctx, imageNr)
+	if form.Dict["Subtype"] != types.Name("Form") || form.ArrayEntry("BBox").PDFString() != "[0 0 1 1]" ||
+		form.ArrayEntry("Matrix").PDFString() != "[1 0 0 1 0 0]" {
+		t.Fatalf("original image %d was not replaced with a unit Form: %s", imageNr, form.Dict)
+	}
+	res, err := ctx.DereferenceDict(form.Dict["Resources"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	layers, err := ctx.DereferenceDict(res["XObject"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, okB := layers["B"].(types.IndirectRef)
+	m, okM := layers["M"].(types.IndirectRef)
+	if !okB || !okM {
+		t.Fatalf("Form requires B and M references: %s", layers)
+	}
+	return b.ObjectNumber.Value(), m.ObjectNumber.Value()
+}
+
+func TestCompressMRCSealScan(t *testing.T) {
+	path, images, ink := makeDocumentScanPDF(t, t.TempDir(), true, false, 1)
+	out := compressDocumentScan(t, path, "mrc.pdf")
+	ctx := scanOutputContext(t, out.OutputPath)
+	bgNr, maskNr := scanFormLayerRefs(t, ctx, images[0])
+	bg := scanOutputStream(t, ctx, bgNr)
+	if !bg.HasSoleFilterNamed("DCTDecode") || bg.Dict["Interpolate"] != types.Boolean(true) || bg.Dict["ColorSpace"] != types.Name("DeviceRGB") {
+		t.Fatalf("invalid background dictionary: %s", bg.Dict)
+	}
+	picture, err := jpeg.Decode(bytes.NewReader(bg.Raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size := picture.Bounds().Size(); size != image.Pt(scanTestW/2, scanTestH/2) {
+		t.Fatalf("150 DPI background dimensions %v", size)
+	}
+	red := color.RGBAModel.Convert(picture.At(361, 405)).(color.RGBA)
+	yellow := color.RGBAModel.Convert(picture.At(75, 388)).(color.RGBA)
+	if int(red.R)-int(red.G) < 50 || int(yellow.G)-int(yellow.B) < 80 {
+		t.Fatalf("background lost the red seal or yellow highlight: %v, %v", red, yellow)
+	}
+	if !bytes.Equal(checkScanG4(t, scanOutputStream(t, ctx, maskNr), true), ink) {
+		t.Fatal("Form stencil differs from ink mask")
+	}
+	old := enableMRC
+	t.Cleanup(func() { enableMRC = old })
+	enableMRC = false
+	baseline := compressDocumentScan(t, path, "jpeg.pdf")
+	jpegImage := scanOutputStream(t, scanOutputContext(t, baseline.OutputPath), images[0])
+	if !jpegImage.HasSoleFilterNamed("DCTDecode") || 4*out.CompressedSize > 3*baseline.CompressedSize {
+		t.Fatalf("MRC %d bytes, JPEG-only %d bytes (filter %v)", out.CompressedSize, baseline.CompressedSize, jpegImage.FilterPipeline)
+	}
+	t.Logf("MRC %d bytes, JPEG-only %d bytes, %.1f%%", out.CompressedSize, baseline.CompressedSize, 100*float64(out.CompressedSize)/float64(baseline.CompressedSize))
+}
+
+func TestCompressMRCDuplicatePages(t *testing.T) {
+	dir := t.TempDir()
+	path, _, _ := makeDocumentScanPDF(t, dir, true, false, 3)
+	ctx := scanOutputContext(t, path)
+	jobs, _, _, _ := collectImageJobs(ctx)
+	if len(jobs) != 3 {
+		t.Fatalf("fixture should contain 3 independent image objects, got %d", len(jobs))
+	}
+	results, _ := encodePassParallel(jobs, passSpec{Quality: 85}, true)
+	for i, r := range results {
+		if r.kind != kindMRC {
+			t.Fatalf("page %d is not a split scan", i+1)
+		}
+	}
+	if !hasDuplicateEncodedResults(jobs, results) {
+		t.Fatal("identical MRC layers should trigger first-pass measurement")
+	}
+	out := filepath.Join(dir, "mrc.pdf")
+	_, pages, err := applyEncodedResultsAndWrite(ctx, jobs, results, out)
+	if err != nil || pages != 3 {
+		t.Fatalf("write produced %d pages: %v", pages, err)
+	}
+	if got, want := effectiveImageBytes(jobs, results), results[0].payloadBytes(); got != want {
+		t.Fatalf("effective image payload %d, want one layer pair (%d)", got, want)
+	}
+	written := scanOutputContext(t, out)
+	var bg, mask int
+	for pageNr := 1; pageNr <= pages; pageNr++ {
+		_, _, attrs, err := written.PageDict(context.Background(), pageNr, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		xobjects, err := written.DereferenceDict(attrs.Resources["XObject"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		scan, ok := xobjects["Scan"].(types.IndirectRef)
+		if !ok {
+			t.Fatalf("page %d does not reference its scan", pageNr)
+		}
+		b, m := scanFormLayerRefs(t, written, scan.ObjectNumber.Value())
+		if pageNr > 1 && (bg != b || mask != m) {
+			t.Fatalf("page %d refers to different layers: (%d,%d) vs (%d,%d)", pageNr, bg, mask, b, m)
+		}
+		bg, mask = b, m
+	}
+	count := 0
+	for _, entry := range written.Table {
+		if entry != nil && !entry.Free {
+			if sd, ok := entry.Object.(types.StreamDict); ok && sd.Image() {
+				count++
+			}
+		}
+	}
+	if count != 2 {
+		t.Fatalf("output contains %d images, want one background and one mask", count)
+	}
+	t.Logf("3 image jobs share 2 image objects, effective payload %d bytes", effectiveImageBytes(jobs, results))
+}
+
+func TestCompressOutputRecompressIdempotent(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		seal bool
+	}{{"bilevel", false}, {"MRC", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			path, images, _ := makeDocumentScanPDF(t, t.TempDir(), c.seal, false, 1)
+			first := compressDocumentScan(t, path, "first.pdf")
+			firstCtx := scanOutputContext(t, first.OutputPath)
+			faxNr := images[0]
+			if c.seal {
+				bgNr, maskNr := scanFormLayerRefs(t, firstCtx, images[0])
+				faxNr = maskNr
+				bg := scanOutputStream(t, firstCtx, bgNr)
+				sizes := collectImageDisplaySizes(firstCtx)
+				size, ok := sizes[bgNr]
+				w, h, valid := resolveImageDimensions(firstCtx, &bg)
+				job := imageJob{w: w, h: h, displayWPt: size.wPt, displayHPt: size.hPt, hasDisplaySize: ok}
+				if !valid || !ok || job.targetLongEdge(200) != 0 {
+					t.Fatalf("background placement %v and dimensions %dx%d require downsampling at 200 DPI", size, w, h)
+				}
+			}
+			before := scanOutputStream(t, firstCtx, faxNr)
+			checkScanG4(t, before, c.seal)
+			second := compressDocumentScan(t, first.OutputPath, "second.pdf")
+			after := scanOutputStream(t, scanOutputContext(t, second.OutputPath), faxNr)
+			if !after.HasSoleFilterNamed("CCITTFaxDecode") || !bytes.Equal(before.Raw, after.Raw) || second.CompressedSize > first.CompressedSize {
+				t.Fatalf("recompression changed CCITT data or grew output: %d -> %d bytes", first.CompressedSize, second.CompressedSize)
+			}
+			t.Logf("%d -> %d bytes, CCITT stream identical", first.CompressedSize, second.CompressedSize)
+		})
+	}
+}
+
+func TestMRCDuplicateAccountingTracksPassChanges(t *testing.T) {
+	jobs := make([]imageJob, 2)
+	scan := encodedImageResult{kind: kindMRC, changed: true, jpegBytes: []byte{1, 2}, maskG4: []byte{3}, newW: 2, newH: 2, maskW: 4, maskH: 4}
+	results := []encodedImageResult{scan, scan}
+	check := func(want int64) {
+		t.Helper()
+		updatePassDuplicates(jobs, results)
+		if got := effectiveImageBytes(jobs, results); got != want {
+			t.Fatalf("effective payload %d, want %d", got, want)
+		}
+	}
+	check(scan.payloadBytes())
+	results[1].maskG4 = []byte{4}
+	check(2 * scan.payloadBytes())
+	results[1] = scan
+	check(scan.payloadBytes())
+	results[1] = encodedImageResult{changed: true, kind: kindJPEG, jpegBytes: []byte{7, 8}}
+	check(scan.payloadBytes() + 2)
 }

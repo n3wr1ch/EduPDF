@@ -36,7 +36,7 @@ import {
   UpdateProgressState,
   UpdateStatus,
 } from "./UpdateDialog";
-import { rasterizePdfToJpegs } from "@/lib/rasterFallback";
+import { rasterizePdfToJpegs, rasterizeSelectedPages } from "@/lib/rasterFallback";
 
 import {
   SelectPDFFilesWithWarnings,
@@ -45,8 +45,10 @@ import {
   CompressAndMerge,
   CreatePreview,
   CreatePreviewFromSaved,
+  PlanRasterPages,
   PrepareMergedForRaster,
   SaveRasterizedPDF,
+  SaveSelectiveRasterPDF,
   DiscardGoCandidate,
   CleanupPreview,
   OpenOutputFolder,
@@ -176,6 +178,7 @@ export default function App() {
   const [isCompressing, setIsCompressing] = useState(false);
   const [progress, setProgress] = useState<ProgressState>({ percent: 0, message: "" });
   const [lastResult, setLastResult] = useState<pdfcomp.CompressResult | null>(null);
+  const [selectivePageCount, setSelectivePageCount] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [inspectWarnings, setInspectWarnings] = useState<InspectionWarning[]>([]);
 
@@ -471,23 +474,42 @@ export default function App() {
       });
 
       let result = await CompressAndMerge(inputPaths, savePath, preset.safeBytes);
+      let selectedCount = 0;
 
       if (result.needsRasterFallback) {
-        setProgress({
-          percent: 12,
-          message: `${preset.limitLabel} 목표에 맞춰 고강도 정밀 변환 중...`,
-        });
+        const onProgress = (percent: number, message: string) => setProgress({ percent, message });
         try {
-          const srcUrl = await PrepareMergedForRaster(inputPaths);
-          const raster = await rasterizePdfToJpegs(
-            srcUrl,
-            preset.rasterTargetBytes,
-            (percent, message) => setProgress({ percent, message }),
-            preset.limitLabel,
-          );
-          result = await SaveRasterizedPDF(
-            raster.pages, raster.pageDims, savePath, result.originalSize, preset.safeBytes,
-          );
+          const plan = await PlanRasterPages(savePath).catch(() => null);
+          let savedSelectively = false;
+          if (plan?.mode === "selective" && plan.pages.length > 0) {
+            onProgress(12, `무거운 ${plan.pages.length}쪽만 선별 변환 중...`);
+            try {
+              const srcUrl = await PrepareMergedForRaster(inputPaths);
+              const raster = await rasterizeSelectedPages(
+                srcUrl, plan.pages, plan.pageCount, plan.pageBudgetBytes, onProgress, preset.limitLabel,
+              );
+              const saved = await SaveSelectiveRasterPDF(
+                raster.pageNumbers, raster.pages, raster.pageDims, savePath, preset.safeBytes,
+              );
+              selectedCount = plan.pages.length;
+              if (saved.saved && saved.result) {
+                result = saved.result;
+                savedSelectively = true;
+              }
+            } catch {
+              // Go retains the candidate and its original snapshot for the full fallback.
+            }
+          }
+          if (!savedSelectively) {
+            onProgress(12, `${preset.limitLabel} 목표에 맞춰 고강도 정밀 변환 중...`);
+            const srcUrl = await PrepareMergedForRaster(inputPaths);
+            const raster = await rasterizePdfToJpegs(
+              srcUrl, preset.rasterTargetBytes, onProgress, preset.limitLabel,
+            );
+            result = await SaveRasterizedPDF(
+              raster.pages, raster.pageDims, savePath, result.originalSize, preset.safeBytes,
+            );
+          }
         } catch (err) {
           await DiscardGoCandidate(savePath);
           throw err;
@@ -498,6 +520,7 @@ export default function App() {
       setInspectWarnings([]);
       setLastResultInputPaths(inputPaths);
       setLastResultMode(preset.mode);
+      setSelectivePageCount(selectedCount);
       setLastResult(result);
     } catch (err) {
       setErrorMsg(`변환 중 오류가 발생했습니다: ${String(err)}`);
@@ -721,7 +744,9 @@ export default function App() {
                     </h2>
                     <p className="text-xs text-slate-500">
                       총 {lastResult.pageCount}페이지 ·{" "}
-                      {lastResult.engine === "webview-raster"
+                      {lastResult.engine === "selective-raster"
+                        ? `일부 페이지(${selectivePageCount}쪽)만 이미지로 변환`
+                        : lastResult.engine === "webview-raster"
                         ? "고강도 정밀 래스터 변환"
                         : "순수 Go 무손실 구조 + 고화질 이미지 엔진"}
                     </p>

@@ -21,7 +21,7 @@ function inspection(name, warnings = [], kind = "pdf") {
   return { files: [{ name, path: name, kind, size: 100, pageCount: 1 }], warnings };
 }
 
-function mount() {
+function mount(ipcOverrides = {}, raster = {}) {
   const hooks = [], pending = new Map(), savedInputs = [];
   let cursor, drop, saveDialog, nextSaveError = null;
   const hooksReact = {
@@ -58,6 +58,7 @@ function mount() {
       savedInputs.push(inputs);
       return { outputPath: "out.pdf", originalSize: 100, compressedSize: 90, pageCount: inputs.length };
     },
+    ...ipcOverrides,
   };
   const jsx = (type, props) => ({ type, props });
   const app = {};
@@ -65,6 +66,7 @@ function mount() {
     if (id === "react") return hooksReact;
     if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
     if (id.endsWith("/go/main/App")) return ipc;
+    if (id.endsWith("/lib/rasterFallback")) return raster;
     if (id.endsWith("/runtime/runtime")) return { OnFileDrop(fn) { drop = fn; }, EventsOn() {} };
     return {};
   }, app, { setTimeout() {}, addEventListener() {} });
@@ -88,6 +90,8 @@ function mount() {
   }
   render();
   return {
+    click,
+    outputPath: () => render().find(n => n.type === "span" && n.props.children?.[0] === "저장 위치: ")?.props.children[1],
     drop: (...paths) => drop(0, 0, paths),
     finish: (key, value) => pending.get(key).resolve(value),
     fail: (key, err) => pending.get(key).reject(err),
@@ -295,4 +299,93 @@ test("FailedSaveKeepsCurrentJobExclusions", async () => {
   app.closeSave("out.pdf");
   await succeededSave;
   assert.equal(app.alert(), "");
+});
+
+test("SelectiveFallbackUsesSnapshotAndSavesOnlyFinalResult", async t => {
+  const selectedCalls = ["prepare", "select", "saveSelected"];
+  const fullCalls = ["prepare", "renderAll", "saveAll"];
+  for (const [scenario, expected] of [
+    ["selective saved", selectedCalls],
+    ["over budget", [...selectedCalls, ...fullCalls]],
+    ["selective save error", [...selectedCalls, ...fullCalls]],
+    ["selective render error", ["prepare", "select", ...fullCalls]],
+    ["plan error", fullCalls],
+    ["full plan", fullCalls],
+    ["final save error", [...selectedCalls, ...fullCalls, "discard"]],
+  ]) {
+    await t.test(scenario, async () => {
+      const source = "기존.pdf"; // Saving over an input must still render the prepared snapshot.
+      const plan = { mode: "selective", pages: [2, 4], pageCount: 5, pageBudgetBytes: 120000 };
+      const native = { originalSize: 13000000, outputPath: "tmp/native.pdf", pageCount: 5, needsRasterFallback: true };
+      const selected = { pages: ["jpg2", "jpg4"], pageDims: [{ widthPt: 500, heightPt: 700 }, { widthPt: 700, heightPt: 500 }], overTarget: true, pageNumbers: plan.pages };
+      const full = { pages: ["1", "2", "3", "4", "5"], pageDims: Array(5).fill({ widthPt: 700, heightPt: 500 }) };
+      const saved = { ...native, compressedSize: 4000000, needsRasterFallback: false, outputPath: source };
+      const calls = [];
+      let token = 0;
+      const app = mount({
+        async CompressAndMerge() { return native; },
+        async PlanRasterPages(path) {
+          calls.push(["plan", path]);
+          if (scenario === "plan error") throw Error("분석 실패");
+          return scenario === "full plan" ? { ...plan, mode: "full", pages: [] } : plan;
+        },
+        async PrepareMergedForRaster(inputs) {
+          calls.push(["prepare", inputs]);
+          return "snapshot/" + ++token;
+        },
+        async SaveSelectiveRasterPDF(...args) {
+          calls.push(["saveSelected", ...args]);
+          if (scenario === "selective save error") throw Error("선별 저장 실패");
+          if (scenario === "selective saved") return { saved: true, result: { ...saved, engine: "selective-raster" } };
+          return { saved: false, reason: "목표 초과" };
+        },
+        async SaveRasterizedPDF(...args) {
+          calls.push(["saveAll", ...args]);
+          if (scenario === "final save error") throw Error("전체 저장 실패");
+          return { ...saved, engine: "webview-raster" };
+        },
+        async DiscardGoCandidate(path) { calls.push(["discard", path]); },
+      }, {
+        async rasterizeSelectedPages(url, pages, count, budget, progress, label) {
+          calls.push(["select", url, pages, count, budget, label]);
+          if (scenario === "selective render error") throw Error("페이지 수 불일치");
+          return selected;
+        },
+        async rasterizePdfToJpegs(url, budget, progress, label) {
+          calls.push(["renderAll", url, budget, label]);
+          return full;
+        },
+      });
+      const input = app.drop(source);
+      app.finish(source, inspection(source));
+      await input;
+      const smallTarget = scenario === "over budget";
+      if (smallTarget) app.click("품의 · 5MB");
+      const saving = smallTarget ? app.click("품의용(5MB 미만) 압축 저장") : app.save();
+      app.closeSave(source);
+      await saving;
+
+      const label = smallTarget ? "5MB" : "10MB";
+      const safeBytes = smallTarget ? 4980736 : 9961472;
+      assert.deepEqual(calls.map(call => call[0]), ["plan", ...expected]);
+      let prepared = 0;
+      for (const [method, ...args] of calls) {
+        switch (method) {
+          case "plan": case "discard": assert.deepEqual(args, [source]); break;
+          case "prepare": assert.deepEqual(args, [[source]]); prepared++; break;
+          case "select": assert.deepEqual(args, ["snapshot/" + prepared, plan.pages, 5, 120000, label]); break;
+          case "saveSelected": assert.deepEqual(args, [plan.pages, selected.pages, selected.pageDims, source, safeBytes]); break;
+          case "renderAll": assert.deepEqual(args, ["snapshot/" + prepared, smallTarget ? 4450000 : 9200000, label]); break;
+          case "saveAll": assert.deepEqual(args, [full.pages, full.pageDims, source, native.originalSize, safeBytes]); break;
+        }
+      }
+      if (scenario === "final save error") {
+        assert.equal(app.outputPath(), undefined);
+        assert.match(app.alert(), /전체 저장 실패/);
+      } else {
+        assert.equal(app.outputPath(), source);
+        assert.equal(app.alert(), "");
+      }
+    });
+  }
 });

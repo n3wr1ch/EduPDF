@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"image"
 	"image/jpeg"
 	"image/png"
@@ -871,5 +872,249 @@ func TestCompressLongInputBasenameToShortOutput(t *testing.T) {
 	info, err := pdfcomp.InspectFile(out)
 	if err != nil || info.PageCount != 1 || info.Size != res.CompressedSize {
 		t.Fatalf("unexpected output info=%+v res=%+v err=%v", info, res, err)
+	}
+}
+
+// Page one has an expensive vector content stream which native image passes cannot shrink.
+func pendingVectorPages(t *testing.T, target int64, heavyBytes int) (*App, string, []byte, *pdfcomp.RasterPagePlan) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(name, dir)
+	}
+	path := filepath.Join(dir, "input.pdf")
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.5\n")
+	offsets := []int{0}
+	object := func(contents string) {
+		offsets = append(offsets, b.Len())
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", len(offsets)-1, contents)
+	}
+	object("<< /Type /Catalog /Pages 2 0 R >>")
+	object("<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 144 144] /Resources << >> >>")
+	object("<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>")
+	object("<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>")
+	line := "1 1 20 20 re f\n"
+	vector := strings.Repeat(line, heavyBytes/len(line))
+	object(fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(vector), vector))
+	object("<< /Length 4 >>\nstream\nq Q\nendstream")
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 %d\n0000000000 65535 f \n", len(offsets))
+	for _, offset := range offsets[1:] {
+		fmt.Fprintf(&b, "%010d 00000 n \n", offset)
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offsets), xref)
+	if err := os.WriteFile(path, b.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := NewApp("")
+	t.Cleanup(func() { a.shutdown(nil) })
+	result, err := a.CompressAndMerge([]string{path}, path, target)
+	if err != nil || !result.NeedsRasterFallback {
+		t.Fatalf("expected pending vector PDF for target %d, got %+v, %v", target, result, err)
+	}
+	plan, err := a.PlanRasterPages(path)
+	if err != nil || plan.Mode != "selective" || len(plan.Pages) != 1 || plan.Pages[0] != 1 || plan.PageCount != 2 {
+		t.Fatalf("expected first of two pages to be selected, got %+v, %v", plan, err)
+	}
+	return a, path, b.Bytes(), plan
+}
+
+func TestSelectiveRasterSavesWithOriginalSnapshot(t *testing.T) {
+	for _, target := range []int64{4_980_736, 9_961_472} {
+		t.Run(strconv.FormatInt(target, 10), func(t *testing.T) {
+			a, path, original, plan := pendingVectorPages(t, target, int(target)+300_000)
+			inputs := []string{path}
+			if _, err := a.PrepareMergedForRaster(inputs); err != nil {
+				t.Fatal(err)
+			}
+			dims := []pdfcomp.PageDim{{WidthPt: 144, HeightPt: 144}}
+			res, err := a.SaveSelectiveRasterPDF(plan.Pages, []string{"data:image/jpeg;base64," + rasterPage(t, 24)}, dims, path, target)
+			if err != nil || !res.Saved || res.Result == nil || res.Result.Engine != "selective-raster" ||
+				res.Result.OutputPath != path || res.Result.NeedsRasterFallback || res.Result.PageCount != 2 {
+				t.Fatalf("selective save: %+v, %v", res, err)
+			}
+			if len(a.pendingGoCandidates) != 0 || len(a.raster.tokens) != 0 {
+				t.Fatal("successful save retained pending resources")
+			}
+			for _, name := range []string{"native.pdf", "selective.pdf"} {
+				if _, err := os.Stat(filepath.Join(a.saved.dir, name)); !os.IsNotExist(err) {
+					t.Fatalf("saved comparison retained %s: %v", name, err)
+				}
+			}
+			preview, err := a.CreatePreviewFromSaved(inputs, path, target)
+			if err != nil || preview.PageCount != 2 || preview.CompSize != res.Result.CompressedSize {
+				t.Fatalf("saved preview: %+v, %v", preview, err)
+			}
+			w := httptest.NewRecorder()
+			a.assetHandler().ServeHTTP(w, httptest.NewRequest("GET", preview.OrigURL, nil))
+			if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), original) {
+				t.Fatal("saved preview did not serve the original snapshot")
+			}
+		})
+	}
+}
+
+func TestSelectiveRasterKeepsBestUntilFullSave(t *testing.T) {
+	const target = 200_000
+	a, path, original, plan := pendingVectorPages(t, target, 800_000)
+	dims := []pdfcomp.PageDim{{WidthPt: 144, HeightPt: 144}}
+	modTime := time.Unix(1600000000, 0)
+	if err := os.Chtimes(path, modTime, modTime); err != nil {
+		t.Fatal(err)
+	}
+	var firstSize int64
+	for _, size := range []int{900, 1200} {
+		if _, err := a.PrepareMergedForRaster([]string{path}); err != nil {
+			t.Fatal(err)
+		}
+		res, err := a.SaveSelectiveRasterPDF(plan.Pages, []string{rasterPage(t, size)}, dims, path, target)
+		if err != nil || res.Saved || res.Result != nil || res.Reason == "" || a.raster.dir != "" || a.saved.output != "" {
+			t.Fatalf("unexpected over-target state: %+v, %v", res, err)
+		}
+		actual, err := os.ReadFile(path)
+		st, statErr := os.Stat(path)
+		if err != nil || statErr != nil || !bytes.Equal(actual, original) || !st.ModTime().Equal(modTime) {
+			t.Fatal("selective attempt overwrote the destination")
+		}
+		candidate := a.pendingGoCandidates[path].result
+		if candidate.Engine != "selective-raster" || candidate.CompressedSize >= plan.NativeSize {
+			t.Fatalf("failed to retain smaller selective result: %+v", candidate)
+		}
+		if firstSize != 0 && candidate.CompressedSize != firstSize {
+			t.Fatalf("larger retry replaced the %d-byte result with %d bytes", firstSize, candidate.CompressedSize)
+		}
+		firstSize = candidate.CompressedSize
+	}
+	best := a.pendingGoCandidates[path].result
+	want, err := os.ReadFile(best.OutputPath)
+	if err != nil || int64(len(want)) != best.CompressedSize {
+		t.Fatalf("retained candidate size = %d, want %d, %v", len(want), best.CompressedSize, err)
+	}
+	large := rasterPage(t, 1400)
+	full, err := a.SaveRasterizedPDF([]string{large, large}, nil, path, 0, target)
+	if err != nil || full.Engine != "selective-raster" || !full.NeedsRasterFallback {
+		t.Fatalf("full fallback did not choose smaller selective result: %+v, %v", full, err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatal("destination differs from the retained selective result")
+	}
+}
+
+func TestSelectiveRasterFailuresPreserveCandidate(t *testing.T) {
+	const target = 200_000
+	a, path, original, plan := pendingVectorPages(t, target, 600_000)
+	dims := []pdfcomp.PageDim{{WidthPt: 144, HeightPt: 144}}
+	for _, tc := range []struct {
+		pages []int
+		jpegs []string
+	}{
+		{[]int{2}, []string{rasterPage(t, 32)}},
+		{plan.Pages, nil},
+		{plan.Pages, []string{"not base64"}},
+		{plan.Pages, []string{"YQ=="}},
+	} {
+		url, err := a.PrepareMergedForRaster([]string{path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.SaveSelectiveRasterPDF(tc.pages, tc.jpegs, dims, path, target); err == nil {
+			t.Fatal("invalid selective result was accepted")
+		}
+		w := httptest.NewRecorder()
+		a.assetHandler().ServeHTTP(w, httptest.NewRequest("GET", url, nil))
+		if w.Code != 404 || a.pendingGoCandidates[path].result == nil || a.saved.output != "" {
+			t.Fatal("validation error left a live token or changed candidate state")
+		}
+	}
+	candidateDir := a.pendingGoCandidates[path].dir
+	// A destination write failure must preserve both the native PDF and the original snapshot.
+	backup := path + ".original"
+	if err := os.Rename(path, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SaveSelectiveRasterPDF(plan.Pages, []string{rasterPage(t, 24)}, dims, path, target); err == nil {
+		t.Fatal("saving over a directory succeeded")
+	}
+	for _, file := range []string{filepath.Join(candidateDir, "native.pdf"), a.pendingGoCandidates[path].snappedInputs[0]} {
+		if _, err := os.Stat(file); err != nil {
+			t.Fatalf("lost candidate file on copy failure: %v", err)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(backup, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.CompressAndMerge([]string{path}, path, target); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SaveSelectiveRasterPDF(plan.Pages, []string{rasterPage(t, 24)}, dims, path, target); err == nil {
+		t.Fatal("superseded plan could overwrite the destination")
+	}
+	if _, err := os.Stat(candidateDir); !os.IsNotExist(err) {
+		t.Fatal("superseded candidate was not removed")
+	}
+	candidateDir = a.pendingGoCandidates[path].dir
+	if err := os.Remove(filepath.Join(candidateDir, "native.pdf")); err != nil {
+		t.Fatal(err)
+	}
+	full, err := a.PlanRasterPages(path)
+	if err != nil || full.Mode != "full" || full.Pages == nil || !strings.Contains(full.Reason, "분석 실패") {
+		t.Fatalf("analysis did not fall back: %+v, %v", full, err)
+	}
+	a.DiscardGoCandidate(path)
+	if _, err := os.Stat(candidateDir); !os.IsNotExist(err) {
+		t.Fatalf("discard retained candidate directory: %v", err)
+	}
+	if _, err := a.PlanRasterPages(path); err == nil {
+		t.Fatal("discarded candidate was still available")
+	}
+	actual, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(actual, original) {
+		t.Fatal("failed selective attempts modified the original")
+	}
+}
+
+func TestRasterRejectsSnapshotFromDifferentPendingOutput(t *testing.T) {
+	const target = 200_000
+	a, path, original, plan := pendingVectorPages(t, target, 600_000)
+	// Both pending operations have two pages and the same input path, but different first-page drawings.
+	changed := bytes.Replace(original, []byte("1 1 20 20 re f"), []byte("2 2 30 30 re f"), 1)
+	if bytes.Equal(changed, original) {
+		t.Fatal("fixture did not change")
+	}
+	if err := os.WriteFile(path, changed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	next := filepath.Join(filepath.Dir(path), "next.pdf")
+	if _, err := a.CompressAndMerge([]string{path}, next, target); err != nil {
+		t.Fatal(err)
+	}
+	dims := []pdfcomp.PageDim{{WidthPt: 144, HeightPt: 144}}
+	jpegPage := rasterPage(t, 24)
+	if _, err := a.PrepareMergedForRaster([]string{path}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SaveSelectiveRasterPDF(plan.Pages, []string{jpegPage}, dims, path, target); err == nil {
+		t.Fatal("accepted selective rendering from another snapshot")
+	}
+	if _, err := a.PrepareMergedForRaster([]string{path}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SaveRasterizedPDF([]string{jpegPage, jpegPage}, nil, path, 0, target); err == nil {
+		t.Fatal("accepted full rendering from another snapshot")
+	}
+	if _, ok := a.pendingGoCandidates[next]; !ok {
+		t.Fatal("removed unrelated candidate")
+	}
+	actual, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(actual, changed) {
+		t.Fatal("mismatched rendering replaced the destination")
 	}
 }

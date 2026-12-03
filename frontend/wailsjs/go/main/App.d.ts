@@ -28,9 +28,13 @@ export function LaunchPendingUpdate():Promise<void>;
 
 export function OpenOutputFolder(arg1:string):Promise<void>;
 
+export function PlanRasterPages(arg1:string):Promise<pdfcomp.RasterPagePlan>;
+
 export function PrepareMergedForRaster(arg1:Array<string>):Promise<string>;
 
 export function SaveRasterizedPDF(arg1:Array<string>,arg2:Array<pdfcomp.PageDim>,arg3:string,arg4:number,arg5:number):Promise<pdfcomp.CompressResult>;
+
+export function SaveSelectiveRasterPDF(arg1:Array<number>,arg2:Array<string>,arg3:Array<pdfcomp.PageDim>,arg4:string,arg5:number):Promise<main.SelectiveRasterResult>;
 
 export function SelectPDFFiles():Promise<Array<pdfcomp.PDFFileInfo>>;
 

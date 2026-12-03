@@ -62,6 +62,23 @@ export namespace main {
 	    }
 	}
 
+	export class SelectiveRasterResult {
+	    saved: boolean;
+	    result?: pdfcomp.CompressResult;
+	    reason: string;
+
+	    static createFrom(source: any = {}) {
+	        return new SelectiveRasterResult(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.saved = source["saved"];
+	        this.result = source["result"] ? pdfcomp.CompressResult.createFrom(source["result"]) : undefined;
+	        this.reason = source["reason"];
+	    }
+	}
+
 }
 
 export namespace pdfcomp {
@@ -129,6 +146,33 @@ export namespace pdfcomp {
 	        this.size = source["size"];
 	        this.pageCount = source["pageCount"];
 	        this.kind = source["kind"];
+	    }
+	}
+
+	export class RasterPagePlan {
+	    mode: string;
+	    pages: number[];
+	    pageCount: number;
+	    nativeSize: number;
+	    targetBytes: number;
+	    pageBudgetBytes: number;
+	    sharedRatio: number;
+	    reason: string;
+
+	    static createFrom(source: any = {}) {
+	        return new RasterPagePlan(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.mode = source["mode"];
+	        this.pages = source["pages"] ?? [];
+	        this.pageCount = source["pageCount"];
+	        this.nativeSize = source["nativeSize"];
+	        this.targetBytes = source["targetBytes"];
+	        this.pageBudgetBytes = source["pageBudgetBytes"];
+	        this.sharedRatio = source["sharedRatio"];
+	        this.reason = source["reason"];
 	    }
 	}
 

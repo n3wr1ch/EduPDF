@@ -44,8 +44,9 @@ type ProgressEvent struct {
 
 // Each document stream belongs to one operation, including tokens for user files.
 type documentScope struct {
-	dir    string
-	tokens []string
+	dir          string
+	tokens       []string
+	candidateSeq uint64 // source snapshot associated with a prepared raster token
 }
 
 type inputSnapshot struct {
@@ -57,7 +58,15 @@ type inputSnapshot struct {
 type goCandidate struct {
 	inputSnapshot
 	result *pdfcomp.CompressResult
+	plan   *pdfcomp.RasterPagePlan
 	seq    uint64
+}
+
+// SelectiveRasterResult reports whether the selected pages already fit the target.
+type SelectiveRasterResult struct {
+	Saved  bool                    `json:"saved"`
+	Result *pdfcomp.CompressResult `json:"result,omitempty"`
+	Reason string                  `json:"reason"`
 }
 
 type savedComparison struct {
@@ -470,13 +479,18 @@ func (a *App) saveCandidate(result *pdfcomp.CompressResult, path string, snapsho
 		saved = savedComparison{output: path, backupErr: backupErr}
 	}
 	if err := pdfcomp.CopyFileAtomic(result.OutputPath, path); err != nil {
-		if saved.dir != "" {
+		if saved.dir != "" && saved.dir != snapshot.dir {
 			_ = os.RemoveAll(saved.dir)
 		}
 		return nil, err
 	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
 	if len(snapshot.snappedInputs) > 0 {
 		_ = os.Remove(filepath.Join(snapshot.dir, "native.pdf"))
+		_ = os.Remove(filepath.Join(snapshot.dir, "selective.pdf"))
 	}
 	if a.saved.dir != "" {
 		a.mu.Lock() // Wait for any original-preview response streaming the previous snapshot.
@@ -484,10 +498,6 @@ func (a *App) saveCandidate(result *pdfcomp.CompressResult, path string, snapsho
 		a.mu.Unlock()
 	}
 	a.saved = saved
-	st, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
 	result.OutputPath = path
 	result.CompressedSize = st.Size()
 	result.TargetBytes = target
@@ -651,6 +661,7 @@ func (a *App) PrepareMergedForRaster(inputPaths []string) (string, error) {
 	singlePDF := len(inputPaths) == 1 && !pdfcomp.IsSupportedImageExt(inputPaths[0])
 	if latest.snappedInputs != nil {
 		inputPaths = latest.snappedInputs
+		a.raster.candidateSeq = latest.seq
 	} else if singlePDF {
 		return a.registerPDFToken(&a.raster, inputPaths[0]), nil
 	}
@@ -672,6 +683,96 @@ func (a *App) PrepareMergedForRaster(inputPaths []string) (string, error) {
 	return a.registerPDFToken(&a.raster, rasterPath), nil
 }
 
+func (a *App) rasterSnapshotMatches(candidate goCandidate) bool {
+	return len(a.raster.tokens) == 0 || a.raster.candidateSeq == candidate.seq
+}
+
+// PlanRasterPages analyzes the pending native PDF before the WebView renders any pages.
+func (a *App) PlanRasterPages(outputPath string) (*pdfcomp.RasterPagePlan, error) {
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
+	path := filepath.Clean(outputPath)
+	candidate, ok := a.pendingGoCandidates[path]
+	if !ok {
+		return nil, fmt.Errorf("고강도 변환 대상이 만료되었습니다")
+	}
+	report, err := pdfcomp.AnalyzePageWeights(filepath.Join(candidate.dir, "native.pdf"))
+	var plan pdfcomp.RasterPagePlan
+	if err != nil {
+		plan = pdfcomp.RasterPagePlan{
+			Mode: "full", Pages: []int{}, PageCount: candidate.result.PageCount,
+			NativeSize: candidate.result.CompressedSize, TargetBytes: candidate.result.TargetBytes,
+			Reason: fmt.Sprintf("페이지 분석 실패: %v", err),
+		}
+	} else {
+		plan = pdfcomp.PlanRasterPages(report, candidate.result.TargetBytes)
+	}
+	candidate.plan = &plan
+	a.pendingGoCandidates[path] = candidate
+	return &plan, nil
+}
+
+// SaveSelectiveRasterPDF replaces just the planned pages, preserving the source snapshot for fallback.
+func (a *App) SaveSelectiveRasterPDF(pages []int, jpegBase64Pages []string, pageDims []pdfcomp.PageDim, outputPath string, targetBytes int64) (*SelectiveRasterResult, error) {
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
+	defer a.clearScope(&a.raster)
+	path := filepath.Clean(outputPath)
+	candidate, ok := a.pendingGoCandidates[path]
+	if !ok || candidate.plan == nil || candidate.plan.Mode != "selective" || !slices.Equal(candidate.plan.Pages, pages) || !a.rasterSnapshotMatches(candidate) {
+		return nil, fmt.Errorf("고강도 변환 대상이 만료되었습니다")
+	}
+	target := pdfcomp.ResolveTargetBytes(targetBytes)
+	if candidate.plan.PageCount != candidate.result.PageCount || target != candidate.plan.TargetBytes {
+		return nil, fmt.Errorf("선별 변환 계획의 페이지 수 또는 목표 용량이 달라졌습니다")
+	}
+	if len(pages) != len(jpegBase64Pages) || len(pages) != len(pageDims) {
+		return nil, fmt.Errorf("선별 페이지 수와 변환된 이미지 또는 페이지 크기 수가 다릅니다")
+	}
+	reps := make([]pdfcomp.PageReplacement, len(pages))
+	for i, pageNr := range pages {
+		data, err := pdfcomp.DecodeBase64JPEG(pageNr-1, jpegBase64Pages[i])
+		if err != nil {
+			return nil, err
+		}
+		reps[i] = pdfcomp.PageReplacement{PageNr: pageNr, JPEG: data, Dim: pageDims[i]}
+	}
+	bestPath := filepath.Join(candidate.dir, "selective.pdf")
+	tempPath := bestPath
+	if candidate.result.OutputPath == bestPath {
+		// A retry must leave the previous best usable, even if writing fails halfway.
+		tempPath = filepath.Join(candidate.dir, "selective-retry.pdf")
+		defer os.Remove(tempPath)
+	}
+	result, err := pdfcomp.ReplacePagesWithJPEGs(filepath.Join(candidate.dir, "native.pdf"), tempPath, reps, candidate.result.OriginalSize, target)
+	if err != nil {
+		return nil, err
+	}
+	if result.PageCount != candidate.result.PageCount {
+		return nil, fmt.Errorf("선별 변환 후 페이지 수가 달라 저장을 중단했습니다")
+	}
+	if result.CompressedSize <= target {
+		result, err = a.saveCandidate(result, path, candidate.inputSnapshot, target)
+		if err != nil {
+			return nil, err
+		}
+		delete(a.pendingGoCandidates, path)
+		a.reportProgress(100, "에듀파인 최적화 완료")
+		return &SelectiveRasterResult{Saved: true, Result: result}, nil
+	}
+	if result.CompressedSize < candidate.result.CompressedSize {
+		if tempPath != bestPath {
+			if err := os.Rename(tempPath, bestPath); err != nil {
+				return nil, err
+			}
+			result.OutputPath = bestPath
+		}
+		candidate.result = result
+		a.pendingGoCandidates[path] = candidate
+	}
+	return &SelectiveRasterResult{Reason: "선별 변환 후에도 목표 초과"}, nil
+}
+
 // SaveRasterizedPDF builds a PDF from WebView-rendered JPEG pages.
 func (a *App) SaveRasterizedPDF(jpegBase64Pages []string, pageDims []pdfcomp.PageDim, outputPath string, originalSize, targetBytes int64) (*pdfcomp.CompressResult, error) {
 	a.workMu.Lock()
@@ -681,6 +782,9 @@ func (a *App) SaveRasterizedPDF(jpegBase64Pages []string, pageDims []pdfcomp.Pag
 	defer a.discardCandidate(path)
 	candidate, pending := a.pendingGoCandidates[path]
 	if pending {
+		if !a.rasterSnapshotMatches(candidate) {
+			return nil, fmt.Errorf("고강도 변환 원본이 달라 저장을 중단했습니다")
+		}
 		if len(jpegBase64Pages) != candidate.result.PageCount {
 			return nil, fmt.Errorf("입력 파일의 페이지 수가 달라 저장을 중단했습니다 (압축 전 %d쪽, 래스터 변환 후 %d쪽)", candidate.result.PageCount, len(jpegBase64Pages))
 		}
@@ -696,7 +800,7 @@ func (a *App) SaveRasterizedPDF(jpegBase64Pages []string, pageDims []pdfcomp.Pag
 	if err != nil {
 		return nil, err
 	}
-	// The smaller file always satisfies at least the same targets. Prefer native on a tie.
+	// Prefer the pending candidate on a tie. saveCandidate copies native.pdf or selective.pdf before removing it.
 	if pending && candidate.result.CompressedSize <= result.CompressedSize {
 		result = candidate.result
 	}

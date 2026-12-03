@@ -6,6 +6,9 @@ import (
 )
 
 const (
+	// Protect strong color differences during grayscale conversion and MRC separation.
+	strongChromaThreshold = 28
+	mildChromaThreshold   = 14
 	// Strongly colored pixels in a 32×32 block that mark an outlined seal.
 	strongClusterLimit = 24
 	// Mildly colored pixels of one hue direction in a 32×32 block. Any patch of
@@ -16,6 +19,19 @@ const (
 type tileColorCounts struct {
 	strong int
 	hue    [6]int // mild pixels (strong included) per hue sextant
+}
+
+type colorTiles map[uint64]*tileColorCounts
+
+func (tiles colorTiles) countHue(x, y int, r, g, b uint8) *tileColorCounts {
+	key := tileKey(x>>4, y>>4)
+	t := tiles[key]
+	if t == nil {
+		t = &tileColorCounts{}
+		tiles[key] = t
+	}
+	t.hue[hueSextant(r, g, b)]++
+	return t
 }
 
 // Inspect the full-resolution image so downsampling cannot hide a small seal.
@@ -32,24 +48,15 @@ func convertIfVisuallyGrayscale(img image.Image) (image.Image, bool) {
 	mildLimit := pixels / 200
 	rgbAt := grayscaleRGBReader(img)
 	strong, mild := 0, 0
-	var tiles map[uint64]*tileColorCounts
+	tiles := make(colorTiles)
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
 			r, g, b := rgbAt(x, y)
 			chroma := max(r, g, b) - min(r, g, b)
-			if chroma > 14 {
+			if chroma > mildChromaThreshold {
 				mild++
-				if tiles == nil {
-					tiles = make(map[uint64]*tileColorCounts)
-				}
-				key := tileKey((x-bounds.Min.X)>>4, (y-bounds.Min.Y)>>4)
-				t := tiles[key]
-				if t == nil {
-					t = &tileColorCounts{}
-					tiles[key] = t
-				}
-				t.hue[hueSextant(r, g, b)]++
-				if chroma > 28 {
+				t := tiles.countHue(x-bounds.Min.X, y-bounds.Min.Y, r, g, b)
+				if chroma > strongChromaThreshold {
 					strong++
 					t.strong++
 				}
@@ -59,8 +66,10 @@ func convertIfVisuallyGrayscale(img image.Image) (image.Image, bool) {
 			}
 		}
 	}
-	if denseColorBlock(tiles) {
-		return img, false
+	for key := range tiles {
+		if tiles.denseColorBlock(key) {
+			return img, false
+		}
 	}
 
 	// Allocate a gray plane only after the image passes both color limits.
@@ -99,29 +108,27 @@ func hueSextant(r, g, b uint8) int {
 	}
 }
 
-// denseColorBlock reports whether a 2×2 block of 16×16 tiles holds an outlined
-// seal or a patch of one pale hue, such as a small chart legend.
-func denseColorBlock(tiles map[uint64]*tileColorCounts) bool {
-	for key := range tiles {
-		tx, ty := int(key>>32), int(uint32(key))
-		for y := max(0, ty-1); y <= ty; y++ {
-			for x := max(0, tx-1); x <= tx; x++ {
-				var sum tileColorCounts
-				for _, k := range [4]uint64{tileKey(x, y), tileKey(x+1, y), tileKey(x, y+1), tileKey(x+1, y+1)} {
-					if t := tiles[k]; t != nil {
-						sum.strong += t.strong
-						for s := range sum.hue {
-							sum.hue[s] += t.hue[s]
-						}
+// A tile belongs to a dense block if any 2×2 neighborhood containing it
+// reaches the strong-color limit or the limit for two adjacent hue sextants.
+func (tiles colorTiles) denseColorBlock(key uint64) bool {
+	tx, ty := int(key>>32), int(uint32(key))
+	for y := max(0, ty-1); y <= ty; y++ {
+		for x := max(0, tx-1); x <= tx; x++ {
+			var sum tileColorCounts
+			for _, k := range [4]uint64{tileKey(x, y), tileKey(x+1, y), tileKey(x, y+1), tileKey(x+1, y+1)} {
+				if t := tiles[k]; t != nil {
+					sum.strong += t.strong
+					for s := range sum.hue {
+						sum.hue[s] += t.hue[s]
 					}
 				}
-				if sum.strong >= strongClusterLimit {
+			}
+			if sum.strong >= strongClusterLimit {
+				return true
+			}
+			for s := range 6 {
+				if sum.hue[s]+sum.hue[(s+1)%6] >= mildClusterLimit {
 					return true
-				}
-				for s := range 6 {
-					if sum.hue[s]+sum.hue[(s+1)%6] >= mildClusterLimit {
-						return true
-					}
 				}
 			}
 		}

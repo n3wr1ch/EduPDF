@@ -50,12 +50,20 @@ export function OpenOutputFolder(arg1) {
   return window['go']['main']['App']['OpenOutputFolder'](arg1);
 }
 
+export function PlanRasterPages(arg1) {
+  return window['go']['main']['App']['PlanRasterPages'](arg1);
+}
+
 export function PrepareMergedForRaster(arg1) {
   return window['go']['main']['App']['PrepareMergedForRaster'](arg1);
 }
 
 export function SaveRasterizedPDF(arg1, arg2, arg3, arg4, arg5) {
   return window['go']['main']['App']['SaveRasterizedPDF'](arg1, arg2, arg3, arg4, arg5);
+}
+
+export function SaveSelectiveRasterPDF(arg1, arg2, arg3, arg4, arg5) {
+  return window['go']['main']['App']['SaveSelectiveRasterPDF'](arg1, arg2, arg3, arg4, arg5);
 }
 
 export function SelectPDFFiles() {
