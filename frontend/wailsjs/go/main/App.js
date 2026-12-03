@@ -10,16 +10,16 @@ export function CheckForUpdate() {
   return window['go']['main']['App']['CheckForUpdate']();
 }
 
-export function CompressAndMerge(arg1, arg2) {
-  return window['go']['main']['App']['CompressAndMerge'](arg1, arg2);
+export function CompressAndMerge(arg1, arg2, arg3) {
+  return window['go']['main']['App']['CompressAndMerge'](arg1, arg2, arg3);
 }
 
-export function CreatePreview(arg1) {
-  return window['go']['main']['App']['CreatePreview'](arg1);
+export function CreatePreview(arg1, arg2) {
+  return window['go']['main']['App']['CreatePreview'](arg1, arg2);
 }
 
-export function CreatePreviewFromSaved(arg1, arg2) {
-  return window['go']['main']['App']['CreatePreviewFromSaved'](arg1, arg2);
+export function CreatePreviewFromSaved(arg1, arg2, arg3) {
+  return window['go']['main']['App']['CreatePreviewFromSaved'](arg1, arg2, arg3);
 }
 
 export function GetAppVersion() {
@@ -42,8 +42,8 @@ export function PrepareMergedForRaster(arg1) {
   return window['go']['main']['App']['PrepareMergedForRaster'](arg1);
 }
 
-export function SaveRasterizedPDF(arg1, arg2, arg3) {
-  return window['go']['main']['App']['SaveRasterizedPDF'](arg1, arg2, arg3);
+export function SaveRasterizedPDF(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['SaveRasterizedPDF'](arg1, arg2, arg3, arg4);
 }
 
 export function SelectPDFFiles() {

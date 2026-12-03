@@ -1185,3 +1185,55 @@ func TestSkipUnsupportedDCTColorSpaceAndSMaskMatte(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveTargetBytes(t *testing.T) {
+	if got := ResolveTargetBytes(0); got != TargetEdufineBytes {
+		t.Fatalf("ResolveTargetBytes(0) = %d, want %d", got, TargetEdufineBytes)
+	}
+	if got := ResolveTargetBytes(-1); got != TargetEdufineBytes {
+		t.Fatalf("ResolveTargetBytes(-1) = %d, want %d", got, TargetEdufineBytes)
+	}
+	if got := ResolveTargetBytes(TargetPoomuiBytes); got != TargetPoomuiBytes {
+		t.Fatalf("ResolveTargetBytes(TargetPoomuiBytes) = %d, want %d", got, TargetPoomuiBytes)
+	}
+}
+
+func TestCompressPoomuiUnder5MB(t *testing.T) {
+	dir := t.TempDir()
+	inPDF := buildLargeScannedPDF(t, dir, "poomui_scan", 4, 2200, 3000)
+
+	inStat, err := os.Stat(inPDF)
+	if err != nil {
+		t.Fatalf("stat input: %v", err)
+	}
+	if inStat.Size() <= 8*1024*1024 {
+		t.Fatalf("expected test PDF > 8MB, got %d bytes", inStat.Size())
+	}
+
+	outPDF := filepath.Join(dir, "out_poomui.pdf")
+	res, err := CompressAndMergeWithTarget([]string{inPDF}, outPDF, TargetPoomuiBytes, nil)
+	if err != nil {
+		t.Fatalf("CompressAndMergeWithTarget failed: %v", err)
+	}
+
+	t.Logf("Poomui mode: %.2f MB -> %.2f MB (passes=%d, dpi=%d, q=%d, pages=%d)",
+		float64(res.OriginalSize)/(1024*1024),
+		float64(res.CompressedSize)/(1024*1024),
+		res.Passes, res.UsedDPI, res.UsedQuality, res.PageCount)
+
+	if res.PageCount != 4 {
+		t.Fatalf("expected 4 pages, got %d", res.PageCount)
+	}
+	if res.TargetBytes != TargetPoomuiBytes {
+		t.Fatalf("expected TargetBytes=%d, got %d", TargetPoomuiBytes, res.TargetBytes)
+	}
+	if res.CompressedSize > TargetPoomuiBytes {
+		t.Fatalf("expected compressed size <= %d, got %d", TargetPoomuiBytes, res.CompressedSize)
+	}
+	if res.CompressedSize >= 5*1024*1024 {
+		t.Fatalf("expected compressed size < 5MB, got %d", res.CompressedSize)
+	}
+	if res.NeedsRasterFallback {
+		t.Fatalf("expected NeedsRasterFallback=false, got true")
+	}
+}

@@ -5,6 +5,7 @@ export namespace main {
 	    compUrl: string;
 	    origSize: number;
 	    compSize: number;
+	    targetBytes: number;
 	    pageCount: number;
 	    passes: number;
 	    usedDPI: number;
@@ -21,6 +22,7 @@ export namespace main {
 	        this.compUrl = source["compUrl"];
 	        this.origSize = source["origSize"];
 	        this.compSize = source["compSize"];
+	        this.targetBytes = source["targetBytes"];
 	        this.pageCount = source["pageCount"];
 	        this.passes = source["passes"];
 	        this.usedDPI = source["usedDPI"];
@@ -37,6 +39,7 @@ export namespace pdfcomp {
 	    outputPath: string;
 	    originalSize: number;
 	    compressedSize: number;
+	    targetBytes: number;
 	    pageCount: number;
 	    passes: number;
 	    usedDPI: number;
@@ -53,6 +56,7 @@ export namespace pdfcomp {
 	        this.outputPath = source["outputPath"];
 	        this.originalSize = source["originalSize"];
 	        this.compressedSize = source["compressedSize"];
+	        this.targetBytes = source["targetBytes"];
 	        this.pageCount = source["pageCount"];
 	        this.passes = source["passes"];
 	        this.usedDPI = source["usedDPI"];

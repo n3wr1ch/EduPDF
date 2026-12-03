@@ -69,6 +69,7 @@ export async function rasterizePdfToJpegs(
   pdfUrl: string,
   targetBytes: number = 9_200_000,
   onProgress?: RasterProgressCallback,
+  targetLabel: string = '10MB',
 ): Promise<string[]> {
   onProgress?.(10, '고강도 압축을 위해 PDF 페이지 분석 중...');
   const loadingTask = pdfjs.getDocument(pdfUrl);
@@ -97,7 +98,7 @@ export async function rasterizePdfToJpegs(
       pdfDoc,
       dpi2,
       quality2,
-      '10MB 이하 맞춤 재압축 중',
+      `${targetLabel} 미만 맞춤 재압축 중`,
       55,
       32,
       onProgress,

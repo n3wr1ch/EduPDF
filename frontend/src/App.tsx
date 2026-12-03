@@ -74,11 +74,62 @@ interface ProgressState {
   message: string;
 }
 
-const EDUFINE_SAFE_BYTES = 9_961_472; // 9.5 MB
-const EDUFINE_LIMIT_BYTES = 10 * 1024 * 1024; // 10 MB
+type TargetMode = "general" | "poomui";
+
+interface TargetPreset {
+  mode: TargetMode;
+  label: string;
+  badgeLabel: string;
+  toggleLabel: string;
+  stripDesc: string;
+  limitLabel: string;
+  safeLabel: string;
+  limitBytes: number;
+  safeBytes: number;
+  rasterTargetBytes: number;
+  saveButtonLabel: string;
+  fileSuffix: string;
+  mergedDefaultName: string;
+}
+
+const TARGET_PRESETS: Record<TargetMode, TargetPreset> = {
+  general: {
+    mode: "general",
+    label: "일반 첨부",
+    badgeLabel: "10MB 미만",
+    toggleLabel: "일반 · 10MB",
+    stripDesc: "일반 에듀파인 첨부 기준 (9.5MB 이하 안전 맞춤)",
+    limitLabel: "10MB",
+    safeLabel: "9.5MB",
+    limitBytes: 10 * 1024 * 1024,
+    safeBytes: 9_961_472,
+    rasterTargetBytes: 9_200_000,
+    saveButtonLabel: "에듀파인용(10MB 미만) 압축 저장",
+    fileSuffix: "_에듀PDF.pdf",
+    mergedDefaultName: "에듀PDF_병합최적화.pdf",
+  },
+  poomui: {
+    mode: "poomui",
+    label: "품의용",
+    badgeLabel: "5MB 미만",
+    toggleLabel: "품의 · 5MB",
+    stripDesc: "품의 첨부 기준 (4.75MB 이하 안전 맞춤)",
+    limitLabel: "5MB",
+    safeLabel: "4.75MB",
+    limitBytes: 5 * 1024 * 1024,
+    safeBytes: 4_980_736,
+    rasterTargetBytes: 4_450_000,
+    saveButtonLabel: "품의용(5MB 미만) 압축 저장",
+    fileSuffix: "_품의용.pdf",
+    mergedDefaultName: "에듀PDF_품의용_병합.pdf",
+  },
+};
 
 export default function App() {
   const [files, setFiles] = useState<PDFFileItem[]>([]);
+  const [targetMode, setTargetMode] = useState<TargetMode>("general");
+  const [lastResultMode, setLastResultMode] = useState<TargetMode>("general");
+  const [previewMode, setPreviewMode] = useState<TargetMode>("general");
   const [isDragging, setIsDragging] = useState(false);
   const [isCompressing, setIsCompressing] = useState(false);
   const [progress, setProgress] = useState<ProgressState>({ percent: 0, message: "" });
@@ -106,6 +157,10 @@ export default function App() {
 
   const dragCounterRef = useRef(0);
   const lastResultRef = useRef<pdfcomp.CompressResult | null>(null);
+
+  const activePreset = TARGET_PRESETS[targetMode];
+  const resultPreset = TARGET_PRESETS[lastResultMode];
+  const previewPreset = TARGET_PRESETS[previewMode];
 
   useEffect(() => {
     lastResultRef.current = lastResult;
@@ -284,37 +339,43 @@ export default function App() {
   const startCompression = async () => {
     if (files.length === 0) return;
     setErrorMsg(null);
+    const preset = activePreset;
 
     try {
       const baseName =
         files.length === 1
-          ? files[0].name.replace(/\.[^.]+$/, "") + "_에듀PDF.pdf"
-          : "에듀PDF_병합최적화.pdf";
+          ? files[0].name.replace(/\.[^.]+$/, "") + preset.fileSuffix
+          : preset.mergedDefaultName;
 
       const savePath = await SelectSavePath(baseName);
       if (!savePath) return;
 
       setIsCompressing(true);
       setLastResult(null);
-      setProgress({ percent: 5, message: "에듀파인 최적화 준비 중..." });
+      setProgress({
+        percent: 5,
+        message: `${preset.label}(${preset.badgeLabel}) 최적화 준비 중...`,
+      });
 
       const inputPaths = files.map((f) => f.path);
-      let result = await CompressAndMerge(inputPaths, savePath);
+      let result = await CompressAndMerge(inputPaths, savePath, preset.safeBytes);
 
       if (result.needsRasterFallback) {
         setProgress({
           percent: 12,
-          message: "10MB 이하 보장을 위해 고강도 정밀 변환으로 전환 중...",
+          message: `${preset.limitLabel} 미만 보장을 위해 고강도 정밀 변환으로 전환 중...`,
         });
         const srcUrl = await PrepareMergedForRaster(inputPaths);
         const jpegPages = await rasterizePdfToJpegs(
           srcUrl,
-          9_200_000,
+          preset.rasterTargetBytes,
           (percent, message) => setProgress({ percent, message }),
+          preset.limitLabel,
         );
-        result = await SaveRasterizedPDF(jpegPages, savePath, totalOriginalSize);
+        result = await SaveRasterizedPDF(jpegPages, savePath, totalOriginalSize, preset.safeBytes);
       }
 
+      setLastResultMode(preset.mode);
       setLastResult(result);
     } catch (err) {
       setErrorMsg(`변환 중 오류가 발생했습니다: ${String(err)}`);
@@ -329,9 +390,18 @@ export default function App() {
     try {
       setIsPreviewLoading(true);
       const inputPaths = files.map((f) => f.path);
-      const resp = lastResult
-        ? await CreatePreviewFromSaved(inputPaths, lastResult.outputPath)
-        : await CreatePreview(inputPaths);
+      let resp: main.PreviewResponse;
+      if (lastResult) {
+        resp = await CreatePreviewFromSaved(
+          inputPaths,
+          lastResult.outputPath,
+          resultPreset.safeBytes,
+        );
+        setPreviewMode(lastResultMode);
+      } else {
+        resp = await CreatePreview(inputPaths, activePreset.safeBytes);
+        setPreviewMode(targetMode);
+      }
       setPreviewData(resp);
       setIsPreviewOpen(true);
     } catch (err) {
@@ -386,7 +456,8 @@ export default function App() {
     }
   };
 
-  const isOverEdufineLimit = totalOriginalSize > EDUFINE_SAFE_BYTES;
+  const isOverSafeTarget = totalOriginalSize > activePreset.safeBytes;
+  const isOverHardLimit = totalOriginalSize >= activePreset.limitBytes;
 
   return (
     <div className="relative h-screen w-full overflow-hidden flex flex-col justify-between px-6 py-5">
@@ -418,11 +489,11 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-xl font-extrabold tracking-tight text-slate-900">에듀PDF</h1>
               <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70">
-                에듀파인 10MB 전용
+                에듀파인 10MB · 품의 5MB
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              화질은 선명하게, 용량은 에듀파인 10MB 이하로 자동 최적화
+              화질은 선명하게, 용량은 일반 10MB · 품의 5MB 미만으로 자동 최적화
             </p>
           </div>
         </div>
@@ -457,7 +528,7 @@ export default function App() {
           {files.length > 0 && !lastResult && (
             <div
               className={`px-3 py-1.5 rounded-full text-xs font-semibold tabular-nums border ${
-                isOverEdufineLimit
+                isOverSafeTarget
                   ? "bg-amber-50 text-amber-700 border-amber-200"
                   : "bg-emerald-50 text-emerald-700 border-emerald-200"
               }`}
@@ -498,7 +569,8 @@ export default function App() {
                 {progress.percent}%
               </p>
               <p className="text-sm font-medium text-slate-600 mt-1.5 mb-6">
-                {progress.message || "에듀파인 10MB 기준에 맞춰 최적화하는 중..."}
+                {progress.message ||
+                  `${activePreset.limitLabel} 기준에 맞춰 최적화하는 중...`}
               </p>
               <div className="w-full max-w-md">
                 <Progress value={progress.percent} className="w-full" />
@@ -517,7 +589,7 @@ export default function App() {
                   </div>
                   <div>
                     <h2 className="text-lg font-bold text-slate-900">
-                      에듀파인 업로드 준비 완료
+                      {resultPreset.label} 업로드 준비 완료
                     </h2>
                     <p className="text-xs text-slate-500">
                       총 {lastResult.pageCount}페이지 ·{" "}
@@ -529,14 +601,14 @@ export default function App() {
                 </div>
                 <span
                   className={`px-3 py-1 rounded-full text-xs font-bold ${
-                    lastResult.compressedSize <= EDUFINE_LIMIT_BYTES
+                    lastResult.compressedSize < resultPreset.limitBytes
                       ? "bg-emerald-100 text-emerald-700"
                       : "bg-amber-100 text-amber-700"
                   }`}
                 >
-                  {lastResult.compressedSize <= EDUFINE_LIMIT_BYTES
-                    ? "10MB 이하 통과"
-                    : "10MB 초과"}
+                  {lastResult.compressedSize < resultPreset.limitBytes
+                    ? `${resultPreset.limitLabel} 미만 통과`
+                    : `${resultPreset.limitLabel} 이상`}
                 </span>
               </div>
 
@@ -608,11 +680,55 @@ export default function App() {
                 또는 새 PDF·이미지를 창 아무 곳에나 바로 끌어다 놓으세요
               </p>
             </div>
-          ) : files.length === 0 ? (
+          ) : (
+            <div className="flex flex-col min-h-0">
+              {/* Target Limit Mode Selector (Option C: Borderless Inline Control Strip) */}
+              <div className="mb-4 pb-3.5 border-b border-slate-200/80 flex items-center justify-between gap-3 shrink-0">
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-900">압축 기준</div>
+                  <div className="text-xs text-slate-500 mt-0.5 truncate">
+                    {activePreset.stripDesc}
+                  </div>
+                </div>
+                <div
+                  role="radiogroup"
+                  aria-label="목표 용량 선택"
+                  className="relative grid grid-cols-2 p-0.5 rounded-lg bg-slate-100 border border-slate-200/80 shrink-0"
+                >
+                  <div
+                    aria-hidden="true"
+                    className={`absolute top-0.5 bottom-0.5 left-0.5 w-[calc(50%-2px)] rounded-md bg-white shadow-xs pointer-events-none transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
+                      targetMode === "poomui" ? "translate-x-full" : "translate-x-0"
+                    }`}
+                  />
+                  {(["general", "poomui"] as TargetMode[]).map((mode) => {
+                    const preset = TARGET_PRESETS[mode];
+                    const selected = targetMode === mode;
+                    const activeColor =
+                      mode === "poomui" ? "text-violet-700" : "text-indigo-700";
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        onClick={() => setTargetMode(mode)}
+                        className={`relative z-10 px-3 py-1.5 rounded-md text-xs font-semibold tabular-nums whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none ${
+                          selected ? activeColor : "text-slate-500 hover:text-slate-900"
+                        }`}
+                      >
+                        {preset.toggleLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {files.length === 0 ? (
             /* STATE 3: Empty Dropzone */
             <div
               onClick={handleSelectFiles}
-              className="rounded-2xl border-2 border-dashed border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/25 transition-all duration-200 py-9 px-6 flex flex-col items-center justify-center text-center cursor-pointer group"
+              className="rounded-2xl border-2 border-dashed border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/25 transition-all duration-200 py-7 px-6 flex flex-col items-center justify-center text-center cursor-pointer group"
             >
               <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-indigo-50 to-violet-50 border border-indigo-100 text-indigo-600 flex items-center justify-center mb-4 group-hover:scale-105 group-hover:shadow-md group-hover:shadow-indigo-500/10 transition-all">
                 <FileUp className="w-8 h-8" />
@@ -621,10 +737,11 @@ export default function App() {
               <h2 className="text-lg font-bold text-slate-900 mb-1.5">
                 PDF 또는 이미지를 끌어다 놓거나 선택하세요
               </h2>
-              <p className="text-xs text-slate-500 max-w-md leading-relaxed mb-6">
+              <p className="text-xs text-slate-500 max-w-md leading-relaxed mb-5">
                 여러 PDF와 이미지(JPG·PNG·WebP·BMP·TIFF)를 순서대로 하나의 PDF로 합친 뒤,
                 <br />
-                사진 가로줄이나 깨짐 없이 에듀파인 업로드 기준(10MB 이하)으로 맞춰드립니다.
+                사진 가로줄이나 깨짐 없이 에듀파인 {activePreset.label} 기준(
+                {activePreset.limitLabel} 미만)으로 맞춰드립니다.
               </p>
 
               <Button
@@ -635,18 +752,20 @@ export default function App() {
                 PDF · 이미지 선택하기
               </Button>
 
-              <div className="flex flex-wrap items-center justify-center gap-2 mt-6">
-                {["10MB 이하 자동 맞춤", "사진 화질 최대 보존", "PDF · 이미지 혼합 병합"].map(
-                  (label) => (
-                    <span
-                      key={label}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600"
-                    >
-                      <Sparkles className="w-3 h-3 text-indigo-500" />
-                      {label}
-                    </span>
-                  ),
-                )}
+              <div className="flex flex-wrap items-center justify-center gap-2 mt-5">
+                {[
+                  `${activePreset.limitLabel} 미만 자동 맞춤`,
+                  "사진 화질 최대 보존",
+                  "PDF · 이미지 혼합 병합",
+                ].map((label) => (
+                  <span
+                    key={label}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600"
+                  >
+                    <Sparkles className="w-3 h-3 text-indigo-500" />
+                    {label}
+                  </span>
+                ))}
               </div>
             </div>
           ) : (
@@ -670,7 +789,7 @@ export default function App() {
                 </button>
               </div>
 
-              <div className="space-y-2 max-h-[250px] overflow-y-auto pr-1 custom-scrollbar">
+              <div className="space-y-2 max-h-[200px] overflow-y-auto pr-1 custom-scrollbar">
                 {files.map((fileObj, idx) => (
                   <div
                     key={fileObj.id}
@@ -753,14 +872,16 @@ export default function App() {
                 </div>
                 <span
                   className={`text-xs font-semibold px-2.5 py-1 rounded-full ${
-                    isOverEdufineLimit
+                    isOverSafeTarget
                       ? "bg-amber-100/80 text-amber-800"
                       : "bg-emerald-100/80 text-emerald-800"
                   }`}
                 >
-                  {isOverEdufineLimit
-                    ? "10MB 초과 → 9.5MB 이하로 자동 압축"
-                    : "이미 10MB 이하 · 병합 및 경량 최적화"}
+                  {isOverHardLimit
+                    ? `${activePreset.limitLabel} 초과 → ${activePreset.safeLabel} 이하로 자동 압축`
+                    : isOverSafeTarget
+                      ? `${activePreset.limitLabel} 근접 → ${activePreset.safeLabel} 이하로 안전 압축`
+                      : `이미 ${activePreset.limitLabel} 미만 · 병합 및 경량 최적화`}
                 </span>
               </div>
 
@@ -781,13 +902,19 @@ export default function App() {
                 </Button>
 
                 <Button
-                  className="flex-1 h-12 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white shadow-lg shadow-indigo-500/25 font-semibold gap-2 text-sm"
+                  className={`flex-1 h-12 rounded-xl text-white shadow-lg font-semibold gap-2 text-sm ${
+                    targetMode === "poomui"
+                      ? "bg-gradient-to-r from-violet-600 to-purple-600 hover:from-violet-700 hover:to-purple-700 shadow-violet-500/25"
+                      : "bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 shadow-indigo-500/25"
+                  }`}
                   onClick={startCompression}
                 >
                   <Sparkles className="w-4 h-4" />
-                  에듀파인용으로 압축 저장
+                  {activePreset.saveButtonLabel}
                 </Button>
               </div>
+            </div>
+          )}
             </div>
           )}
         </div>
@@ -877,7 +1004,7 @@ export default function App() {
                   <strong className="text-indigo-600">{formatSize(previewData.compSize)}</strong> (
                   {previewData.pageCount}페이지)
                   {previewData.needsRasterFallback &&
-                    " · 저장 시 10MB 이하 보장을 위해 고강도 변환이 자동 적용됩니다"}
+                    ` · 저장 시 ${previewPreset.limitLabel} 미만 보장을 위해 고강도 변환이 자동 적용됩니다`}
                 </span>
               )}
             </DialogDescription>

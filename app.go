@@ -24,6 +24,7 @@ type PreviewResponse struct {
 	CompURL             string `json:"compUrl"`
 	OrigSize            int64  `json:"origSize"`
 	CompSize            int64  `json:"compSize"`
+	TargetBytes         int64  `json:"targetBytes"`
 	PageCount           int    `json:"pageCount"`
 	Passes              int    `json:"passes"`
 	UsedDPI             int    `json:"usedDPI"`
@@ -216,9 +217,9 @@ func (a *App) SelectSavePath(defaultName string) (string, error) {
 	return selected, nil
 }
 
-// CompressAndMerge merges and optimizes inputPaths for Edufine (<= 9.5 MB).
-func (a *App) CompressAndMerge(inputPaths []string, outputPath string) (*pdfcomp.CompressResult, error) {
-	return pdfcomp.CompressAndMerge(inputPaths, outputPath, func(percent int, message string) {
+// CompressAndMerge merges and optimizes inputPaths under targetBytes (defaults to 9.5 MB when <= 0).
+func (a *App) CompressAndMerge(inputPaths []string, outputPath string, targetBytes int64) (*pdfcomp.CompressResult, error) {
+	return pdfcomp.CompressAndMergeWithTarget(inputPaths, outputPath, targetBytes, func(percent int, message string) {
 		if a.ctx != nil {
 			runtime.EventsEmit(a.ctx, "compress-progress", ProgressEvent{
 				Percent: percent,
@@ -254,7 +255,7 @@ func (a *App) resolveOriginalPreviewPath(inputPaths []string) (string, int64, er
 }
 
 // CreatePreview compresses to temp files and returns preview URLs and compression stats.
-func (a *App) CreatePreview(inputPaths []string) (*PreviewResponse, error) {
+func (a *App) CreatePreview(inputPaths []string, targetBytes int64) (*PreviewResponse, error) {
 	if len(inputPaths) == 0 {
 		return nil, fmt.Errorf("미리보기할 PDF 파일이 없습니다")
 	}
@@ -270,7 +271,7 @@ func (a *App) CreatePreview(inputPaths []string) (*PreviewResponse, error) {
 	}
 
 	compPath := filepath.Join(dir, "preview_compressed.pdf")
-	res, err := pdfcomp.CompressAndMerge(inputPaths, compPath, func(percent int, message string) {
+	res, err := pdfcomp.CompressAndMergeWithTarget(inputPaths, compPath, targetBytes, func(percent int, message string) {
 		if a.ctx != nil {
 			runtime.EventsEmit(a.ctx, "compress-progress", ProgressEvent{
 				Percent: percent,
@@ -287,6 +288,7 @@ func (a *App) CreatePreview(inputPaths []string) (*PreviewResponse, error) {
 		CompURL:             a.registerPDFToken(compPath),
 		OrigSize:            res.OriginalSize,
 		CompSize:            res.CompressedSize,
+		TargetBytes:         res.TargetBytes,
 		PageCount:           res.PageCount,
 		Passes:              res.Passes,
 		UsedDPI:             res.UsedDPI,
@@ -296,7 +298,7 @@ func (a *App) CreatePreview(inputPaths []string) (*PreviewResponse, error) {
 }
 
 // CreatePreviewFromSaved compares inputPaths against an already saved output PDF without re-compressing.
-func (a *App) CreatePreviewFromSaved(inputPaths []string, savedOutputPath string) (*PreviewResponse, error) {
+func (a *App) CreatePreviewFromSaved(inputPaths []string, savedOutputPath string, targetBytes int64) (*PreviewResponse, error) {
 	if len(inputPaths) == 0 {
 		return nil, fmt.Errorf("원본 PDF 파일이 없습니다")
 	}
@@ -314,16 +316,19 @@ func (a *App) CreatePreviewFromSaved(inputPaths []string, savedOutputPath string
 		return nil, fmt.Errorf("저장된 PDF 확인 실패: %w", err)
 	}
 
+	resolvedTarget := pdfcomp.ResolveTargetBytes(targetBytes)
+
 	return &PreviewResponse{
 		OrigURL:             a.registerPDFToken(origPath),
 		CompURL:             a.registerPDFToken(savedOutputPath),
 		OrigSize:            origSize,
 		CompSize:            info.Size,
+		TargetBytes:         resolvedTarget,
 		PageCount:           info.PageCount,
 		Passes:              0,
 		UsedDPI:             0,
 		UsedQuality:         0,
-		NeedsRasterFallback: info.Size > pdfcomp.TargetEdufineBytes,
+		NeedsRasterFallback: info.Size > resolvedTarget,
 	}, nil
 }
 
@@ -347,7 +352,7 @@ func (a *App) PrepareMergedForRaster(inputPaths []string) (string, error) {
 }
 
 // SaveRasterizedPDF builds a PDF from WebView-rendered JPEG pages.
-func (a *App) SaveRasterizedPDF(jpegBase64Pages []string, outputPath string, originalSize int64) (*pdfcomp.CompressResult, error) {
+func (a *App) SaveRasterizedPDF(jpegBase64Pages []string, outputPath string, originalSize int64, targetBytes int64) (*pdfcomp.CompressResult, error) {
 	if a.ctx != nil {
 		runtime.EventsEmit(a.ctx, "compress-progress", ProgressEvent{
 			Percent: 90,
@@ -358,6 +363,7 @@ func (a *App) SaveRasterizedPDF(jpegBase64Pages []string, outputPath string, ori
 	if err != nil {
 		return nil, err
 	}
+	res.TargetBytes = pdfcomp.ResolveTargetBytes(targetBytes)
 	if a.ctx != nil {
 		runtime.EventsEmit(a.ctx, "compress-progress", ProgressEvent{
 			Percent: 100,

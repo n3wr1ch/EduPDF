@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/appicon.png" alt="에듀PDF 아이콘" width="112" />
   <h1>에듀PDF (EduPDF)</h1>
-  <p><strong>에듀파인 10MB 제한에 딱 맞춘 Windows 전용 PDF 병합·최적화 데스크톱 앱</strong></p>
+  <p><strong>에듀파인 일반 첨부(10MB 미만) · 품의용(5MB 미만)에 딱 맞춘 Windows 전용 PDF 병합·최적화 데스크톱 앱</strong></p>
 
   <p>
     <a href="https://n3wr1ch.github.io/EduPDF/">
@@ -28,7 +28,7 @@
 
 ## 주요 특징
 
-- **에듀파인 10MB 전용 원클릭 최적화**: 복잡한 압축 옵션 없이 **9.5 MB 이하**를 목표로 자동 단계별 최적화 수행
+- **에듀파인 10MB · 품의용 5MB 원클릭 최적화**: **일반 첨부(9.5 MB 이하)** 와 **품의용(4.75 MB 이하)** 중 선택해 자동 단계별 최적화 수행
 - **한글(HWP) PDF 사진 가로줄 방지**:
   - HWP PDF 특유의 `/Type /XObject` 생략 이미지(`/Subtype /Image` 단독 객체) 및 `[ /FlateDecode /DCTDecode ]` 이중 필터 직접 디코딩 지원
   - `/Interpolate` 제거 및 분할 스트립 전용 무링잉(`BiLinear` + `Src`) 스케일링 적용

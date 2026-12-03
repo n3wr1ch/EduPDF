@@ -29,12 +29,23 @@ const (
 	// TargetEdufineBytes is 9.5 MB (safety margin below Edufine's 10 MB upload limit).
 	TargetEdufineBytes int64 = 9_961_472
 
+	// TargetPoomuiBytes is 4.75 MiB (safety margin below Edufine's 5 MB approval/품의 attachment limit, also < 5,000,000 bytes).
+	TargetPoomuiBytes int64 = 4_980_736
+
 	minImageBytesToProcess = 4096
 	maxStreamDecodeBytes   = 256 * 1024 * 1024
 	maxDecodedCacheBytes   = 256 << 20
 	estimateMarginBytes    = 256 * 1024
 	maxParallelWorkers     = 8
 )
+
+// ResolveTargetBytes normalizes a target byte budget; non-positive values default to TargetEdufineBytes.
+func ResolveTargetBytes(targetBytes int64) int64 {
+	if targetBytes <= 0 {
+		return TargetEdufineBytes
+	}
+	return targetBytes
+}
 
 func init() {
 	api.DisableConfigDir()
@@ -57,6 +68,7 @@ type CompressResult struct {
 	OutputPath          string `json:"outputPath"`
 	OriginalSize        int64  `json:"originalSize"`
 	CompressedSize      int64  `json:"compressedSize"`
+	TargetBytes         int64  `json:"targetBytes"`
 	PageCount           int    `json:"pageCount"`
 	Passes              int    `json:"passes"`
 	UsedDPI             int    `json:"usedDPI"`
@@ -156,6 +168,16 @@ func edufinePassSchedule() []passSpec {
 
 // CompressAndMerge merges inputPaths (if >1) and optimizes for Edufine (<= 9.5 MB).
 func CompressAndMerge(inputPaths []string, outputPath string, onProgress ProgressFunc) (*CompressResult, error) {
+	return CompressAndMergeWithTarget(inputPaths, outputPath, TargetEdufineBytes, onProgress)
+}
+
+// CompressAndMergeWithTarget merges inputPaths (if >1) and optimizes under targetBytes (defaults to TargetEdufineBytes when <= 0).
+func CompressAndMergeWithTarget(inputPaths []string, outputPath string, targetBytes int64, onProgress ProgressFunc) (*CompressResult, error) {
+	targetBytes = ResolveTargetBytes(targetBytes)
+	margin := int64(estimateMarginBytes)
+	if capMargin := targetBytes / 20; capMargin < margin {
+		margin = capMargin
+	}
 	if len(inputPaths) == 0 {
 		return nil, fmt.Errorf("입력 PDF 파일이 없습니다")
 	}
@@ -251,9 +273,9 @@ func CompressAndMerge(inputPaths []string, outputPath string, onProgress Progres
 				results, totalImgBytes := encodePassParallel(jobs, spec, useDecodedCache)
 				estimatedSize := nonImageOverhead + totalImgBytes
 				isFinalPass := idx == len(passes)-1
-				mayShrinkNonImage := idx == 0 && nonImageOverhead > TargetEdufineBytes/2
+				mayShrinkNonImage := idx == 0 && nonImageOverhead > targetBytes/2
 
-				if estimatedSize > TargetEdufineBytes+estimateMarginBytes && !isFinalPass && !mayShrinkNonImage {
+				if estimatedSize > targetBytes+margin && !isFinalPass && !mayShrinkNonImage {
 					continue
 				}
 
@@ -285,7 +307,7 @@ func CompressAndMerge(inputPaths []string, outputPath string, onProgress Progres
 					hasBest = true
 				}
 
-				if bestSize <= TargetEdufineBytes {
+				if bestSize <= targetBytes {
 					break
 				}
 			}
@@ -321,13 +343,14 @@ func CompressAndMerge(inputPaths []string, outputPath string, onProgress Progres
 		return nil, err
 	}
 
-	needsFallback := finalStat.Size() > TargetEdufineBytes
+	needsFallback := finalStat.Size() > targetBytes
 	reportProgress(onProgress, 100, "에듀파인 최적화 완료")
 
 	return &CompressResult{
 		OutputPath:          outputPath,
 		OriginalSize:        originalSize,
 		CompressedSize:      finalStat.Size(),
+		TargetBytes:         targetBytes,
 		PageCount:           pageCount,
 		Passes:              passesRun,
 		UsedDPI:             bestDPI,
@@ -1232,6 +1255,7 @@ func BuildPDFFromJPEGs(jpegBase64Pages []string, outputPath string, originalSize
 		OutputPath:          outputPath,
 		OriginalSize:        originalSize,
 		CompressedSize:      st.Size(),
+		TargetBytes:         TargetEdufineBytes,
 		PageCount:           len(jpgPaths),
 		Passes:              1,
 		UsedDPI:             0,
