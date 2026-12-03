@@ -15,6 +15,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"edufine-10mb/internal/pdfcomp"
+	"edufine-10mb/internal/updater"
 )
 
 // PreviewResponse holds preview URLs and compression statistics.
@@ -38,21 +39,32 @@ type ProgressEvent struct {
 
 // App exposes PDF compression and file management methods to the Wails frontend.
 type App struct {
-	ctx      context.Context
-	mu       sync.Mutex
-	tokens   map[string]string
-	tempDirs []string
+	ctx               context.Context
+	version           string
+	mu                sync.Mutex
+	tokens            map[string]string
+	tempDirs          []string
+	updateMu          sync.Mutex
+	latestUpdate      *updater.UpdateInfo
+	isUpdating        bool
+	pendingRestartExe string
 }
 
 // NewApp creates a new App instance.
-func NewApp() *App {
+func NewApp(version string) *App {
+	v := updater.NormalizeVersion(version)
+	if v == "" {
+		v = "1.0.0"
+	}
 	return &App{
-		tokens: make(map[string]string),
+		version: v,
+		tokens:  make(map[string]string),
 	}
 }
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	go updater.CleanupOldBinaryWithRetry("")
 }
 
 func (a *App) shutdown(_ context.Context) {

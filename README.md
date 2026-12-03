@@ -8,7 +8,7 @@
       <img src="https://img.shields.io/badge/홈페이지-GitHub%20Pages-4f46e5?style=for-the-badge" alt="공식 홈페이지" />
     </a>
     <a href="https://github.com/n3wr1ch/EduPDF/releases/latest">
-      <img src="https://img.shields.io/badge/다운로드-Windows%20v1.0.0-059669?style=for-the-badge" alt="최신 릴리스 다운로드" />
+      <img src="https://img.shields.io/badge/다운로드-Windows%20v1.1.0-059669?style=for-the-badge" alt="최신 릴리스 다운로드" />
     </a>
     <img src="https://img.shields.io/badge/Go-1.26-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go" />
     <img src="https://img.shields.io/badge/Wails-v2.12-df0000?style=for-the-badge" alt="Wails v2" />
@@ -20,7 +20,7 @@
   <p>
     <a href="https://n3wr1ch.github.io/EduPDF/"><strong>🌐 공식 홈페이지 바로가기</strong></a>
     &nbsp;·&nbsp;
-    <a href="https://github.com/n3wr1ch/EduPDF/releases/latest/download/EduPDF-v1.0.0-windows-x64.exe"><strong>⬇️ Windows 실행파일 다운로드 (v1.0.0)</strong></a>
+    <a href="https://github.com/n3wr1ch/EduPDF/releases/latest/download/EduPDF-windows-x64.zip"><strong>⬇️ Windows 다운로드 (v1.1.0 · ZIP 압축 해제 후 실행)</strong></a>
   </p>
 </div>
 
@@ -36,6 +36,7 @@
 - **100% 오프라인 로컬 처리**: 공문·학생 사진이 외부 서버로 전송되지 않는 안전한 로컬 실행
 - **다중 PDF 드래그 앤 드롭 & 병합**: 창 아무 곳에나 여러 PDF를 끌어다 놓고 순서를 바꾼 뒤 한 번에 병합·압축
 - **2차 WebView `pdf.js` 래스터 폴백**: 특수 인코딩 문서로 1차 순수 Go 압축 후에도 9.5 MB를 초과하면 자동으로 고강도 정밀 변환 수행
+- **자동 업데이트 지원**: GitHub Releases 기반 자동 버전 확인, SHA-256 무결성 검증, 원클릭 실행 파일 교체 및 자동 재시작 지원 (오프라인 환경에서는 방해 없이 무시)
 - **외부 의존성 제로**: Ghostscript나 Python 설치 없이 약 18.6 MB 단일 `.exe` 파일로 바로 실행
 
 ---
@@ -51,12 +52,18 @@
 
 ```text
 EduPDF/
-├─ main.go                       # Wails v2 앱 진입점 & /api/pdf/ AssetServer 핸들러
+├─ main.go                       # Wails v2 앱 진입점, 버전 주입 & /api/pdf/ AssetServer 핸들러
 ├─ app.go                        # 파일 선택·드롭 검사·미리보기·압축·폴더 열기 바인딩
-├─ wails.json                    # Wails 빌드 및 Windows 실행파일 메타데이터
-├─ internal/pdfcomp/
-│  ├─ compress.go                # 순수 Go pdfcpu 병합·이미지 재압축·10MB 자동 맞춤 엔진
-│  └─ compress_test.go           # 대용량 스캔/스트립/이중필터 단위 테스트
+├─ app_update.go                 # 자동 업데이트 확인·적용·재시작 Wails 바인딩
+├─ wails.json                    # Wails 빌드 및 앱 버전(info.productVersion)·메타데이터
+├─ internal/
+│  ├─ pdfcomp/
+│  │  ├─ compress.go             # 순수 Go pdfcpu 병합·이미지 재압축·10MB 자동 맞춤 엔진
+│  │  └─ compress_test.go        # 대용량 스캔/스트립/이중필터 단위 테스트
+│  └─ updater/
+│     ├─ version.go              # SemVer 버전 파싱 및 비교
+│     ├─ updater.go              # GitHub Releases 확인·HTTPS 다운로드·SHA-256 검증·EXE 교체
+│     └─ updater_test.go         # 업데이터 단위 테스트
 ├─ frontend/                     # React 19 + TypeScript + Tailwind + shadcn/ui + pdfjs-dist
 ├─ docs/                         # GitHub Pages 정적 홈페이지
 └─ build/                        # 앱 아이콘 리소스 (appicon.png, windows/icon.ico)
@@ -77,9 +84,14 @@ go test -count=1 -v ./...
 ```
 
 ### Windows 단일 실행파일 빌드
+> `wails.json`의 `info.productVersion`이 앱 버전 및 자동 업데이트 기준 버전으로 사용됩니다.
+
 ```bash
 wails build -clean
 # 생성 위치: build/bin/에듀PDF.exe
+
+# GitHub Releases 배포용 ZIP 패키징
+Compress-Archive -Path build\bin\에듀PDF.exe -DestinationPath build\bin\EduPDF-windows-x64.zip -Force
 ```
 
 ---

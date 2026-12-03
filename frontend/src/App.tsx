@@ -18,6 +18,7 @@ import {
   ExternalLink,
   Globe,
   ShieldCheck,
+  ArrowUpCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
@@ -29,6 +30,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { PdfPreview } from "./PdfPreview";
+import {
+  UpdateDialog,
+  UpdateProgressState,
+  UpdateStatus,
+} from "./UpdateDialog";
 import { rasterizePdfToJpegs } from "@/lib/rasterFallback";
 
 import {
@@ -41,6 +47,9 @@ import {
   PrepareMergedForRaster,
   SaveRasterizedPDF,
   OpenOutputFolder,
+  GetAppVersion,
+  CheckForUpdate,
+  ApplyUpdate,
 } from "../wailsjs/go/main/App";
 import {
   EventsOn,
@@ -48,7 +57,7 @@ import {
   OnFileDropOff,
   BrowserOpenURL,
 } from "../wailsjs/runtime/runtime";
-import { pdfcomp, main } from "../wailsjs/go/models";
+import { pdfcomp, main, updater } from "../wailsjs/go/models";
 
 interface PDFFileItem {
   id: string;
@@ -77,6 +86,20 @@ export default function App() {
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
   const [previewData, setPreviewData] = useState<main.PreviewResponse | null>(null);
+
+  const [appVersion, setAppVersion] = useState("");
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
+  const [updateInfo, setUpdateInfo] = useState<updater.UpdateInfo | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressState>({
+    stage: "",
+    percent: 0,
+    downloaded: 0,
+    total: 0,
+    message: "",
+  });
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [isUpdateDialogOpen, setIsUpdateDialogOpen] = useState(false);
+  const [isUpdateBannerDismissed, setIsUpdateBannerDismissed] = useState(false);
 
   const dragCounterRef = useRef(0);
 
@@ -124,6 +147,38 @@ export default function App() {
       }
     });
 
+    const offUpdateProg = EventsOn("update-progress", (ev: UpdateProgressState) => {
+      if (ev && typeof ev.percent === "number") {
+        setUpdateProgress({
+          stage: ev.stage || "",
+          percent: ev.percent,
+          downloaded: ev.downloaded || 0,
+          total: ev.total || 0,
+          message: ev.message || "",
+        });
+      }
+    });
+
+    GetAppVersion()
+      .then((ver) => {
+        if (ver) setAppVersion(ver);
+      })
+      .catch(() => {});
+
+    const startupCheckTimer = window.setTimeout(async () => {
+      try {
+        const info = await CheckForUpdate();
+        if (info) {
+          setUpdateInfo(info);
+          if (info.available) {
+            setUpdateStatus("available");
+          }
+        }
+      } catch {
+        // Silent background check: keep offline or firewalled startups uninterrupted.
+      }
+    }, 1500);
+
     const handleDragEnter = (e: DragEvent) => {
       if (e.dataTransfer?.types?.includes("Files")) {
         dragCounterRef.current += 1;
@@ -150,6 +205,8 @@ export default function App() {
     return () => {
       OnFileDropOff();
       offProg();
+      offUpdateProg();
+      window.clearTimeout(startupCheckTimer);
       window.removeEventListener("dragenter", handleDragEnter);
       window.removeEventListener("dragleave", handleDragLeave);
       window.removeEventListener("drop", handleDropVisual);
@@ -272,6 +329,50 @@ export default function App() {
     }
   };
 
+  const handleOpenReleasePage = (url: string) => {
+    BrowserOpenURL(url || "https://github.com/n3wr1ch/EduPDF/releases/latest");
+  };
+
+  const runUpdateCheck = async (openModal: boolean) => {
+    setUpdateError(null);
+    setUpdateStatus("checking");
+    if (openModal) {
+      setIsUpdateDialogOpen(true);
+    }
+    try {
+      const info = await CheckForUpdate();
+      setUpdateInfo(info);
+      if (info?.available) {
+        setIsUpdateBannerDismissed(false);
+        setUpdateStatus("available");
+      } else {
+        setUpdateStatus("up-to-date");
+      }
+    } catch (err) {
+      setUpdateError(String(err));
+      setUpdateStatus("error");
+    }
+  };
+
+  const handleStartUpdate = async () => {
+    if (isCompressing) return;
+    setUpdateError(null);
+    setUpdateStatus("updating");
+    setUpdateProgress({
+      stage: "downloading",
+      percent: 0,
+      downloaded: 0,
+      total: updateInfo?.assetSize || 0,
+      message: "업데이트를 준비하는 중...",
+    });
+    try {
+      await ApplyUpdate();
+    } catch (err) {
+      setUpdateError(String(err));
+      setUpdateStatus("error");
+    }
+  };
+
   const isOverEdufineLimit = totalOriginalSize > EDUFINE_SAFE_BYTES;
 
   return (
@@ -328,6 +429,38 @@ export default function App() {
 
       {/* Main Content Studio */}
       <main className="w-full max-w-[720px] mx-auto flex-1 min-h-0 flex flex-col justify-center py-4">
+        {updateInfo?.available && !isUpdateBannerDismissed && !isCompressing && (
+          <div className="mb-3 px-4 py-2 rounded-xl bg-indigo-50/90 border border-indigo-200/80 text-indigo-900 flex items-center justify-between text-xs shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <ArrowUpCircle className="w-4 h-4 text-indigo-600 shrink-0" />
+              <span className="truncate font-medium">
+                새 버전 <strong className="font-bold">v{updateInfo.latestVersion}</strong> 업데이트가 있습니다
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0 ml-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (updateStatus !== "updating") {
+                    setUpdateStatus("available");
+                  }
+                  setIsUpdateDialogOpen(true);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold transition"
+              >
+                업데이트
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsUpdateBannerDismissed(true)}
+                className="p-1 text-indigo-400 hover:text-indigo-700 hover:bg-indigo-100 rounded-md transition"
+                aria-label="업데이트 알림 닫기"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
         {errorMsg && (
           <div className="mb-3 px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 flex items-center justify-between text-xs shrink-0">
             <div className="flex items-center gap-2 min-w-0">
@@ -639,9 +772,33 @@ export default function App() {
       <footer className="w-full max-w-[720px] mx-auto flex items-center justify-between text-[11px] text-slate-400 shrink-0 pt-1">
         <span className="inline-flex items-center gap-1.5">
           <ShieldCheck className="w-3.5 h-3.5 text-slate-400" />
-          100% 오프라인 로컬 처리 · 외부 서버 전송 없음
+          100% 오프라인 로컬 처리 · 문서 외부 전송 없음
         </span>
         <span className="flex items-center gap-3">
+          {updateInfo?.available ? (
+            <button
+              type="button"
+              onClick={() => {
+                if (updateStatus !== "updating") {
+                  setUpdateStatus("available");
+                }
+                setIsUpdateDialogOpen(true);
+              }}
+              className="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:text-indigo-700 hover:underline transition tabular-nums"
+            >
+              <ArrowUpCircle className="w-3 h-3" />
+              v{appVersion || "1.0.0"} · v{updateInfo.latestVersion} 업데이트
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => runUpdateCheck(true)}
+              className="inline-flex items-center gap-1 font-medium text-slate-500 hover:text-slate-800 hover:underline transition tabular-nums"
+            >
+              v{appVersion || "1.0.0"} · 업데이트 확인
+            </button>
+          )}
+          <span className="text-slate-300">·</span>
           <button
             type="button"
             onClick={() => BrowserOpenURL("https://n3wr1ch.github.io/EduPDF/")}
@@ -661,6 +818,20 @@ export default function App() {
           </button>
         </span>
       </footer>
+
+      <UpdateDialog
+        open={isUpdateDialogOpen}
+        onOpenChange={setIsUpdateDialogOpen}
+        appVersion={appVersion}
+        status={updateStatus}
+        updateInfo={updateInfo}
+        progress={updateProgress}
+        errorMsg={updateError}
+        isCompressing={isCompressing}
+        onCheckAgain={() => runUpdateCheck(true)}
+        onStartUpdate={handleStartUpdate}
+        onOpenReleasePage={handleOpenReleasePage}
+      />
 
       {/* Preview Dialog */}
       <Dialog open={isPreviewOpen} onOpenChange={setIsPreviewOpen}>
