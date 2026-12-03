@@ -3,6 +3,7 @@ package pdfcomp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"image"
@@ -10,12 +11,14 @@ import (
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
+	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
 	_ "golang.org/x/image/bmp"
@@ -52,6 +55,296 @@ func IsSupportedInputFile(path string) bool {
 func isJPEGExt(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
 	return ext == ".jpg" || ext == ".jpeg"
+}
+
+func hasJPEGMagic(b []byte) bool {
+	return len(b) >= 2 && b[0] == 0xff && b[1] == 0xd8
+}
+
+// Decode JPEGs with the standard library regardless of image.RegisterFormat order.
+func decodeImageConfigAny(r io.Reader) (image.Config, error) {
+	var magic [2]byte
+	if _, err := io.ReadFull(r, magic[:]); err != nil {
+		return image.Config{}, err
+	}
+	if seeker, ok := r.(io.Seeker); ok {
+		if _, err := seeker.Seek(0, io.SeekStart); err != nil {
+			return image.Config{}, err
+		}
+	} else {
+		r = io.MultiReader(bytes.NewReader(magic[:]), r)
+	}
+	if hasJPEGMagic(magic[:]) {
+		return jpeg.DecodeConfig(r)
+	}
+	cfg, _, err := image.DecodeConfig(r)
+	return cfg, err
+}
+
+func decodeImageConfigBytes(raw []byte) (image.Config, error) {
+	return decodeImageConfigAny(bytes.NewReader(raw))
+}
+
+func decodeImageBytes(raw []byte) (image.Image, error) {
+	if !hasJPEGMagic(raw) {
+		img, _, err := image.Decode(bytes.NewReader(raw))
+		return img, err
+	}
+	img, err := jpeg.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	transform, hasAdobe := effectiveAdobeColorTransform(raw)
+	if !hasAdobe {
+		return img, nil
+	}
+	// JFIF or component IDs can make Go assign the wrong color space to
+	// the three decoded planes. Adobe specifies how to interpret them.
+	switch src := img.(type) {
+	case *image.YCbCr:
+		if transform == 0 {
+			return ycbcrPlanesAsRGBA(src), nil
+		}
+	case *image.RGBA:
+		if transform != 0 {
+			return rgbaPlanesAsYCbCr(src), nil
+		}
+	}
+	return img, nil
+}
+
+func effectiveAdobeColorTransform(data []byte) (byte, bool) {
+	preTransform, hasPreAdobe, lastTransform, hasPostAdobe := scanJPEGAdobeAPP14(data)
+	if hasPreAdobe {
+		return preTransform, true
+	}
+	return lastTransform, hasPostAdobe
+}
+
+func ycbcrPlanesAsRGBA(src *image.YCbCr) *image.RGBA {
+	bounds := src.Bounds()
+	dst := image.NewRGBA(bounds)
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			yi, ci := src.YOffset(x, y), src.COffset(x, y)
+			dst.SetRGBA(x, y, color.RGBA{R: src.Y[yi], G: src.Cb[ci], B: src.Cr[ci], A: 255})
+		}
+	}
+	return dst
+}
+
+func rgbaPlanesAsYCbCr(src *image.RGBA) *image.RGBA {
+	bounds := src.Bounds()
+	dst := image.NewRGBA(bounds)
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			p := src.RGBAAt(x, y)
+			r, g, b := color.YCbCrToRGB(p.R, p.G, p.B)
+			dst.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+		}
+	}
+	return dst
+}
+
+// walkJPEGHeader visits the segments after SOI through the first SOS. start
+// points to the marker's final FF prefix and end is the first byte after the
+// segment. False indicates a malformed header or a visitor that stopped early.
+func walkJPEGHeader(raw []byte, visit func(marker byte, payload []byte, start, end int) bool) bool {
+	if !hasJPEGMagic(raw) {
+		return false
+	}
+	for pos := 2; pos < len(raw); {
+		if raw[pos] != 0xff {
+			return false
+		}
+		for pos < len(raw) && raw[pos] == 0xff {
+			pos++
+		}
+		if pos == len(raw) {
+			return false
+		}
+		start := pos - 1
+		marker := raw[pos]
+		pos++
+		switch {
+		case marker == 0 || marker == 0xd8 || marker == 0xd9:
+			return false
+		case marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7):
+			if !visit(marker, nil, start, pos) {
+				return false
+			}
+			continue
+		}
+		if len(raw)-pos < 2 {
+			return false
+		}
+		length := int(binary.BigEndian.Uint16(raw[pos:]))
+		if length < 2 || length > len(raw)-pos {
+			return false
+		}
+		end := pos + length
+		if !visit(marker, raw[pos+2:end], start, end) {
+			return false
+		}
+		if marker == 0xda {
+			return true
+		}
+		pos = end
+	}
+	return false
+}
+
+type jpegPDFPage struct {
+	data []byte
+	cfg  image.Config
+	dim  types.Dim
+}
+
+type embeddedJPEG struct {
+	cfg  image.Config
+	data []byte
+	ref  *types.IndirectRef
+}
+
+type jpegImageRefs map[[sha256.Size]byte][]embeddedJPEG
+
+func a4PageDim(w, h int) types.Dim {
+	dim := *types.PaperSize["A4"]
+	if w > h {
+		dim.Width, dim.Height = dim.Height, dim.Width
+	}
+	return dim
+}
+
+func newJPEGPDFPage(data []byte) (jpegPDFPage, error) {
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return jpegPDFPage{}, err
+	}
+	return jpegPDFPage{data: data, cfg: cfg, dim: a4PageDim(cfg.Width, cfg.Height)}, nil
+}
+
+// Embed the original DCT bytes. Using pdfcpu's image reader here would dispatch
+// JPEG configuration to the first decoder in Go's process-wide image registry.
+func (p jpegPDFPage) imageRef(ctx *model.Context, refs jpegImageRefs) (*types.IndirectRef, error) {
+	w, h := p.cfg.Width, p.cfg.Height
+	limits := ctx.Configuration.Limits
+	pixels := int64(w) * int64(h) // JPEG dimensions are at most 65535.
+	if w <= 0 || h <= 0 || pixels > limits.MaxImagePixels || pixels > limits.MaxImageBytes/4 || int64(len(p.data)) > limits.MaxStreamBytes {
+		return nil, fmt.Errorf("JPEG 이미지가 삽입 한도를 초과합니다 (%d×%d, %d바이트)", w, h, len(p.data))
+	}
+
+	var hash [sha256.Size]byte
+	if refs != nil {
+		hash = sha256.Sum256(p.data)
+		for _, existing := range refs[hash] {
+			if existing.cfg == p.cfg && bytes.Equal(existing.data, p.data) {
+				return existing.ref, nil
+			}
+		}
+	}
+
+	var cs string
+	switch p.cfg.ColorModel {
+	case color.GrayModel:
+		cs = model.DeviceGrayCS
+	case color.YCbCrModel, color.RGBAModel:
+		cs = model.DeviceRGBCS
+	case color.CMYKModel:
+		cs = model.DeviceCMYKCS
+	default:
+		return nil, fmt.Errorf("지원하지 않는 JPEG 색상 모델입니다")
+	}
+	sd, err := model.CreateDCTImageStreamDict(ctx.XRefTable, p.data, w, h, 8, cs)
+	if err != nil {
+		return nil, err
+	}
+	if cs == model.DeviceRGBCS {
+		transform, hasAdobe := effectiveAdobeColorTransform(p.data)
+		if (hasAdobe && transform == 0) || (!hasAdobe && p.cfg.ColorModel == color.RGBAModel) {
+			sd.Dict["DecodeParms"] = types.Dict{"ColorTransform": types.Integer(0)}
+		}
+	}
+	imageRef, err := ctx.IndRefForNewObject(*sd)
+	if err != nil {
+		return nil, err
+	}
+	if refs != nil {
+		refs[hash] = append(refs[hash], embeddedJPEG{p.cfg, p.data, imageRef})
+	}
+	return imageRef, nil
+}
+
+func (p jpegPDFPage) appendTo(ctx *model.Context, parent *types.IndirectRef, tree types.Dict, scale float64, refs jpegImageRefs) error {
+	imageRef, err := p.imageRef(ctx, refs)
+	if err != nil {
+		return err
+	}
+	box := types.RectForDim(p.dim.Width, p.dim.Height)
+	imageBox := types.RectForDim(float64(p.cfg.Width), float64(p.cfg.Height))
+	width, height, _, _, _ := types.BestFitRectIntoRect(imageBox, box, false, true)
+	width, height = width*scale, height*scale
+	at := model.LowerLeftCorner(box, width, height, types.Center)
+	content := fmt.Sprintf("q %.5f 0 0 %.5f %.5f %.5f cm /Im0 Do Q", width, height, at.X, at.Y)
+	contentRef, err := ctx.StreamDictIndRef([]byte(content))
+	if err != nil {
+		return err
+	}
+	pageRef, err := ctx.IndRefForNewObject(types.Dict{
+		"Type":      types.Name("Page"),
+		"Parent":    *parent,
+		"MediaBox":  box.Array(),
+		"Resources": types.Dict{"XObject": types.Dict{"Im0": *imageRef}},
+		"Contents":  *contentRef,
+	})
+	if err != nil {
+		return err
+	}
+	if err := model.AppendPageTree(pageRef, 1, tree); err != nil {
+		return err
+	}
+	ctx.PageCount++
+	return nil
+}
+
+func openJPEGImportContext(outPath string, dim *types.Dim) (*model.Context, error) {
+	// As with ImportImagesFile, an existing destination receives appended pages.
+	conf := newRelaxedConfig()
+	conf.Cmd = model.IMPORTIMAGES
+	f, err := os.Open(outPath)
+	if os.IsNotExist(err) {
+		return pdfcpu.CreateContextWithXRefTable(conf, dim)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return api.ReadAndValidate(context.Background(), f, conf)
+}
+
+func importJPEGPagesToPDF(pages []jpegPDFPage, outPath string, scale float64) error {
+	ctx, err := openJPEGImportContext(outPath, &pages[0].dim)
+	if err != nil {
+		return err
+	}
+	parent, err := ctx.Pages()
+	if err != nil {
+		return err
+	}
+	tree, err := ctx.DereferenceDict(*parent)
+	if err != nil {
+		return err
+	}
+	var refs jpegImageRefs
+	if len(pages) > 1 {
+		refs = make(jpegImageRefs)
+	}
+	for i, page := range pages {
+		if err := page.appendTo(ctx, parent, tree, scale, refs); err != nil {
+			return fmt.Errorf("페이지 %d JPEG 삽입 실패: %w", i+1, err)
+		}
+	}
+	return api.WriteContextFile(context.Background(), ctx, outPath)
 }
 
 // ReadJPEGExifOrientation extracts the EXIF Orientation tag (1..8) from raw JPEG bytes, defaulting to 1.
@@ -214,14 +507,14 @@ func ConvertImageToA4PDF(imgPath string, outPDFPath string) error {
 		return fmt.Errorf("이미지 파일을 읽지 못했습니다 (%s): %w", filepath.Base(imgPath), err)
 	}
 
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	cfg, err := decodeImageConfigBytes(raw)
 	if err != nil {
 		return fmt.Errorf("이미지 크기를 확인하지 못했습니다 (%s): %w", filepath.Base(imgPath), err)
 	}
 	if exceedsPixelLimit(cfg.Width, cfg.Height) {
 		return pixelLimitError(imgPath)
 	}
-	img, _, err := image.Decode(bytes.NewReader(raw))
+	img, err := decodeImageBytes(raw)
 	if err != nil {
 		return fmt.Errorf("이미지 형식을 해독하지 못했습니다 (%s): %w", filepath.Base(imgPath), err)
 	}
@@ -233,14 +526,6 @@ func ConvertImageToA4PDF(imgPath string, outPDFPath string) error {
 	}
 	_, isCMYK := img.(*image.CMYK)
 
-	readyImgPath := imgPath
-	var tempImgPath string
-	defer func() {
-		if tempImgPath != "" {
-			_ = os.Remove(tempImgPath)
-		}
-	}()
-
 	oriented := ApplyExifOrientation(img, orientation)
 	bounds := oriented.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
@@ -248,45 +533,34 @@ func ConvertImageToA4PDF(imgPath string, outPDFPath string) error {
 		return fmt.Errorf("올바르지 않은 이미지 크기입니다 (%s)", filepath.Base(imgPath))
 	}
 
-	// Reuse original baseline/RGB JPEG directly when no rotation or color flattening is needed.
+	if err := api.ValidateImportImagesOutput([]string{imgPath}, outPDFPath); err != nil {
+		return fmt.Errorf("이미지 PDF 변환 실패 (%s): %w", filepath.Base(imgPath), err)
+	}
 	if !isJPG || orientation != 1 || isCMYK {
-		flattened := flattenToWhiteRGBA(oriented)
-		tmpFile, err := os.CreateTemp(filepath.Dir(outPDFPath), "edupdf-img-*.jpg")
+		raw, err = encodeJPEG(flattenToWhiteRGBA(oriented), 92)
 		if err != nil {
-			return fmt.Errorf("임시 이미지 생성 실패: %w", err)
+			return fmt.Errorf("이미지 인코딩 실패 (%s): %w", filepath.Base(imgPath), err)
 		}
-		tempImgPath = tmpFile.Name()
-		encErr := jpeg.Encode(tmpFile, flattened, &jpeg.Options{Quality: 92})
-		closeErr := tmpFile.Close()
-		if encErr != nil {
-			return fmt.Errorf("이미지 인코딩 실패 (%s): %w", filepath.Base(imgPath), encErr)
-		}
-		if closeErr != nil {
-			return fmt.Errorf("임시 이미지 저장 실패: %w", closeErr)
-		}
-		readyImgPath = tempImgPath
 	}
-
-	a4 := types.PaperSize["A4"]
-	var pageDim *types.Dim
-	if w > h {
-		pageDim = &types.Dim{Width: a4.Height, Height: a4.Width}
+	if hasJPEGMagic(raw) {
+		var page jpegPDFPage
+		page, err = newJPEGPDFPage(raw)
+		if err == nil {
+			err = importJPEGPagesToPDF([]jpegPDFPage{page}, outPDFPath, 0.96)
+		}
 	} else {
-		pageDim = &types.Dim{Width: a4.Width, Height: a4.Height}
+		// A non-JPEG stored with a JPEG extension keeps its original lossless import.
+		dim := a4PageDim(w, h)
+		imp := api.DefaultImportConfig()
+		imp.PageDim = &dim
+		imp.UserDim = true
+		imp.Pos = types.Center
+		imp.Scale = 0.96
+		conf := newRelaxedConfig()
+		conf.Cmd = model.IMPORTIMAGES
+		err = api.ImportImagesFile(context.Background(), []string{imgPath}, outPDFPath, imp, conf)
 	}
-
-	imp := api.DefaultImportConfig()
-	imp.PageDim = pageDim
-	imp.UserDim = true
-	imp.Pos = types.Center
-	imp.Scale = 0.96
-	imp.ScaleAbs = false
-	imp.InpUnit = types.POINTS
-
-	conf := newRelaxedConfig()
-	conf.Cmd = model.IMPORTIMAGES
-
-	if err := api.ImportImagesFile(context.Background(), []string{readyImgPath}, outPDFPath, imp, conf); err != nil {
+	if err != nil {
 		return fmt.Errorf("이미지 PDF 변환 실패 (%s): %w", filepath.Base(imgPath), err)
 	}
 	return nil

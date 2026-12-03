@@ -130,7 +130,7 @@ func InspectFile(path string) (PDFFileInfo, error) {
 		}
 		defer f.Close()
 
-		cfg, _, err := image.DecodeConfig(f)
+		cfg, err := decodeImageConfigAny(f)
 		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 			return PDFFileInfo{}, fmt.Errorf("유효한 이미지 파일이 아닙니다 (%s)", filepath.Base(path))
 		}
@@ -763,12 +763,11 @@ func encodeOneJob(job *imageJob, spec passSpec, useDecodedCache bool) encodedIma
 	bounds := resized.Bounds()
 	newW, newH := bounds.Dx(), bounds.Dy()
 
-	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, resized, &jpeg.Options{Quality: spec.Quality}); err != nil {
+	jpegBytes, err := encodeJPEG(resized, spec.Quality)
+	if err != nil {
 		return encodedImageResult{}
 	}
 
-	jpegBytes := buf.Bytes()
 	if len(jpegBytes) >= job.origRawLen {
 		return encodedImageResult{}
 	}
@@ -982,15 +981,34 @@ func isFlateDCTPipeline(sd *types.StreamDict) bool {
 }
 
 func decodeJPEGBytes(rawJPEG []byte, w, h, expectedComp int, decodeInverted bool, dctColorTransformZero bool) (image.Image, bool, bool) {
-	if expectedComp == 3 && dctColorTransformZero && !hasAdobeAPP14(rawJPEG) {
-		return nil, false, false
-	}
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(rawJPEG))
 	if err != nil || cfg.Width != w || cfg.Height != h {
 		return nil, false, false
 	}
+	checkRGB := expectedComp == 3
+	configRGB := cfg.ColorModel == color.RGBAModel
+	wantRGB := configRGB
+	if checkRGB {
+		preTransform, hasPreAdobe, _, hasPostAdobe := scanJPEGAdobeAPP14(rawJPEG)
+		if hasPostAdobe {
+			// PDF viewers can disagree on APP14 after the first scan. Keep the original DCT.
+			return nil, false, false
+		}
+		if hasPreAdobe {
+			wantRGB = preTransform == 0
+		} else if dctColorTransformZero {
+			wantRGB = true
+		}
+		if configRGB != wantRGB {
+			return nil, false, false
+		}
+	}
 	img, err := jpeg.Decode(bytes.NewReader(rawJPEG))
 	if err != nil {
+		return nil, false, false
+	}
+	// Markers after the scan can change the color model after DecodeConfig returns.
+	if _, rgb := img.(*image.RGBA); checkRGB && rgb != wantRGB {
 		return nil, false, false
 	}
 	b := img.Bounds()
@@ -1222,16 +1240,26 @@ func hasDCTColorTransformZero(ctx *model.Context, sd *types.StreamDict) bool {
 	return false
 }
 
-func hasAdobeAPP14(data []byte) bool {
-	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
-		return false
+// adobeAPP14ColorTransform returns the last complete Adobe transform before the first scan.
+func adobeAPP14ColorTransform(data []byte) (transform byte, found bool) {
+	transform, found, _, _ = scanJPEGAdobeAPP14(data)
+	return transform, found
+}
+
+// scanJPEGAdobeAPP14 records the last Adobe transform on each side of the first SOS.
+func scanJPEGAdobeAPP14(data []byte) (preTransform byte, hasPreAdobe bool, lastTransform byte, hasPostAdobe bool) {
+	if !hasJPEGMagic(data) {
+		return
 	}
-	pos := 2
-	for pos+4 <= len(data) {
-		if data[pos] != 0xFF {
-			pos++
-			continue
+	afterSOS := false
+	for pos := 2; pos < len(data); {
+		// Both entropy data and stray bytes between segments end at the next
+		// marker prefix. Skip fill, stuffed bytes and standalone markers below.
+		n := bytes.IndexByte(data[pos:], 0xff)
+		if n < 0 {
+			break
 		}
+		pos += n
 		for pos < len(data) && data[pos] == 0xFF {
 			pos++
 		}
@@ -1240,28 +1268,35 @@ func hasAdobeAPP14(data []byte) bool {
 		}
 		marker := data[pos]
 		pos++
-		if marker == 0xDA || marker == 0xD9 {
+		if marker == 0xD9 {
 			break
 		}
 		if marker == 0x00 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
 			continue
 		}
-		if pos+2 > len(data) {
+		if len(data)-pos < 2 {
 			break
 		}
 		segLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
-		if segLen < 2 || pos+segLen > len(data) {
+		if segLen < 2 || segLen > len(data)-pos {
 			break
 		}
-		if marker == 0xEE && segLen >= 14 {
-			payload := data[pos+2 : pos+segLen]
-			if bytes.HasPrefix(payload, []byte("Adobe")) {
-				return true
+		payload := data[pos+2 : pos+segLen]
+		switch marker {
+		case 0xDA:
+			afterSOS = true
+		case 0xEE:
+			if segLen >= 14 && bytes.HasPrefix(payload, []byte("Adobe")) {
+				if afterSOS {
+					lastTransform, hasPostAdobe = payload[11], true
+				} else {
+					preTransform, hasPreAdobe = payload[11], true
+				}
 			}
 		}
 		pos += segLen
 	}
-	return false
+	return
 }
 
 func invertGrayImage(src *image.Gray) *image.Gray {
@@ -1386,8 +1421,7 @@ func BuildPDFFromJPEGsWithOptions(jpegBase64Pages []string, pageDims []PageDim, 
 	}
 	defer os.RemoveAll(workDir)
 
-	jpgPaths := make([]string, 0, len(jpegBase64Pages))
-	dims := make([]types.Dim, len(jpegBase64Pages))
+	pages := make([]jpegPDFPage, 0, len(jpegBase64Pages))
 	for i, raw := range jpegBase64Pages {
 		payload := raw
 		if idx := strings.Index(payload, ","); idx != -1 && strings.HasPrefix(payload[:idx], "data:") {
@@ -1397,62 +1431,22 @@ func BuildPDFFromJPEGsWithOptions(jpegBase64Pages []string, pageDims []PageDim, 
 		if err != nil {
 			return nil, fmt.Errorf("페이지 %d 디코딩 실패: %w", i+1, err)
 		}
-		cfg, err := jpeg.DecodeConfig(bytes.NewReader(imgBytes))
+		page, err := newJPEGPDFPage(imgBytes)
 		if err != nil {
 			return nil, fmt.Errorf("페이지 %d JPEG 확인 실패: %w", i+1, err)
-		}
-		dim := *types.PaperSize["A4"]
-		if cfg.Width > cfg.Height {
-			dim.Width, dim.Height = dim.Height, dim.Width
 		}
 		if i < len(pageDims) {
 			d := pageDims[i]
 			if d.WidthPt > 0 && d.HeightPt > 0 && !math.IsInf(d.WidthPt, 0) && !math.IsInf(d.HeightPt, 0) {
-				dim = types.Dim{Width: d.WidthPt, Height: d.HeightPt}
+				page.dim = types.Dim{Width: d.WidthPt, Height: d.HeightPt}
 			}
 		}
-		dims[i] = dim
-		jpgPath := filepath.Join(workDir, fmt.Sprintf("page_%04d.jpg", i+1))
-		if err := os.WriteFile(jpgPath, imgBytes, 0o600); err != nil {
-			return nil, fmt.Errorf("임시 이미지 저장 실패: %w", err)
-		}
-		jpgPaths = append(jpgPaths, jpgPath)
+		pages = append(pages, page)
 	}
-
-	var parts []string
-	for start := 0; start < len(jpgPaths); {
-		end := start + 1
-		for end < len(dims) && dims[end] == dims[start] {
-			end++
-		}
-		part := filepath.Join(workDir, fmt.Sprintf("part_%d.pdf", start))
-		imp := api.DefaultImportConfig()
-		imp.PageDim = &dims[start]
-		imp.UserDim = true
-		imp.Pos = types.Center
-		imp.Scale = 1
-		imp.ScaleAbs = false
-		imp.InpUnit = types.POINTS
-		conf := newRelaxedConfig()
-		conf.Cmd = model.IMPORTIMAGES
-		if err := api.ImportImagesFile(context.Background(), jpgPaths[start:end], part, imp, conf); err != nil {
-			return nil, fmt.Errorf("이미지 PDF 생성 실패: %w", err)
-		}
-		parts = append(parts, part)
-		start = end
+	tempOut := filepath.Join(workDir, "rasterized.pdf")
+	if err := importJPEGPagesToPDF(pages, tempOut, 1); err != nil {
+		return nil, fmt.Errorf("이미지 PDF 생성 실패: %w", err)
 	}
-	tempOut := parts[0]
-	if len(parts) > 1 {
-		tempOut = filepath.Join(workDir, "rasterized.pdf")
-		conf := newRelaxedConfig()
-		conf.Cmd = model.MERGECREATE
-		conf.CreateBookmarks = false
-		conf.MergeBookmarkMode = model.MergeBookmarkModePreserve
-		if err := api.MergeCreateFile(context.Background(), parts, tempOut, false, conf); err != nil {
-			return nil, err
-		}
-	}
-
 	if err := CopyFileAtomic(tempOut, outputPath); err != nil {
 		return nil, fmt.Errorf("결과 PDF 저장 실패: %w", err)
 	}
@@ -1467,7 +1461,7 @@ func BuildPDFFromJPEGsWithOptions(jpegBase64Pages []string, pageDims []PageDim, 
 		OriginalSize:        originalSize,
 		CompressedSize:      st.Size(),
 		TargetBytes:         targetBytes,
-		PageCount:           len(jpgPaths),
+		PageCount:           len(pages),
 		Passes:              1,
 		UsedDPI:             0,
 		UsedQuality:         0,

@@ -3,6 +3,7 @@ module edufine-10mb
 go 1.26.0
 
 require (
+	github.com/gen2brain/jpegli v0.4.2
 	github.com/pdfcpu/pdfcpu v0.16.4
 	github.com/wailsapp/wails/v2 v2.12.0
 	golang.org/x/image v0.47.0
@@ -31,6 +32,7 @@ require (
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/samber/lo v1.49.1 // indirect
+	github.com/tetratelabs/wazero v1.12.0 // indirect
 	github.com/tkrajina/go-reflector v0.5.8 // indirect
 	github.com/valyala/bytebufferpool v1.0.0 // indirect
 	github.com/valyala/fasttemplate v1.2.2 // indirect
