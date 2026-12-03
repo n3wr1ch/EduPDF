@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
@@ -387,22 +388,23 @@ const (
 )
 
 type imageJob struct {
-	objNr        int
-	origRawLen   int
-	w            int
-	h            int
-	hasSMask     bool
-	isStrip      bool
-	mode         imageDecodeMode
-	rawBytes     []byte
-	isGray       bool
-	colorComp    int
-	cmykInverted bool
-	sdForDecode  types.StreamDict
-	decodeTried  bool
-	decodeOK     bool
-	decoded      image.Image
-	decodedGray  bool
+	objNr                 int
+	origRawLen            int
+	w                     int
+	h                     int
+	hasSMask              bool
+	isStrip               bool
+	mode                  imageDecodeMode
+	rawBytes              []byte
+	isGray                bool
+	colorComp             int
+	decodeInverted        bool
+	dctColorTransformZero bool
+	sdForDecode           types.StreamDict
+	decodeTried           bool
+	decodeOK              bool
+	decoded               image.Image
+	decodedGray           bool
 }
 
 type encodedImageResult struct {
@@ -457,26 +459,41 @@ func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64) {
 		if !ok || (w <= 64 && h <= 64) {
 			continue
 		}
+		if smaskHasMatte(ctx, &sd) {
+			continue
+		}
+
+		comp, isGray, ok := resolveColorComponents(ctx, &sd)
+		if !ok {
+			continue
+		}
+		decodeInverted, decodeOK := classifyDecodeArray(ctx, &sd, comp)
+		if !decodeOK {
+			continue
+		}
 
 		fpl := nonCryptFilters(&sd)
 		job := imageJob{
-			objNr:      objNr,
-			origRawLen: len(sd.Raw),
-			w:          w,
-			h:          h,
-			hasSMask:   sd.Dict.HasEntry("SMask"),
-			isStrip:    isTiledStripImage(w, h),
+			objNr:          objNr,
+			origRawLen:     len(sd.Raw),
+			w:              w,
+			h:              h,
+			hasSMask:       sd.Dict.HasEntry("SMask"),
+			isStrip:        isTiledStripImage(w, h),
+			isGray:         isGray,
+			colorComp:      comp,
+			decodeInverted: decodeInverted,
 		}
 
 		switch {
 		case len(fpl) == 1 && fpl[0].Name == "DCTDecode":
 			job.mode = decodeDCT
 			job.rawBytes = sd.Raw
-			job.cmykInverted = isCMYKDecodeInverted(ctx, &sd)
+			job.dctColorTransformZero = hasDCTColorTransformZero(ctx, &sd)
 		case isFlateDCTPipeline(&sd):
 			job.mode = decodeFlateDCT
 			job.rawBytes = sd.Raw
-			job.cmykInverted = isCMYKDecodeInverted(ctx, &sd)
+			job.dctColorTransformZero = hasDCTColorTransformZero(ctx, &sd)
 		case len(fpl) == 0 || (len(fpl) == 1 && fpl[0].Name == "FlateDecode"):
 			bpc := 8
 			if bpcPtr := sd.IntEntry("BitsPerComponent"); bpcPtr != nil {
@@ -485,16 +502,7 @@ func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64) {
 			if bpc != 8 {
 				continue
 			}
-			comp, isGray, ok := resolveColorComponents(ctx, &sd)
-			if !ok {
-				continue
-			}
 			job.mode = decodeRawOrFlate
-			job.isGray = isGray
-			job.colorComp = comp
-			if comp == 4 {
-				job.cmykInverted = isCMYKDecodeInverted(ctx, &sd)
-			}
 			sdCopy := sd
 			sdCopy.Dict = sd.Dict.Clone().(types.Dict)
 			sdCopy.Content = nil
@@ -518,13 +526,13 @@ func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64) {
 func decodeJobImage(job *imageJob) (image.Image, bool, bool) {
 	switch job.mode {
 	case decodeDCT:
-		return decodeJPEGBytes(job.rawBytes, job.w, job.h, job.cmykInverted)
+		return decodeJPEGBytes(job.rawBytes, job.w, job.h, job.colorComp, job.decodeInverted, job.dctColorTransformZero)
 	case decodeFlateDCT:
 		jpegBytes, err := decompressZlib(job.rawBytes)
 		if err != nil {
 			return nil, false, false
 		}
-		return decodeJPEGBytes(jpegBytes, job.w, job.h, job.cmykInverted)
+		return decodeJPEGBytes(jpegBytes, job.w, job.h, job.colorComp, job.decodeInverted, job.dctColorTransformZero)
 	case decodeRawOrFlate:
 		sdCopy := job.sdForDecode
 		sdCopy.Content = nil
@@ -538,6 +546,11 @@ func decodeJobImage(job *imageJob) (image.Image, bool, bool) {
 		if job.isGray {
 			gray := image.NewGray(image.Rect(0, 0, job.w, job.h))
 			copy(gray.Pix, sdCopy.Content[:expected])
+			if job.decodeInverted {
+				for i := range gray.Pix {
+					gray.Pix[i] = 255 - gray.Pix[i]
+				}
+			}
 			return gray, true, true
 		}
 		rgba := image.NewRGBA(image.Rect(0, 0, job.w, job.h))
@@ -549,7 +562,7 @@ func decodeJobImage(job *imageJob) (image.Image, bool, bool) {
 				srcIdx := i * 4
 				dstIdx := i * 4
 				c, m, y, k := data[srcIdx], data[srcIdx+1], data[srcIdx+2], data[srcIdx+3]
-				if job.cmykInverted {
+				if job.decodeInverted {
 					c = 255 - c
 					m = 255 - m
 					y = 255 - y
@@ -566,9 +579,15 @@ func decodeJobImage(job *imageJob) (image.Image, bool, bool) {
 		for i := 0; i < pixels; i++ {
 			srcIdx := i * 3
 			dstIdx := i * 4
-			pix[dstIdx] = data[srcIdx]
-			pix[dstIdx+1] = data[srcIdx+1]
-			pix[dstIdx+2] = data[srcIdx+2]
+			r, g, b := data[srcIdx], data[srcIdx+1], data[srcIdx+2]
+			if job.decodeInverted {
+				r = 255 - r
+				g = 255 - g
+				b = 255 - b
+			}
+			pix[dstIdx] = r
+			pix[dstIdx+1] = g
+			pix[dstIdx+2] = b
 			pix[dstIdx+3] = 255
 		}
 		return rgba, false, true
@@ -784,7 +803,10 @@ func isFlateDCTPipeline(sd *types.StreamDict) bool {
 	return len(fpl) == 2 && fpl[0].Name == "FlateDecode" && fpl[1].Name == "DCTDecode"
 }
 
-func decodeJPEGBytes(rawJPEG []byte, w, h int, cmykInverted bool) (image.Image, bool, bool) {
+func decodeJPEGBytes(rawJPEG []byte, w, h, expectedComp int, decodeInverted bool, dctColorTransformZero bool) (image.Image, bool, bool) {
+	if expectedComp == 3 && dctColorTransformZero && !hasAdobeAPP14(rawJPEG) {
+		return nil, false, false
+	}
 	img, err := jpeg.Decode(bytes.NewReader(rawJPEG))
 	if err != nil {
 		return nil, false, false
@@ -795,10 +817,28 @@ func decodeJPEGBytes(rawJPEG []byte, w, h int, cmykInverted bool) (image.Image, 
 	}
 	switch v := img.(type) {
 	case *image.Gray:
+		if expectedComp != 1 {
+			return nil, false, false
+		}
+		if decodeInverted {
+			return invertGrayImage(v), true, true
+		}
 		return v, true, true
 	case *image.CMYK:
-		return cmykToRGBA(v, cmykInverted), false, true
+		if expectedComp != 4 {
+			return nil, false, false
+		}
+		// Go's image/jpeg unconditionally applies Adobe's 255-v inversion to 4-comp CMYK/YCCK streams.
+		// Therefore /Decode [1 0 1 0 1 0 1 0] cancels Go's inversion (invert=false), while
+		// default /Decode [0 1 0 1 0 1 0 1] requires re-inverting back (invert=true).
+		return cmykToRGBA(v, !decodeInverted), false, true
 	default:
+		if expectedComp != 3 {
+			return nil, false, false
+		}
+		if decodeInverted {
+			return invertColorImage(img), false, true
+		}
 		return img, false, true
 	}
 }
@@ -841,6 +881,19 @@ func decompressZlib(raw []byte) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+func resolveNamedColorSpace(name string) (int, bool, bool) {
+	switch name {
+	case "DeviceRGB":
+		return 3, false, true
+	case "DeviceGray":
+		return 1, true, true
+	case "DeviceCMYK":
+		return 4, false, true
+	default:
+		return 0, false, false
+	}
+}
+
 func resolveColorComponents(ctx *model.Context, sd *types.StreamDict) (comp int, isGray bool, ok bool) {
 	csObj, found := sd.Dict.Find("ColorSpace")
 	if !found || csObj == nil {
@@ -854,43 +907,50 @@ func resolveColorComponents(ctx *model.Context, sd *types.StreamDict) (comp int,
 
 	switch cs := deref.(type) {
 	case types.Name:
-		switch cs.Value() {
-		case "DeviceRGB":
-			return 3, false, true
-		case "DeviceGray":
-			return 1, true, true
-		case "DeviceCMYK":
-			return 4, false, true
-		default:
-			return 0, false, false
-		}
+		return resolveNamedColorSpace(cs.Value())
 	case types.Array:
-		if len(cs) < 2 {
+		if len(cs) == 0 {
 			return 0, false, false
 		}
 		csName, okName := cs[0].(types.Name)
-		if !okName || csName.Value() != "ICCBased" {
+		if !okName {
 			return 0, false, false
 		}
-		ir, okRef := cs[1].(types.IndirectRef)
-		if !okRef {
-			return 0, false, false
+		if len(cs) == 1 {
+			return resolveNamedColorSpace(csName.Value())
 		}
-		iccSD, _, err := ctx.DereferenceStreamDict(ir)
-		if err != nil || iccSD == nil {
-			return 0, false, false
-		}
-		nPtr := iccSD.IntEntry("N")
-		if nPtr == nil {
-			return 0, false, false
-		}
-		switch *nPtr {
-		case 1:
+		switch csName.Value() {
+		case "CalGray":
 			return 1, true, true
-		case 3:
+		case "CalRGB":
 			return 3, false, true
-		case 4:
-			return 4, false, true
+		case "ICCBased":
+			iccSD, _, err := ctx.DereferenceStreamDict(cs[1])
+			if err != nil || iccSD == nil {
+				return 0, false, false
+			}
+			nPtr := iccSD.IntEntry("N")
+			if nPtr == nil {
+				return 0, false, false
+			}
+			n := *nPtr
+			if n != 1 && n != 3 && n != 4 {
+				return 0, false, false
+			}
+			if rangeObj, hasRange := iccSD.Dict.Find("Range"); hasRange && rangeObj != nil {
+				rangeArr, err := ctx.DereferenceArray(rangeObj)
+				if err != nil || len(rangeArr) != n*2 {
+					return 0, false, false
+				}
+				for i := 0; i < n; i++ {
+					rMin, errMin := ctx.DereferenceNumber(rangeArr[i*2])
+					rMax, errMax := ctx.DereferenceNumber(rangeArr[i*2+1])
+					if errMin != nil || errMax != nil || math.Abs(rMin) >= 1e-4 || math.Abs(rMax-1) >= 1e-4 {
+						return 0, false, false
+					}
+				}
+			}
+			return n, n == 1, true
 		default:
 			return 0, false, false
 		}
@@ -899,20 +959,159 @@ func resolveColorComponents(ctx *model.Context, sd *types.StreamDict) (comp int,
 	}
 }
 
-func isCMYKDecodeInverted(ctx *model.Context, sd *types.StreamDict) bool {
+func classifyDecodeArray(ctx *model.Context, sd *types.StreamDict, comp int) (inverted bool, supported bool) {
 	decObj, found := sd.Dict.Find("Decode")
-	if !found {
-		return false
+	if !found || decObj == nil {
+		return false, true
 	}
 	arr, err := ctx.DereferenceArray(decObj)
-	if err != nil || len(arr) != 8 {
+	if err != nil || len(arr) != comp*2 {
+		return false, false
+	}
+	allIdentity := true
+	allInverted := true
+	for i := 0; i < comp; i++ {
+		dMin, errMin := ctx.DereferenceNumber(arr[i*2])
+		dMax, errMax := ctx.DereferenceNumber(arr[i*2+1])
+		if errMin != nil || errMax != nil {
+			return false, false
+		}
+		if math.Abs(dMin) >= 1e-4 || math.Abs(dMax-1) >= 1e-4 {
+			allIdentity = false
+		}
+		if math.Abs(dMin-1) >= 1e-4 || math.Abs(dMax) >= 1e-4 {
+			allInverted = false
+		}
+	}
+	if allIdentity {
+		return false, true
+	}
+	if allInverted {
+		return true, true
+	}
+	return false, false
+}
+
+func smaskHasMatte(ctx *model.Context, sd *types.StreamDict) bool {
+	smObj, found := sd.Dict.Find("SMask")
+	if !found || smObj == nil {
 		return false
 	}
-	first, err := ctx.DereferenceNumber(arr[0])
-	if err != nil {
+	if name, ok := smObj.(types.Name); ok && name.Value() == "None" {
 		return false
 	}
-	return first > 0.5
+	smSD, _, err := ctx.DereferenceStreamDict(smObj)
+	if err != nil || smSD == nil {
+		return true
+	}
+	return smSD.Dict.HasEntry("Matte")
+}
+
+func hasDCTColorTransformZero(ctx *model.Context, sd *types.StreamDict) bool {
+	dctIdx := -1
+	for i, f := range sd.FilterPipeline {
+		if f.Name == "DCTDecode" {
+			dctIdx = i
+			if f.DecodeParms != nil {
+				if ct := f.DecodeParms.IntEntry("ColorTransform"); ct != nil && *ct == 0 {
+					return true
+				}
+			}
+			break
+		}
+	}
+	dpObj, found := sd.Dict.Find("DecodeParms")
+	if !found || dpObj == nil {
+		return false
+	}
+	if dpDict, err := ctx.DereferenceDict(dpObj); err == nil && dpDict != nil {
+		if ct := dpDict.IntEntry("ColorTransform"); ct != nil && *ct == 0 {
+			return true
+		}
+		return false
+	}
+	if dpArr, err := ctx.DereferenceArray(dpObj); err == nil && dctIdx >= 0 && dctIdx < len(dpArr) {
+		if dpDict, err := ctx.DereferenceDict(dpArr[dctIdx]); err == nil && dpDict != nil {
+			if ct := dpDict.IntEntry("ColorTransform"); ct != nil && *ct == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasAdobeAPP14(data []byte) bool {
+	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+		return false
+	}
+	pos := 2
+	for pos+4 <= len(data) {
+		if data[pos] != 0xFF {
+			pos++
+			continue
+		}
+		for pos < len(data) && data[pos] == 0xFF {
+			pos++
+		}
+		if pos >= len(data) {
+			break
+		}
+		marker := data[pos]
+		pos++
+		if marker == 0xDA || marker == 0xD9 {
+			break
+		}
+		if marker == 0x00 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+			continue
+		}
+		if pos+2 > len(data) {
+			break
+		}
+		segLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+		if segLen < 2 || pos+segLen > len(data) {
+			break
+		}
+		if marker == 0xEE && segLen >= 14 {
+			payload := data[pos+2 : pos+segLen]
+			if bytes.HasPrefix(payload, []byte("Adobe")) {
+				return true
+			}
+		}
+		pos += segLen
+	}
+	return false
+}
+
+func invertGrayImage(src *image.Gray) *image.Gray {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewGray(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		srcRow := (b.Min.Y+y-src.Rect.Min.Y)*src.Stride + (b.Min.X - src.Rect.Min.X)
+		dstRow := y * dst.Stride
+		for x := 0; x < w; x++ {
+			dst.Pix[dstRow+x] = 255 - src.Pix[srcRow+x]
+		}
+	}
+	return dst
+}
+
+func invertColorImage(src image.Image) *image.RGBA {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		dstRow := y * dst.Stride
+		for x := 0; x < w; x++ {
+			r, g, bl, a := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			di := dstRow + x*4
+			dst.Pix[di] = 255 - uint8(r>>8)
+			dst.Pix[di+1] = 255 - uint8(g>>8)
+			dst.Pix[di+2] = 255 - uint8(bl>>8)
+			dst.Pix[di+3] = uint8(a >> 8)
+		}
+	}
+	return dst
 }
 
 func cmykToRGBA(src *image.CMYK, inverted bool) *image.RGBA {

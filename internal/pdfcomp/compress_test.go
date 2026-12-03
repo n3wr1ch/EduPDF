@@ -10,12 +10,14 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
+	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
 )
 
@@ -551,4 +553,635 @@ func TestCompressFlateCMYK(t *testing.T) {
 			t.Fatalf("expected dark bottom half, got RGB=(%d,%d,%d)", botR>>8, botG>>8, botB>>8)
 		}
 	}
+}
+
+func build4CompAdobeJPEG(w, h int, adobeTransform byte, topVal, botVal [4]byte) []byte {
+	var buf bytes.Buffer
+	// SOI
+	buf.Write([]byte{0xFF, 0xD8})
+
+	// APP14 Adobe marker (length = 14)
+	buf.Write([]byte{
+		0xFF, 0xEE, 0x00, 0x0E,
+		'A', 'd', 'o', 'b', 'e',
+		0x00, 0x64, // version = 100
+		0x00, 0x00, // flags0
+		0x00, 0x00, // flags1
+		adobeTransform,
+	})
+
+	// COM segment (~8KB incompressible) so origRawLen > minImageBytesToProcess even after Flate.
+	pad := make([]byte, 8192)
+	padState := uint32(13579)
+	for i := range pad {
+		padState = padState*1664525 + 1013904223
+		pad[i] = byte(padState >> 24)
+	}
+	comLen := uint16(len(pad) + 2)
+	buf.Write([]byte{0xFF, 0xFE, byte(comLen >> 8), byte(comLen)})
+	buf.Write(pad)
+
+	// DQT: table 0, 8-bit precision, all 1s
+	buf.Write([]byte{0xFF, 0xDB, 0x00, 0x43, 0x00})
+	for i := 0; i < 64; i++ {
+		buf.WriteByte(0x01)
+	}
+
+	// SOF0: 4 components, no subsampling (hv = 0x11)
+	buf.Write([]byte{
+		0xFF, 0xC0, 0x00, 0x14,
+		0x08,
+		byte(h >> 8), byte(h),
+		byte(w >> 8), byte(w),
+		0x04,
+		0x01, 0x11, 0x00,
+		0x02, 0x11, 0x00,
+		0x03, 0x11, 0x00,
+		0x04, 0x11, 0x00,
+	})
+
+	// DHT DC table 0: 12 codes of length 4 for categories 0..11
+	buf.Write([]byte{0xFF, 0xC4, 0x00, 0x1F, 0x00})
+	buf.Write([]byte{0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	for s := byte(0); s < 12; s++ {
+		buf.WriteByte(s)
+	}
+
+	// DHT AC table 0: 1 code of length 1 for EOB (0x00)
+	buf.Write([]byte{0xFF, 0xC4, 0x00, 0x14, 0x10})
+	buf.Write([]byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	buf.WriteByte(0x00)
+
+	// SOS
+	buf.Write([]byte{
+		0xFF, 0xDA, 0x00, 0x0E,
+		0x04,
+		0x01, 0x00,
+		0x02, 0x00,
+		0x03, 0x00,
+		0x04, 0x00,
+		0x00, 0x3F, 0x00,
+	})
+
+	var bitAcc uint32
+	var bitCount uint8
+	writeBits := func(val uint32, n uint8) {
+		for i := int(n) - 1; i >= 0; i-- {
+			bitAcc = (bitAcc << 1) | ((val >> uint(i)) & 1)
+			bitCount++
+			if bitCount == 8 {
+				b := byte(bitAcc)
+				buf.WriteByte(b)
+				if b == 0xFF {
+					buf.WriteByte(0x00)
+				}
+				bitAcc = 0
+				bitCount = 0
+			}
+		}
+	}
+
+	var prevDC [4]int
+	blocksX := w / 8
+	blocksY := h / 8
+	for by := 0; by < blocksY; by++ {
+		vals := topVal
+		if by >= blocksY/2 {
+			vals = botVal
+		}
+		for bx := 0; bx < blocksX; bx++ {
+			for c := 0; c < 4; c++ {
+				dc := (int(vals[c]) - 128) * 8
+				diff := dc - prevDC[c]
+				prevDC[c] = dc
+
+				if diff == 0 {
+					writeBits(0, 4) // category 0
+				} else {
+					absDiff := diff
+					if absDiff < 0 {
+						absDiff = -absDiff
+					}
+					s := uint8(bits.Len(uint(absDiff)))
+					writeBits(uint32(s), 4)
+					if diff > 0 {
+						writeBits(uint32(diff), s)
+					} else {
+						writeBits(uint32((1<<s-1)+diff), s)
+					}
+				}
+				// AC EOB (1-bit code 0)
+				writeBits(0, 1)
+			}
+		}
+	}
+
+	if bitCount > 0 {
+		padBits := 8 - bitCount
+		writeBits((1<<padBits)-1, padBits)
+	}
+
+	// EOI
+	buf.Write([]byte{0xFF, 0xD9})
+	return buf.Bytes()
+}
+
+func makeSingleImageTestPDF(t *testing.T, dir, name string, w, h int, modify func(sd *types.StreamDict, ctx *model.Context)) string {
+	t.Helper()
+	baseImg := makeScannedPageImage(77, w, h)
+	pngPath := filepath.Join(dir, name+"_base.png")
+	pf, err := os.Create(pngPath)
+	if err != nil {
+		t.Fatalf("create png: %v", err)
+	}
+	if err := png.Encode(pf, baseImg); err != nil {
+		pf.Close()
+		t.Fatalf("encode png: %v", err)
+	}
+	pf.Close()
+
+	basePDF := filepath.Join(dir, name+"_base.pdf")
+	if err := api.ImportImagesFile(context.Background(), []string{pngPath}, basePDF, api.DefaultImportConfig(), newRelaxedConfig()); err != nil {
+		t.Fatalf("import png: %v", err)
+	}
+
+	fIn, err := os.Open(basePDF)
+	if err != nil {
+		t.Fatalf("open base pdf: %v", err)
+	}
+	ctxIn, err := api.ReadAndValidate(context.Background(), fIn, newRelaxedConfig())
+	fIn.Close()
+	if err != nil {
+		t.Fatalf("read base pdf: %v", err)
+	}
+
+	var targetObjs []int
+	for objNr, entry := range ctxIn.XRefTable.Table {
+		if entry == nil || entry.Free {
+			continue
+		}
+		sd, ok := entry.Object.(types.StreamDict)
+		if !ok || !sd.Image() {
+			continue
+		}
+		targetObjs = append(targetObjs, objNr)
+	}
+	for _, objNr := range targetObjs {
+		entry := ctxIn.XRefTable.Table[objNr]
+		sd := entry.Object.(types.StreamDict)
+		modify(&sd, ctxIn)
+		entry.Object = sd
+	}
+	if len(targetObjs) != 1 {
+		t.Fatalf("expected 1 image replaced, got %d", len(targetObjs))
+	}
+
+	outIn := filepath.Join(dir, name+"_in.pdf")
+	if err := api.WriteContextFile(context.Background(), ctxIn, outIn); err != nil {
+		t.Fatalf("write modified pdf: %v", err)
+	}
+	return outIn
+}
+
+func verifyTopWhiteBottomBlackOutput(t *testing.T, outPDF string, wantW, wantH int, wantGray bool) {
+	t.Helper()
+	fOut, err := os.Open(outPDF)
+	if err != nil {
+		t.Fatalf("open output pdf: %v", err)
+	}
+	defer fOut.Close()
+
+	ctxOut, err := api.ReadAndValidate(context.Background(), fOut, newRelaxedConfig())
+	if err != nil {
+		t.Fatalf("read output pdf: %v", err)
+	}
+
+	foundImg := 0
+	for _, entry := range ctxOut.XRefTable.Table {
+		if entry == nil || entry.Free {
+			continue
+		}
+		sd, ok := entry.Object.(types.StreamDict)
+		if !ok || !sd.Image() {
+			continue
+		}
+		foundImg++
+		if !sd.HasSoleFilterNamed("DCTDecode") {
+			t.Fatalf("expected DCTDecode after compression, got %+v", sd.FilterPipeline)
+		}
+		if sd.Dict.HasEntry("Decode") {
+			t.Fatalf("expected /Decode to be removed after compression")
+		}
+		csName, _ := sd.Dict["ColorSpace"].(types.Name)
+		wantCS := "DeviceRGB"
+		if wantGray {
+			wantCS = "DeviceGray"
+		}
+		if csName.Value() != wantCS {
+			t.Fatalf("expected ColorSpace %s, got %v", wantCS, sd.Dict["ColorSpace"])
+		}
+
+		decodedImg, err := jpeg.Decode(bytes.NewReader(sd.Raw))
+		if err != nil {
+			t.Fatalf("decode output jpeg: %v", err)
+		}
+		topR, topG, topB, _ := decodedImg.At(wantW/2, wantH/4).RGBA()
+		botR, botG, botB, _ := decodedImg.At(wantW/2, 3*wantH/4).RGBA()
+		if uint8(topR>>8) < 225 || uint8(topG>>8) < 225 || uint8(topB>>8) < 225 {
+			t.Fatalf("expected bright white top half, got RGB=(%d,%d,%d)", topR>>8, topG>>8, topB>>8)
+		}
+		if uint8(botR>>8) > 30 || uint8(botG>>8) > 30 || uint8(botB>>8) > 30 {
+			t.Fatalf("expected dark bottom half, got RGB=(%d,%d,%d)", botR>>8, botG>>8, botB>>8)
+		}
+	}
+	if foundImg != 1 {
+		t.Fatalf("expected 1 image in output pdf, got %d", foundImg)
+	}
+}
+
+func TestCompressDCTCMYKWithAdobeDecode(t *testing.T) {
+	const w, h = 128, 128
+
+	cases := []struct {
+		name           string
+		adobeTransform byte
+		topVal         [4]byte
+		botVal         [4]byte
+		withDecode10   bool
+		dualFlateDCT   bool
+	}{
+		{
+			name:           "CMYK_APP14_0_WithDecode10",
+			adobeTransform: 0,
+			topVal:         [4]byte{255, 255, 255, 255}, // Adobe-inverted CMYK white
+			botVal:         [4]byte{255, 255, 255, 0},   // Adobe-inverted CMYK black
+			withDecode10:   true,
+		},
+		{
+			name:           "CMYK_APP14_0_WithoutDecode",
+			adobeTransform: 0,
+			topVal:         [4]byte{0, 0, 0, 0},   // standard CMYK white
+			botVal:         [4]byte{0, 0, 0, 255}, // standard CMYK black
+			withDecode10:   false,
+		},
+		{
+			name:           "YCCK_APP14_2_WithDecode10",
+			adobeTransform: 2,
+			// Adobe YCCK white: Y=0, Cb=128, Cr=128 -> YCbCr(0,128,128)->RGB(0,0,0)->inv CMY(255,255,255), K=255
+			// Adobe YCCK black: Y=0, Cb=128, Cr=128, K=0
+			topVal:       [4]byte{0, 128, 128, 255},
+			botVal:       [4]byte{0, 128, 128, 0},
+			withDecode10: true,
+		},
+		{
+			name:           "YCCK_APP14_2_WithoutDecode",
+			adobeTransform: 2,
+			// Non-inverted YCCK white: Y=255, Cb=128, Cr=128 -> YCbCr(255,128,128)->RGB(255,255,255)->inv CMY(0,0,0), K=0
+			// Non-inverted YCCK black: Y=255, Cb=128, Cr=128, K=255
+			topVal:       [4]byte{255, 128, 128, 0},
+			botVal:       [4]byte{255, 128, 128, 255},
+			withDecode10: false,
+		},
+		{
+			name:           "FlateDCT_CMYK_WithDecode10",
+			adobeTransform: 0,
+			topVal:         [4]byte{255, 255, 255, 255},
+			botVal:         [4]byte{255, 255, 255, 0},
+			withDecode10:   true,
+			dualFlateDCT:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			jpgBytes := build4CompAdobeJPEG(w, h, tc.adobeTransform, tc.topVal, tc.botVal)
+
+			inPDF := makeSingleImageTestPDF(t, dir, tc.name, w, h, func(sd *types.StreamDict, _ *model.Context) {
+				raw := jpgBytes
+				if tc.dualFlateDCT {
+					var zbuf bytes.Buffer
+					zw := zlib.NewWriter(&zbuf)
+					if _, err := zw.Write(jpgBytes); err != nil {
+						t.Fatalf("zlib write: %v", err)
+					}
+					if err := zw.Close(); err != nil {
+						t.Fatalf("zlib close: %v", err)
+					}
+					raw = zbuf.Bytes()
+					sd.FilterPipeline = []types.PDFFilter{
+						{Name: "FlateDecode"},
+						{Name: "DCTDecode"},
+					}
+					sd.Dict.Update("Filter", types.NewNameArray("FlateDecode", "DCTDecode"))
+				} else {
+					sd.FilterPipeline = []types.PDFFilter{{Name: "DCTDecode"}}
+					sd.Dict.Update("Filter", types.Name("DCTDecode"))
+				}
+				l := int64(len(raw))
+				sd.Raw = raw
+				sd.Content = nil
+				sd.StreamLength = &l
+				sd.StreamLengthObjNr = nil
+				sd.Dict.Update("ColorSpace", types.Name("DeviceCMYK"))
+				sd.Dict.Update("BitsPerComponent", types.Integer(8))
+				sd.Dict.Update("Width", types.Integer(w))
+				sd.Dict.Update("Height", types.Integer(h))
+				sd.Dict.Update("Length", types.Integer(l))
+				if tc.withDecode10 {
+					sd.Dict.Update("Decode", types.NewIntegerArray(1, 0, 1, 0, 1, 0, 1, 0))
+				} else {
+					sd.Dict.Delete("Decode")
+				}
+			})
+
+			outPDF := filepath.Join(dir, tc.name+"_out.pdf")
+			res, err := CompressAndMerge([]string{inPDF}, outPDF, nil)
+			if err != nil {
+				t.Fatalf("CompressAndMerge failed: %v", err)
+			}
+			if res.CompressedSize >= res.OriginalSize {
+				t.Fatalf("expected size reduction: comp=%d orig=%d", res.CompressedSize, res.OriginalSize)
+			}
+			verifyTopWhiteBottomBlackOutput(t, outPDF, w, h, false)
+		})
+	}
+}
+
+func TestCompressFlateCMYKInvertedDecode(t *testing.T) {
+	dir := t.TempDir()
+	const w, h = 1200, 800
+
+	rawCMYK := make([]byte, w*h*4)
+	state := uint32(7654321)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			state = state*1664525 + 1013904223
+			jitter := uint8((state >> 24) & 0x07)
+			idx := (y*w + x) * 4
+			if y < h/2 {
+				// Inverted CMYK white: [255,255,255,255] minus jitter
+				rawCMYK[idx] = 255 - jitter
+				rawCMYK[idx+1] = 255 - jitter
+				rawCMYK[idx+2] = 255 - jitter
+				rawCMYK[idx+3] = 255 - jitter
+			} else {
+				// Inverted CMYK black: [255,255,255,0]
+				rawCMYK[idx] = 255 - jitter
+				rawCMYK[idx+1] = 255 - jitter
+				rawCMYK[idx+2] = 255 - jitter
+				rawCMYK[idx+3] = jitter
+			}
+		}
+	}
+
+	var zbuf bytes.Buffer
+	zw := zlib.NewWriter(&zbuf)
+	if _, err := zw.Write(rawCMYK); err != nil {
+		t.Fatalf("zlib write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zlib close: %v", err)
+	}
+	zBytes := zbuf.Bytes()
+
+	inPDF := makeSingleImageTestPDF(t, dir, "flate_cmyk_inv", w, h, func(sd *types.StreamDict, _ *model.Context) {
+		l := int64(len(zBytes))
+		sd.Raw = zBytes
+		sd.Content = nil
+		sd.StreamLength = &l
+		sd.StreamLengthObjNr = nil
+		sd.FilterPipeline = []types.PDFFilter{{Name: "FlateDecode"}}
+		sd.Dict.Update("Filter", types.Name("FlateDecode"))
+		sd.Dict.Update("ColorSpace", types.Name("DeviceCMYK"))
+		sd.Dict.Update("Decode", types.NewIntegerArray(1, 0, 1, 0, 1, 0, 1, 0))
+		sd.Dict.Update("BitsPerComponent", types.Integer(8))
+		sd.Dict.Update("Width", types.Integer(w))
+		sd.Dict.Update("Height", types.Integer(h))
+		sd.Dict.Update("Length", types.Integer(l))
+	})
+
+	outPDF := filepath.Join(dir, "flate_cmyk_inv_out.pdf")
+	if _, err := CompressAndMerge([]string{inPDF}, outPDF, nil); err != nil {
+		t.Fatalf("CompressAndMerge failed: %v", err)
+	}
+	verifyTopWhiteBottomBlackOutput(t, outPDF, w, h, false)
+}
+
+func TestCompressGrayAndRGBInvertedDecode(t *testing.T) {
+	t.Run("FlateDeviceGrayWithDecode10", func(t *testing.T) {
+		dir := t.TempDir()
+		const w, h = 1200, 800
+		rawGray := make([]byte, w*h)
+		state := uint32(99991)
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				state = state*1664525 + 1013904223
+				jitter := uint8((state >> 24) & 0x07)
+				if y < h/2 {
+					rawGray[y*w+x] = jitter // inverted white -> 0
+				} else {
+					rawGray[y*w+x] = 255 - jitter // inverted black -> 255
+				}
+			}
+		}
+		var zbuf bytes.Buffer
+		zw := zlib.NewWriter(&zbuf)
+		if _, err := zw.Write(rawGray); err != nil {
+			t.Fatalf("zlib write: %v", err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("zlib close: %v", err)
+		}
+		zBytes := zbuf.Bytes()
+
+		inPDF := makeSingleImageTestPDF(t, dir, "flate_gray_inv", w, h, func(sd *types.StreamDict, _ *model.Context) {
+			l := int64(len(zBytes))
+			sd.Raw = zBytes
+			sd.Content = nil
+			sd.StreamLength = &l
+			sd.StreamLengthObjNr = nil
+			sd.FilterPipeline = []types.PDFFilter{{Name: "FlateDecode"}}
+			sd.Dict.Update("Filter", types.Name("FlateDecode"))
+			sd.Dict.Update("ColorSpace", types.Name("DeviceGray"))
+			sd.Dict.Update("Decode", types.NewIntegerArray(1, 0))
+			sd.Dict.Update("BitsPerComponent", types.Integer(8))
+			sd.Dict.Update("Width", types.Integer(w))
+			sd.Dict.Update("Height", types.Integer(h))
+			sd.Dict.Update("Length", types.Integer(l))
+		})
+
+		outPDF := filepath.Join(dir, "flate_gray_inv_out.pdf")
+		if _, err := CompressAndMerge([]string{inPDF}, outPDF, nil); err != nil {
+			t.Fatalf("CompressAndMerge failed: %v", err)
+		}
+		verifyTopWhiteBottomBlackOutput(t, outPDF, w, h, true)
+	})
+
+	t.Run("DCTDeviceGrayWithDecode10", func(t *testing.T) {
+		dir := t.TempDir()
+		const w, h = 400, 400
+		gray := image.NewGray(image.Rect(0, 0, w, h))
+		state := uint32(424242)
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				state = state*1664525 + 1013904223
+				jitter := uint8((state >> 24) & 0x07)
+				if y < h/2 {
+					gray.SetGray(x, y, color.Gray{Y: jitter}) // inverted white
+				} else {
+					gray.SetGray(x, y, color.Gray{Y: 255 - jitter}) // inverted black
+				}
+			}
+		}
+		var jbuf bytes.Buffer
+		if err := jpeg.Encode(&jbuf, gray, &jpeg.Options{Quality: 98}); err != nil {
+			t.Fatalf("jpeg encode: %v", err)
+		}
+		// Pad with a COM marker after SOI so origRawLen > minImageBytesToProcess and re-encoding is smaller.
+		raw := jbuf.Bytes()
+		pad := make([]byte, 8192)
+		for i := range pad {
+			pad[i] = 'G'
+		}
+		var padded bytes.Buffer
+		padded.Write(raw[:2])
+		comLen := uint16(len(pad) + 2)
+		padded.Write([]byte{0xFF, 0xFE, byte(comLen >> 8), byte(comLen)})
+		padded.Write(pad)
+		padded.Write(raw[2:])
+		jpgBytes := padded.Bytes()
+
+		inPDF := makeSingleImageTestPDF(t, dir, "dct_gray_inv", w, h, func(sd *types.StreamDict, _ *model.Context) {
+			l := int64(len(jpgBytes))
+			sd.Raw = jpgBytes
+			sd.Content = nil
+			sd.StreamLength = &l
+			sd.StreamLengthObjNr = nil
+			sd.FilterPipeline = []types.PDFFilter{{Name: "DCTDecode"}}
+			sd.Dict.Update("Filter", types.Name("DCTDecode"))
+			sd.Dict.Update("ColorSpace", types.Name("DeviceGray"))
+			sd.Dict.Update("Decode", types.NewIntegerArray(1, 0))
+			sd.Dict.Update("BitsPerComponent", types.Integer(8))
+			sd.Dict.Update("Width", types.Integer(w))
+			sd.Dict.Update("Height", types.Integer(h))
+			sd.Dict.Update("Length", types.Integer(l))
+		})
+
+		outPDF := filepath.Join(dir, "dct_gray_inv_out.pdf")
+		if _, err := CompressAndMerge([]string{inPDF}, outPDF, nil); err != nil {
+			t.Fatalf("CompressAndMerge failed: %v", err)
+		}
+		verifyTopWhiteBottomBlackOutput(t, outPDF, w, h, true)
+	})
+}
+
+func TestSkipUnsupportedDCTColorSpaceAndSMaskMatte(t *testing.T) {
+	t.Run("SkipLabDCTColorSpace", func(t *testing.T) {
+		dir := t.TempDir()
+		const w, h = 256, 256
+		img := makeScannedPageImage(15, w, h)
+		var jbuf bytes.Buffer
+		if err := jpeg.Encode(&jbuf, img, &jpeg.Options{Quality: 98}); err != nil {
+			t.Fatalf("jpeg encode: %v", err)
+		}
+		jpgBytes := jbuf.Bytes()
+
+		inPDF := makeSingleImageTestPDF(t, dir, "lab_dct", w, h, func(sd *types.StreamDict, _ *model.Context) {
+			l := int64(len(jpgBytes))
+			sd.Raw = jpgBytes
+			sd.Content = nil
+			sd.StreamLength = &l
+			sd.StreamLengthObjNr = nil
+			sd.FilterPipeline = []types.PDFFilter{{Name: "DCTDecode"}}
+			sd.Dict.Update("Filter", types.Name("DCTDecode"))
+			sd.Dict.Update("ColorSpace", types.Array{
+				types.Name("Lab"),
+				types.Dict{"WhitePoint": types.NewNumberArray(0.9505, 1.0, 1.0890)},
+			})
+			sd.Dict.Update("BitsPerComponent", types.Integer(8))
+			sd.Dict.Update("Width", types.Integer(w))
+			sd.Dict.Update("Height", types.Integer(h))
+			sd.Dict.Update("Length", types.Integer(l))
+		})
+
+		fIn, err := os.Open(inPDF)
+		if err != nil {
+			t.Fatalf("open inPDF: %v", err)
+		}
+		ctx, err := api.ReadAndValidate(context.Background(), fIn, newRelaxedConfig())
+		fIn.Close()
+		if err != nil {
+			t.Fatalf("read inPDF: %v", err)
+		}
+		jobs, _, _ := collectImageJobs(ctx)
+		if len(jobs) != 0 {
+			t.Fatalf("expected Lab DCT image to be skipped, got %d job(s)", len(jobs))
+		}
+	})
+
+	t.Run("SkipSMaskWithMatte", func(t *testing.T) {
+		dir := t.TempDir()
+		const w, h = 128, 128
+		jpgBytes := build4CompAdobeJPEG(w, h, 0, [4]byte{255, 255, 255, 255}, [4]byte{255, 255, 255, 0})
+
+		inPDF := makeSingleImageTestPDF(t, dir, "smask_matte", w, h, func(sd *types.StreamDict, ctx *model.Context) {
+			smRaw := bytes.Repeat([]byte{255}, w*h)
+			var zbuf bytes.Buffer
+			zw := zlib.NewWriter(&zbuf)
+			_, _ = zw.Write(smRaw)
+			_ = zw.Close()
+			smZ := zbuf.Bytes()
+			smLen := int64(len(smZ))
+			smSD := types.StreamDict{
+				Dict: types.Dict{
+					"Type":             types.Name("XObject"),
+					"Subtype":          types.Name("Image"),
+					"Width":            types.Integer(w),
+					"Height":           types.Integer(h),
+					"BitsPerComponent": types.Integer(8),
+					"ColorSpace":       types.Name("DeviceGray"),
+					"Filter":           types.Name("FlateDecode"),
+					"Matte":            types.NewNumberArray(0, 0, 0, 0),
+					"Length":           types.Integer(smLen),
+				},
+				Raw:            smZ,
+				StreamLength:   &smLen,
+				FilterPipeline: []types.PDFFilter{{Name: "FlateDecode"}},
+			}
+			smRef, err := ctx.IndRefForNewObject(smSD)
+			if err != nil {
+				t.Fatalf("create SMask object: %v", err)
+			}
+
+			l := int64(len(jpgBytes))
+			sd.Raw = jpgBytes
+			sd.Content = nil
+			sd.StreamLength = &l
+			sd.StreamLengthObjNr = nil
+			sd.FilterPipeline = []types.PDFFilter{{Name: "DCTDecode"}}
+			sd.Dict.Update("Filter", types.Name("DCTDecode"))
+			sd.Dict.Update("ColorSpace", types.Name("DeviceCMYK"))
+			sd.Dict.Update("Decode", types.NewIntegerArray(1, 0, 1, 0, 1, 0, 1, 0))
+			sd.Dict.Update("SMask", *smRef)
+			sd.Dict.Update("BitsPerComponent", types.Integer(8))
+			sd.Dict.Update("Width", types.Integer(w))
+			sd.Dict.Update("Height", types.Integer(h))
+			sd.Dict.Update("Length", types.Integer(l))
+		})
+
+		fIn, err := os.Open(inPDF)
+		if err != nil {
+			t.Fatalf("open inPDF: %v", err)
+		}
+		ctx, err := api.ReadAndValidate(context.Background(), fIn, newRelaxedConfig())
+		fIn.Close()
+		if err != nil {
+			t.Fatalf("read inPDF: %v", err)
+		}
+		jobs, _, _ := collectImageJobs(ctx)
+		if len(jobs) != 0 {
+			t.Fatalf("expected SMask with /Matte image to be skipped, got %d job(s)", len(jobs))
+		}
+	})
 }
