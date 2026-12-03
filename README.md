@@ -1,0 +1,89 @@
+<div align="center">
+  <img src="docs/appicon.png" alt="에듀PDF 아이콘" width="112" />
+  <h1>에듀PDF (EduPDF)</h1>
+  <p><strong>에듀파인 10MB 제한에 딱 맞춘 Windows 전용 PDF 병합·최적화 데스크톱 앱</strong></p>
+
+  <p>
+    <a href="https://n3wr1ch.github.io/EduPDF/">
+      <img src="https://img.shields.io/badge/홈페이지-GitHub%20Pages-4f46e5?style=for-the-badge" alt="공식 홈페이지" />
+    </a>
+    <a href="https://github.com/n3wr1ch/EduPDF/releases/latest">
+      <img src="https://img.shields.io/badge/다운로드-Windows%20v1.0.0-059669?style=for-the-badge" alt="최신 릴리스 다운로드" />
+    </a>
+    <img src="https://img.shields.io/badge/Go-1.26-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go" />
+    <img src="https://img.shields.io/badge/Wails-v2.12-df0000?style=for-the-badge" alt="Wails v2" />
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/License-MIT-slate?style=for-the-badge" alt="MIT License" />
+    </a>
+  </p>
+
+  <p>
+    <a href="https://n3wr1ch.github.io/EduPDF/"><strong>🌐 공식 홈페이지 바로가기</strong></a>
+    &nbsp;·&nbsp;
+    <a href="https://github.com/n3wr1ch/EduPDF/releases/latest/download/EduPDF-v1.0.0-windows-x64.exe"><strong>⬇️ Windows 실행파일 다운로드 (v1.0.0)</strong></a>
+  </p>
+</div>
+
+---
+
+## 주요 특징
+
+- **에듀파인 10MB 전용 원클릭 최적화**: 복잡한 압축 옵션 없이 **9.5 MB 이하**를 목표로 자동 단계별 최적화 수행
+- **한글(HWP) PDF 사진 가로줄 방지**:
+  - HWP PDF 특유의 `/Type /XObject` 생략 이미지(`/Subtype /Image` 단독 객체) 및 `[ /FlateDecode /DCTDecode ]` 이중 필터 직접 디코딩 지원
+  - `/Interpolate` 제거 및 분할 스트립 전용 무링잉(`BiLinear` + `Src`) 스케일링 적용
+  - 1차 무리사이즈 고화질(Q85) 우선 처리 후 초과 시에만 200 → 150 → 120 → 95 → 75 DPI로 점진 압축
+- **100% 오프라인 로컬 처리**: 공문·학생 사진이 외부 서버로 전송되지 않는 안전한 로컬 실행
+- **다중 PDF 드래그 앤 드롭 & 병합**: 창 아무 곳에나 여러 PDF를 끌어다 놓고 순서를 바꾼 뒤 한 번에 병합·압축
+- **2차 WebView `pdf.js` 래스터 폴백**: 특수 인코딩 문서로 1차 순수 Go 압축 후에도 9.5 MB를 초과하면 자동으로 고강도 정밀 변환 수행
+- **외부 의존성 제로**: Ghostscript나 Python 설치 없이 약 18.6 MB 단일 `.exe` 파일로 바로 실행
+
+---
+
+## 검증된 압축 성능 예시
+
+- **실제 HWP 내보내기 PDF (10페이지, 이미지 830개, 이중 필터 포함)**:
+  `63.34 MiB` → **`7.30 MiB`** (순수 Go 엔진 2단계 200 DPI / Q82 완료, 텍스트·원본 이미지 객체 830개 모두 보존)
+
+---
+
+## 프로젝트 구조
+
+```text
+EduPDF/
+├─ main.go                       # Wails v2 앱 진입점 & /api/pdf/ AssetServer 핸들러
+├─ app.go                        # 파일 선택·드롭 검사·미리보기·압축·폴더 열기 바인딩
+├─ wails.json                    # Wails 빌드 및 Windows 실행파일 메타데이터
+├─ internal/pdfcomp/
+│  ├─ compress.go                # 순수 Go pdfcpu 병합·이미지 재압축·10MB 자동 맞춤 엔진
+│  └─ compress_test.go           # 대용량 스캔/스트립/이중필터 단위 테스트
+├─ frontend/                     # React 19 + TypeScript + Tailwind + shadcn/ui + pdfjs-dist
+├─ docs/                         # GitHub Pages 정적 홈페이지
+└─ build/                        # 앱 아이콘 리소스 (appicon.png, windows/icon.ico)
+```
+
+---
+
+## 직접 빌드 및 테스트
+
+### 사전 요구사항
+- Go 1.24+
+- Node.js 20+
+- [Wails CLI v2](https://wails.io/docs/gettingstarted/installation) (`go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0`)
+
+### 테스트 실행
+```bash
+go test -count=1 -v ./...
+```
+
+### Windows 단일 실행파일 빌드
+```bash
+wails build -clean
+# 생성 위치: build/bin/에듀PDF.exe
+```
+
+---
+
+## 라이선스
+
+[MIT License](LICENSE)

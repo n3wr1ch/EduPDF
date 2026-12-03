@@ -1,0 +1,701 @@
+import { useState, useEffect, useMemo, useRef } from "react";
+import {
+  FileUp,
+  FileText,
+  Trash2,
+  ArrowUp,
+  ArrowDown,
+  FolderOpen,
+  CheckCircle2,
+  AlertCircle,
+  Loader2,
+  X,
+  Plus,
+  Eye,
+  ArrowRight,
+  Sparkles,
+  RotateCcw,
+  ExternalLink,
+  Globe,
+  ShieldCheck,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Progress } from "@/components/ui/progress";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { PdfPreview } from "./PdfPreview";
+import { rasterizePdfToJpegs } from "@/lib/rasterFallback";
+
+import {
+  SelectPDFFiles,
+  SelectSavePath,
+  InspectFiles,
+  CompressAndMerge,
+  CreatePreview,
+  CreatePreviewFromSaved,
+  PrepareMergedForRaster,
+  SaveRasterizedPDF,
+  OpenOutputFolder,
+} from "../wailsjs/go/main/App";
+import {
+  EventsOn,
+  OnFileDrop,
+  OnFileDropOff,
+  BrowserOpenURL,
+} from "../wailsjs/runtime/runtime";
+import { pdfcomp, main } from "../wailsjs/go/models";
+
+interface PDFFileItem {
+  id: string;
+  path: string;
+  name: string;
+  size: number;
+  pageCount: number;
+}
+
+interface ProgressState {
+  percent: number;
+  message: string;
+}
+
+const EDUFINE_SAFE_BYTES = 9_961_472; // 9.5 MB
+const EDUFINE_LIMIT_BYTES = 10 * 1024 * 1024; // 10 MB
+
+export default function App() {
+  const [files, setFiles] = useState<PDFFileItem[]>([]);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isCompressing, setIsCompressing] = useState(false);
+  const [progress, setProgress] = useState<ProgressState>({ percent: 0, message: "" });
+  const [lastResult, setLastResult] = useState<pdfcomp.CompressResult | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const [isPreviewOpen, setIsPreviewOpen] = useState(false);
+  const [isPreviewLoading, setIsPreviewLoading] = useState(false);
+  const [previewData, setPreviewData] = useState<main.PreviewResponse | null>(null);
+
+  const dragCounterRef = useRef(0);
+
+  const appendInfos = (infos: pdfcomp.PDFFileInfo[]) => {
+    setFiles((prev) => {
+      const existingPaths = new Set(prev.map((f) => f.path));
+      const additions: PDFFileItem[] = [];
+      for (const info of infos) {
+        if (!existingPaths.has(info.path)) {
+          existingPaths.add(info.path);
+          additions.push({
+            id: Math.random().toString(36).substring(2, 10),
+            path: info.path,
+            name: info.name,
+            size: info.size,
+            pageCount: info.pageCount,
+          });
+        }
+      }
+      return [...prev, ...additions];
+    });
+    setErrorMsg(null);
+    setLastResult(null);
+  };
+
+  useEffect(() => {
+    // Register Wails native Windows WebView2 file drop across the entire window.
+    OnFileDrop(async (_x, _y, paths) => {
+      dragCounterRef.current = 0;
+      setIsDragging(false);
+      if (!Array.isArray(paths) || paths.length === 0) return;
+      try {
+        const infos = await InspectFiles(paths);
+        if (Array.isArray(infos) && infos.length > 0) {
+          appendInfos(infos);
+        }
+      } catch (err) {
+        setErrorMsg(String(err));
+      }
+    }, false);
+
+    const offProg = EventsOn("compress-progress", (ev: ProgressState) => {
+      if (ev && typeof ev.percent === "number") {
+        setProgress({ percent: ev.percent, message: ev.message || "" });
+      }
+    });
+
+    const handleDragEnter = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes("Files")) {
+        dragCounterRef.current += 1;
+        setIsDragging(true);
+      }
+    };
+    const handleDragLeave = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes("Files")) {
+        dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+        if (dragCounterRef.current === 0) {
+          setIsDragging(false);
+        }
+      }
+    };
+    const handleDropVisual = () => {
+      dragCounterRef.current = 0;
+      setIsDragging(false);
+    };
+
+    window.addEventListener("dragenter", handleDragEnter);
+    window.addEventListener("dragleave", handleDragLeave);
+    window.addEventListener("drop", handleDropVisual);
+
+    return () => {
+      OnFileDropOff();
+      offProg();
+      window.removeEventListener("dragenter", handleDragEnter);
+      window.removeEventListener("dragleave", handleDragLeave);
+      window.removeEventListener("drop", handleDropVisual);
+    };
+  }, []);
+
+  const totalOriginalSize = useMemo(
+    () => files.reduce((acc, f) => acc + f.size, 0),
+    [files],
+  );
+  const totalPages = useMemo(
+    () => files.reduce((acc, f) => acc + f.pageCount, 0),
+    [files],
+  );
+
+  const handleSelectFiles = async () => {
+    try {
+      const selected = await SelectPDFFiles();
+      if (Array.isArray(selected) && selected.length > 0) {
+        appendInfos(selected);
+      }
+    } catch (err) {
+      setErrorMsg(`파일을 불러오지 못했습니다: ${String(err)}`);
+    }
+  };
+
+  const removeFile = (id: string) => {
+    setFiles((prev) => prev.filter((f) => f.id !== id));
+    setLastResult(null);
+  };
+
+  const clearFiles = () => {
+    setFiles([]);
+    setLastResult(null);
+    setErrorMsg(null);
+  };
+
+  const moveFile = (index: number, delta: -1 | 1) => {
+    setFiles((prev) => {
+      const target = index + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const [item] = next.splice(index, 1);
+      next.splice(target, 0, item);
+      return next;
+    });
+    setLastResult(null);
+  };
+
+  const formatSize = (bytes: number) => {
+    if (bytes <= 0) return "0 B";
+    const k = 1024;
+    const sizes = ["B", "KB", "MB", "GB"];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
+  };
+
+  const calcSavingsPercent = (orig: number, comp: number) => {
+    if (orig <= 0) return 0;
+    return Math.max(0, Math.round(((orig - comp) / orig) * 100));
+  };
+
+  const startCompression = async () => {
+    if (files.length === 0) return;
+    setErrorMsg(null);
+
+    try {
+      const baseName =
+        files.length === 1
+          ? files[0].name.replace(/\.pdf$/i, "") + "_에듀PDF.pdf"
+          : "에듀PDF_병합최적화.pdf";
+
+      const savePath = await SelectSavePath(baseName);
+      if (!savePath) return;
+
+      setIsCompressing(true);
+      setLastResult(null);
+      setProgress({ percent: 5, message: "에듀파인 최적화 준비 중..." });
+
+      const inputPaths = files.map((f) => f.path);
+      let result = await CompressAndMerge(inputPaths, savePath);
+
+      if (result.needsRasterFallback) {
+        setProgress({
+          percent: 12,
+          message: "10MB 이하 보장을 위해 고강도 정밀 변환으로 전환 중...",
+        });
+        const srcUrl = await PrepareMergedForRaster(inputPaths);
+        const jpegPages = await rasterizePdfToJpegs(
+          srcUrl,
+          9_200_000,
+          (percent, message) => setProgress({ percent, message }),
+        );
+        result = await SaveRasterizedPDF(jpegPages, savePath, totalOriginalSize);
+      }
+
+      setLastResult(result);
+    } catch (err) {
+      setErrorMsg(`변환 중 오류가 발생했습니다: ${String(err)}`);
+    } finally {
+      setIsCompressing(false);
+    }
+  };
+
+  const handlePreview = async () => {
+    if (files.length === 0) return;
+    setErrorMsg(null);
+    try {
+      setIsPreviewLoading(true);
+      const inputPaths = files.map((f) => f.path);
+      const resp = lastResult
+        ? await CreatePreviewFromSaved(inputPaths, lastResult.outputPath)
+        : await CreatePreview(inputPaths);
+      setPreviewData(resp);
+      setIsPreviewOpen(true);
+    } catch (err) {
+      setErrorMsg(`미리보기 생성 중 오류: ${String(err)}`);
+    } finally {
+      setIsPreviewLoading(false);
+    }
+  };
+
+  const isOverEdufineLimit = totalOriginalSize > EDUFINE_SAFE_BYTES;
+
+  return (
+    <div className="relative h-screen w-full overflow-hidden flex flex-col justify-between px-6 py-5">
+      {/* Full-Window Frosted Drop Overlay */}
+      {isDragging && !isCompressing && (
+        <div className="fixed inset-0 z-50 bg-indigo-950/25 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-none">
+          <div className="w-full max-w-lg rounded-3xl border-2 border-dashed border-indigo-400 bg-white/95 shadow-2xl p-10 flex flex-col items-center text-center animate-in fade-in zoom-in-95 duration-150">
+            <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center shadow-lg shadow-indigo-500/30 mb-4">
+              <FileUp className="w-8 h-8" />
+            </div>
+            <p className="text-lg font-bold text-slate-900">여기에 놓아서 PDF 추가</p>
+            <p className="text-xs text-slate-500 mt-1">
+              여러 PDF를 함께 놓으면 순서대로 자동 병합됩니다
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Header */}
+      <header className="w-full max-w-[720px] mx-auto flex items-center justify-between shrink-0">
+        <div className="flex items-center gap-3">
+          <img
+            src="/appicon.png"
+            alt="에듀PDF"
+            className="w-10 h-10 rounded-xl shadow-md shadow-indigo-500/20"
+            draggable={false}
+          />
+          <div>
+            <div className="flex items-center gap-2">
+              <h1 className="text-xl font-extrabold tracking-tight text-slate-900">에듀PDF</h1>
+              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70">
+                에듀파인 10MB 전용
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              화질은 선명하게, 용량은 에듀파인 10MB 이하로 자동 최적화
+            </p>
+          </div>
+        </div>
+
+        {files.length > 0 && !lastResult && (
+          <div
+            className={`px-3 py-1.5 rounded-full text-xs font-semibold tabular-nums border ${
+              isOverEdufineLimit
+                ? "bg-amber-50 text-amber-700 border-amber-200"
+                : "bg-emerald-50 text-emerald-700 border-emerald-200"
+            }`}
+          >
+            {files.length}개 · {formatSize(totalOriginalSize)}
+          </div>
+        )}
+      </header>
+
+      {/* Main Content Studio */}
+      <main className="w-full max-w-[720px] mx-auto flex-1 min-h-0 flex flex-col justify-center py-4">
+        {errorMsg && (
+          <div className="mb-3 px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 flex items-center justify-between text-xs shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span className="truncate">{errorMsg}</span>
+            </div>
+            <button
+              onClick={() => setErrorMsg(null)}
+              className="p-1 hover:bg-red-100 rounded-md shrink-0 ml-2"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        <div className="bg-white/95 backdrop-blur-xl rounded-3xl border border-slate-200/80 shadow-[0_20px_50px_-15px_rgba(79,70,229,0.12)] p-6 flex flex-col max-h-full overflow-hidden">
+          {/* STATE 1: Processing */}
+          {isCompressing ? (
+            <div className="py-12 px-4 flex flex-col items-center text-center">
+              <div className="relative mb-5">
+                <div className="w-16 h-16 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center">
+                  <Loader2 className="w-8 h-8 animate-spin text-indigo-600" />
+                </div>
+              </div>
+              <p className="text-3xl font-extrabold text-slate-900 tabular-nums tracking-tight">
+                {progress.percent}%
+              </p>
+              <p className="text-sm font-medium text-slate-600 mt-1.5 mb-6">
+                {progress.message || "에듀파인 10MB 기준에 맞춰 최적화하는 중..."}
+              </p>
+              <div className="w-full max-w-md">
+                <Progress value={progress.percent} className="w-full" />
+              </div>
+              <p className="text-[11px] text-slate-400 mt-4">
+                원본 화질 보호를 위해 무리사이즈 고화질 압축부터 단계적으로 적용됩니다
+              </p>
+            </div>
+          ) : lastResult ? (
+            /* STATE 2: Result Complete */
+            <div className="py-4 flex flex-col">
+              <div className="flex items-center justify-between mb-5">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-600 flex items-center justify-center">
+                    <CheckCircle2 className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h2 className="text-lg font-bold text-slate-900">
+                      에듀파인 업로드 준비 완료
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      총 {lastResult.pageCount}페이지 ·{" "}
+                      {lastResult.engine === "webview-raster"
+                        ? "고강도 정밀 래스터 변환"
+                        : "순수 Go 무손실 구조 + 고화질 이미지 엔진"}
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`px-3 py-1 rounded-full text-xs font-bold ${
+                    lastResult.compressedSize <= EDUFINE_LIMIT_BYTES
+                      ? "bg-emerald-100 text-emerald-700"
+                      : "bg-amber-100 text-amber-700"
+                  }`}
+                >
+                  {lastResult.compressedSize <= EDUFINE_LIMIT_BYTES
+                    ? "10MB 이하 통과"
+                    : "10MB 초과"}
+                </span>
+              </div>
+
+              {/* Before -> After Metric Card */}
+              <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-3 p-5 rounded-2xl bg-slate-50 border border-slate-200/70 mb-4">
+                <div className="text-center">
+                  <p className="text-[11px] font-medium text-slate-400 uppercase tracking-wider">
+                    원본 용량
+                  </p>
+                  <p className="text-xl font-bold text-slate-600 tabular-nums mt-1">
+                    {formatSize(lastResult.originalSize)}
+                  </p>
+                </div>
+
+                <div className="flex flex-col items-center gap-1 px-2">
+                  <div className="w-8 h-8 rounded-full bg-indigo-100 text-indigo-600 flex items-center justify-center">
+                    <ArrowRight className="w-4 h-4" />
+                  </div>
+                  <span className="text-[11px] font-bold text-emerald-600 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full tabular-nums">
+                    -{calcSavingsPercent(lastResult.originalSize, lastResult.compressedSize)}% 절감
+                  </span>
+                </div>
+
+                <div className="text-center">
+                  <p className="text-[11px] font-medium text-indigo-500 uppercase tracking-wider">
+                    최적화 용량
+                  </p>
+                  <p className="text-2xl font-extrabold text-indigo-600 tabular-nums mt-1">
+                    {formatSize(lastResult.compressedSize)}
+                  </p>
+                </div>
+              </div>
+
+              <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/60 text-xs text-slate-500 mb-5 flex items-center justify-between gap-2">
+                <span className="truncate">저장 위치: {lastResult.outputPath}</span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <Button
+                  className="flex-1 h-11 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white shadow-lg shadow-indigo-500/25 gap-2 font-semibold"
+                  onClick={() => OpenOutputFolder(lastResult.outputPath)}
+                >
+                  <FolderOpen className="w-4 h-4" />
+                  폴더에서 파일 보기
+                </Button>
+                <Button
+                  variant="outline"
+                  className="h-11 px-4 rounded-xl border-slate-200 hover:bg-slate-50 text-slate-700 gap-1.5 font-medium"
+                  disabled={isPreviewLoading}
+                  onClick={handlePreview}
+                >
+                  {isPreviewLoading ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Eye className="w-4 h-4" />
+                  )}
+                  품질 비교 보기
+                </Button>
+                <Button
+                  variant="ghost"
+                  className="h-11 px-3.5 rounded-xl text-slate-500 hover:text-slate-800 gap-1.5"
+                  onClick={clearFiles}
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  새 작업
+                </Button>
+              </div>
+            </div>
+          ) : files.length === 0 ? (
+            /* STATE 3: Empty Dropzone */
+            <div
+              onClick={handleSelectFiles}
+              className="rounded-2xl border-2 border-dashed border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/25 transition-all duration-200 py-11 px-6 flex flex-col items-center justify-center text-center cursor-pointer group"
+            >
+              <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-indigo-50 to-violet-50 border border-indigo-100 text-indigo-600 flex items-center justify-center mb-4 group-hover:scale-105 group-hover:shadow-md group-hover:shadow-indigo-500/10 transition-all">
+                <FileUp className="w-8 h-8" />
+              </div>
+
+              <h2 className="text-lg font-bold text-slate-900 mb-1.5">
+                PDF 파일을 끌어다 놓거나 선택하세요
+              </h2>
+              <p className="text-xs text-slate-500 max-w-md leading-relaxed mb-6">
+                여러 개의 PDF를 넣으면 순서대로 하나의 문서로 합친 뒤,
+                <br />
+                사진 가로줄이나 깨짐 없이 에듀파인 업로드 기준(10MB 이하)으로 맞춰드립니다.
+              </p>
+
+              <Button
+                type="button"
+                className="h-11 px-6 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white shadow-lg shadow-indigo-500/25 font-semibold gap-2 pointer-events-none"
+              >
+                <Plus className="w-4 h-4" />
+                PDF 파일 선택하기
+              </Button>
+
+              <div className="flex flex-wrap items-center justify-center gap-2 mt-7">
+                {["10MB 이하 자동 맞춤", "사진 화질 최대 보존", "다중 PDF 자동 병합"].map(
+                  (label) => (
+                    <span
+                      key={label}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600"
+                    >
+                      <Sparkles className="w-3 h-3 text-indigo-500" />
+                      {label}
+                    </span>
+                  ),
+                )}
+              </div>
+            </div>
+          ) : (
+            /* STATE 4: File Queue Ready */
+            <div className="flex flex-col min-h-0">
+              <div className="flex items-center justify-between mb-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleSelectFiles}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200/70 transition"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  PDF 추가 (또는 창 아무 곳에나 드래그)
+                </button>
+                <button
+                  type="button"
+                  onClick={clearFiles}
+                  className="text-xs text-slate-400 hover:text-red-500 transition px-2 py-1"
+                >
+                  전체 비우기
+                </button>
+              </div>
+
+              <div className="space-y-2 max-h-[250px] overflow-y-auto pr-1 custom-scrollbar">
+                {files.map((fileObj, idx) => (
+                  <div
+                    key={fileObj.id}
+                    className="group flex items-center justify-between p-3 rounded-xl border border-slate-200/70 bg-slate-50/60 hover:bg-white hover:border-indigo-200 hover:shadow-xs transition-all"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-6 h-6 rounded-lg bg-slate-200/80 text-slate-700 text-xs font-bold flex items-center justify-center shrink-0 tabular-nums">
+                        {idx + 1}
+                      </span>
+                      <div className="p-2 rounded-lg bg-indigo-50 text-indigo-600 shrink-0">
+                        <FileText className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-800 truncate">
+                          {fileObj.name}
+                        </p>
+                        <p className="text-xs text-slate-500 tabular-nums">
+                          {formatSize(fileObj.size)} · {fileObj.pageCount}페이지
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0 ml-2">
+                      {files.length > 1 && (
+                        <>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 text-slate-400 hover:text-slate-700"
+                            disabled={idx === 0}
+                            onClick={() => moveFile(idx, -1)}
+                            title="위로 이동"
+                          >
+                            <ArrowUp className="w-3.5 h-3.5" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 text-slate-400 hover:text-slate-700"
+                            disabled={idx === files.length - 1}
+                            onClick={() => moveFile(idx, 1)}
+                            title="아래로 이동"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5" />
+                          </Button>
+                        </>
+                      )}
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7 text-slate-400 hover:text-red-500 hover:bg-red-50"
+                        onClick={() => removeFile(fileObj.id)}
+                        title="목록에서 제거"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Edufine Target Bar */}
+              <div className="mt-4 p-3.5 rounded-xl bg-slate-50 border border-slate-200/70 flex items-center justify-between gap-3 shrink-0">
+                <div className="text-xs text-slate-600 tabular-nums">
+                  총 <span className="font-bold text-slate-800">{totalPages}페이지</span> · 원본{" "}
+                  <span className="font-bold text-slate-800">{formatSize(totalOriginalSize)}</span>
+                </div>
+                <span
+                  className={`text-xs font-semibold px-2.5 py-1 rounded-full ${
+                    isOverEdufineLimit
+                      ? "bg-amber-100/80 text-amber-800"
+                      : "bg-emerald-100/80 text-emerald-800"
+                  }`}
+                >
+                  {isOverEdufineLimit
+                    ? "10MB 초과 → 9.5MB 이하로 자동 압축"
+                    : "이미 10MB 이하 · 병합 및 경량 최적화"}
+                </span>
+              </div>
+
+              {/* Action Buttons */}
+              <div className="mt-4 flex gap-3 shrink-0">
+                <Button
+                  variant="outline"
+                  className="h-12 px-5 rounded-xl border-slate-200 hover:bg-slate-50 text-slate-700 gap-2 font-medium"
+                  disabled={isPreviewLoading}
+                  onClick={handlePreview}
+                >
+                  {isPreviewLoading ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Eye className="w-4 h-4" />
+                  )}
+                  품질 미리보기
+                </Button>
+
+                <Button
+                  className="flex-1 h-12 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white shadow-lg shadow-indigo-500/25 font-semibold gap-2 text-sm"
+                  onClick={startCompression}
+                >
+                  <Sparkles className="w-4 h-4" />
+                  에듀파인용으로 압축 저장
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      </main>
+
+      {/* Footer */}
+      <footer className="w-full max-w-[720px] mx-auto flex items-center justify-between text-[11px] text-slate-400 shrink-0 pt-1">
+        <span className="inline-flex items-center gap-1.5">
+          <ShieldCheck className="w-3.5 h-3.5 text-slate-400" />
+          100% 오프라인 로컬 처리 · 외부 서버 전송 없음
+        </span>
+        <span className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => BrowserOpenURL("https://n3wr1ch.github.io/EduPDF/")}
+            className="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:text-indigo-700 hover:underline transition"
+          >
+            <Globe className="w-3 h-3" />
+            홈페이지
+          </button>
+          <span className="text-slate-300">·</span>
+          <button
+            type="button"
+            onClick={() => BrowserOpenURL("https://github.com/n3wr1ch/EduPDF")}
+            className="inline-flex items-center gap-1 font-semibold text-slate-600 hover:text-slate-900 hover:underline transition"
+          >
+            GitHub
+            <ExternalLink className="w-3 h-3" />
+          </button>
+        </span>
+      </footer>
+
+      {/* Preview Dialog */}
+      <Dialog open={isPreviewOpen} onOpenChange={setIsPreviewOpen}>
+        <DialogContent className="max-w-5xl w-full h-[84vh] flex flex-col">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              품질 비교 미리보기
+              {previewData && (
+                <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 tabular-nums">
+                  -{calcSavingsPercent(previewData.origSize, previewData.compSize)}% 절감
+                </span>
+              )}
+            </DialogTitle>
+            <DialogDescription>
+              {previewData && (
+                <span className="tabular-nums">
+                  원본 {formatSize(previewData.origSize)} → 최적화{" "}
+                  <strong className="text-indigo-600">{formatSize(previewData.compSize)}</strong> (
+                  {previewData.pageCount}페이지)
+                  {previewData.needsRasterFallback &&
+                    " · 저장 시 10MB 이하 보장을 위해 고강도 변환이 자동 적용됩니다"}
+                </span>
+              )}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex-1 overflow-hidden min-h-0 py-1">
+            {previewData && (
+              <PdfPreview
+                originalUrl={previewData.origUrl}
+                compressedUrl={previewData.compUrl}
+              />
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

@@ -1,0 +1,14 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "edu-pdf",
+  "outputfilename": "에듀PDF",
+  "frontend:install": "",
+  "frontend:build": "npm run build",
+  "info": {
+    "companyName": "n3wr1ch",
+    "productName": "에듀PDF",
+    "productVersion": "1.0.0",
+    "copyright": "Copyright © 2026 n3wr1ch",
+    "comments": "에듀파인 10MB 전용 PDF 병합·최적화 도구"
+  }
+}

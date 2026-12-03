@@ -1,0 +1,786 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>에듀PDF — 에듀파인 10MB 전용 PDF 병합·최적화 도구</title>
+    <meta
+      name="description"
+      content="한글(HWP)에서 저장한 대용량 PDF도 사진 가로줄이나 깨짐 없이, 10MB 이하 선명한 문서로 자동 최적화하는 무료 Windows 데스크톱 앱."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="에듀PDF — 에듀파인 10MB 전용 PDF 최적화 도구" />
+    <meta
+      property="og:description"
+      content="드래그 한 번으로 여러 PDF 병합부터 에듀파인 10MB 이하 자동 최적화까지. 100% 오프라인 로컬 처리."
+    />
+    <meta property="og:url" content="https://n3wr1ch.github.io/EduPDF/" />
+    <meta property="og:image" content="https://n3wr1ch.github.io/EduPDF/appicon.png" />
+    <link rel="icon" type="image/png" href="appicon.png" />
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css"
+    />
+    <style>
+      :root {
+        --bg: #f6f7fb;
+        --surface: #ffffff;
+        --ink: #0f172a;
+        --muted: #475569;
+        --subtle: #64748b;
+        --line: #e2e8f0;
+        --primary: #4f46e5;
+        --primary-dark: #4338ca;
+        --violet: #6d28d9;
+        --emerald: #059669;
+        --emerald-bg: #ecfdf5;
+        --emerald-line: #a7f3d0;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html {
+        scroll-behavior: smooth;
+      }
+
+      body {
+        margin: 0;
+        font-family: "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, -apple-system, sans-serif;
+        color: var(--ink);
+        background: var(--bg);
+        background-image:
+          radial-gradient(ellipse 80% 50% at 50% -10%, rgba(79, 70, 229, 0.14), transparent),
+          radial-gradient(ellipse 50% 35% at 90% 10%, rgba(109, 40, 217, 0.08), transparent);
+        line-height: 1.6;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+
+      .container {
+        width: 100%;
+        max-width: 1080px;
+        margin: 0 auto;
+        padding: 0 24px;
+      }
+
+      /* Top Glass Nav */
+      .nav-wrap {
+        position: sticky;
+        top: 0;
+        z-index: 50;
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        background: rgba(246, 247, 251, 0.8);
+        border-bottom: 1px solid rgba(226, 232, 240, 0.8);
+      }
+
+      .nav {
+        height: 68px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 11px;
+        font-weight: 800;
+        font-size: 1.125rem;
+        letter-spacing: -0.02em;
+      }
+
+      .brand img {
+        width: 34px;
+        height: 34px;
+        border-radius: 9px;
+        box-shadow: 0 6px 14px rgba(79, 70, 229, 0.25);
+      }
+
+      .nav-links {
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        font-size: 0.92rem;
+        font-weight: 500;
+        color: var(--muted);
+      }
+
+      .nav-links a:hover {
+        color: var(--ink);
+      }
+
+      .nav-cta {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        padding: 9px 16px;
+        border-radius: 10px;
+        font-size: 0.875rem;
+        font-weight: 700;
+        color: #fff;
+        background: linear-gradient(135deg, var(--primary), var(--violet));
+        box-shadow: 0 8px 18px -4px rgba(79, 70, 229, 0.45);
+        transition: transform 0.15s ease, box-shadow 0.15s ease;
+      }
+
+      .nav-cta:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 12px 24px -4px rgba(79, 70, 229, 0.55);
+      }
+
+      /* Hero */
+      .hero {
+        padding: 64px 0 48px;
+        display: grid;
+        grid-template-columns: 1.05fr 0.95fr;
+        gap: 44px;
+        align-items: center;
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 14px;
+        border-radius: 999px;
+        font-size: 0.8rem;
+        font-weight: 600;
+        color: var(--primary-dark);
+        background: rgba(79, 70, 229, 0.08);
+        border: 1px solid rgba(79, 70, 229, 0.2);
+        margin-bottom: 18px;
+      }
+
+      .badge-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--emerald);
+      }
+
+      .hero h1 {
+        margin: 0 0 18px;
+        font-size: clamp(2.1rem, 4vw, 3rem);
+        line-height: 1.18;
+        letter-spacing: -0.03em;
+        font-weight: 800;
+      }
+
+      .hero h1 span {
+        background: linear-gradient(135deg, var(--primary), var(--violet));
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+      }
+
+      .hero p {
+        margin: 0 0 28px;
+        font-size: 1.05rem;
+        color: var(--muted);
+        word-break: keep-all;
+      }
+
+      .hero-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        padding: 14px 24px;
+        border-radius: 14px;
+        font-size: 0.98rem;
+        font-weight: 700;
+        color: #fff;
+        background: linear-gradient(135deg, var(--primary), var(--violet));
+        box-shadow: 0 14px 28px -8px rgba(79, 70, 229, 0.55);
+        transition: transform 0.16s ease, box-shadow 0.16s ease;
+      }
+
+      .btn-primary:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 18px 34px -8px rgba(79, 70, 229, 0.65);
+      }
+
+      .btn-secondary {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 14px 20px;
+        border-radius: 14px;
+        font-size: 0.95rem;
+        font-weight: 600;
+        color: var(--ink);
+        background: var(--surface);
+        border: 1px solid var(--line);
+        box-shadow: 0 4px 12px rgba(15, 23, 42, 0.04);
+        transition: background 0.15s ease, border-color 0.15s ease;
+      }
+
+      .btn-secondary:hover {
+        background: #f8fafc;
+        border-color: #cbd5e1;
+      }
+
+      .hero-meta {
+        margin-top: 14px;
+        font-size: 0.82rem;
+        color: var(--subtle);
+      }
+
+      /* Showcase Card */
+      .showcase {
+        background: rgba(255, 255, 255, 0.94);
+        border: 1px solid rgba(226, 232, 240, 0.9);
+        border-radius: 26px;
+        padding: 24px;
+        box-shadow:
+          0 30px 60px -20px rgba(79, 70, 229, 0.18),
+          0 4px 14px rgba(15, 23, 42, 0.04);
+      }
+
+      .win-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding-bottom: 16px;
+        border-bottom: 1px solid #f1f5f9;
+        margin-bottom: 18px;
+      }
+
+      .win-brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .win-brand img {
+        width: 34px;
+        height: 34px;
+        border-radius: 9px;
+      }
+
+      .win-title {
+        font-weight: 800;
+        font-size: 0.98rem;
+      }
+
+      .win-pill {
+        font-size: 0.72rem;
+        font-weight: 700;
+        padding: 3px 9px;
+        border-radius: 999px;
+        color: var(--primary-dark);
+        background: #eef2ff;
+        border: 1px solid #c7d2fe;
+      }
+
+      .result-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 14px;
+      }
+
+      .result-title {
+        font-weight: 700;
+        font-size: 0.95rem;
+      }
+
+      .pass-pill {
+        font-size: 0.74rem;
+        font-weight: 700;
+        padding: 4px 10px;
+        border-radius: 999px;
+        color: var(--emerald);
+        background: var(--emerald-bg);
+        border: 1px solid var(--emerald-line);
+      }
+
+      .metric-box {
+        display: grid;
+        grid-template-columns: 1fr auto 1fr;
+        align-items: center;
+        gap: 10px;
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 18px;
+        padding: 20px 16px;
+        text-align: center;
+      }
+
+      .metric-label {
+        font-size: 0.72rem;
+        color: var(--subtle);
+        font-weight: 600;
+      }
+
+      .metric-val-orig {
+        font-size: 1.3rem;
+        font-weight: 800;
+        color: #475569;
+        margin-top: 4px;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .metric-val-new {
+        font-size: 1.55rem;
+        font-weight: 800;
+        color: var(--primary);
+        margin-top: 4px;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .saving-pill {
+        display: inline-block;
+        font-size: 0.75rem;
+        font-weight: 800;
+        color: var(--emerald);
+        background: var(--emerald-bg);
+        border: 1px solid var(--emerald-line);
+        padding: 4px 10px;
+        border-radius: 999px;
+      }
+
+      .showcase-foot {
+        margin-top: 14px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 0.78rem;
+        color: var(--subtle);
+      }
+
+      /* Sections */
+      section {
+        padding: 56px 0;
+      }
+
+      .section-head {
+        text-align: center;
+        max-width: 620px;
+        margin: 0 auto 38px;
+      }
+
+      .section-head h2 {
+        margin: 0 0 10px;
+        font-size: clamp(1.55rem, 3vw, 2.05rem);
+        font-weight: 800;
+        letter-spacing: -0.02em;
+      }
+
+      .section-head p {
+        margin: 0;
+        color: var(--muted);
+        font-size: 0.98rem;
+        word-break: keep-all;
+      }
+
+      .grid-3 {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 18px;
+      }
+
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 20px;
+        padding: 24px;
+        box-shadow: 0 8px 24px -12px rgba(15, 23, 42, 0.08);
+      }
+
+      .card-icon {
+        width: 42px;
+        height: 42px;
+        border-radius: 12px;
+        background: #eef2ff;
+        color: var(--primary);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 1.2rem;
+        font-weight: 800;
+        margin-bottom: 14px;
+      }
+
+      .card h3 {
+        margin: 0 0 8px;
+        font-size: 1.05rem;
+        font-weight: 700;
+      }
+
+      .card p {
+        margin: 0;
+        font-size: 0.9rem;
+        color: var(--muted);
+        word-break: keep-all;
+      }
+
+      /* Steps */
+      .step-num {
+        display: inline-flex;
+        width: 30px;
+        height: 30px;
+        border-radius: 999px;
+        align-items: center;
+        justify-content: center;
+        font-size: 0.85rem;
+        font-weight: 800;
+        color: #fff;
+        background: linear-gradient(135deg, var(--primary), var(--violet));
+        margin-bottom: 14px;
+      }
+
+      /* FAQ */
+      .faq-list {
+        max-width: 780px;
+        margin: 0 auto;
+        display: grid;
+        gap: 12px;
+      }
+
+      details.faq {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        padding: 18px 22px;
+      }
+
+      details.faq summary {
+        cursor: pointer;
+        font-weight: 700;
+        font-size: 0.98rem;
+        list-style: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      details.faq summary::-webkit-details-marker {
+        display: none;
+      }
+
+      details.faq summary::after {
+        content: "+";
+        font-size: 1.2rem;
+        color: var(--primary);
+        font-weight: 700;
+      }
+
+      details.faq[open] summary::after {
+        content: "−";
+      }
+
+      details.faq p {
+        margin: 12px 0 0;
+        font-size: 0.92rem;
+        color: var(--muted);
+        word-break: keep-all;
+      }
+
+      /* Footer */
+      footer {
+        border-top: 1px solid var(--line);
+        padding: 28px 0 40px;
+        margin-top: 24px;
+        font-size: 0.86rem;
+        color: var(--subtle);
+      }
+
+      .foot-inner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+
+      .foot-links {
+        display: flex;
+        align-items: center;
+        gap: 18px;
+        font-weight: 600;
+      }
+
+      .foot-links a:hover {
+        color: var(--primary);
+      }
+
+      @media (max-width: 880px) {
+        .hero {
+          grid-template-columns: 1fr;
+          padding-top: 40px;
+        }
+        .grid-3 {
+          grid-template-columns: 1fr;
+        }
+        .nav-links {
+          display: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="nav-wrap">
+      <div class="container nav">
+        <a href="#" class="brand">
+          <img src="appicon.png" alt="에듀PDF" />
+          <span>에듀PDF</span>
+        </a>
+        <nav class="nav-links">
+          <a href="#features">주요 기능</a>
+          <a href="#how-to">사용 방법</a>
+          <a href="#faq">FAQ</a>
+          <a href="https://github.com/n3wr1ch/EduPDF" target="_blank" rel="noopener">GitHub</a>
+        </nav>
+        <a
+          class="nav-cta"
+          href="https://github.com/n3wr1ch/EduPDF/releases/latest/download/EduPDF-v1.0.0-windows-x64.exe"
+        >
+          무료 다운로드
+        </a>
+      </div>
+    </header>
+
+    <main class="container">
+      <section class="hero">
+        <div>
+          <div class="badge">
+            <span class="badge-dot"></span>
+            Windows 64-bit 단독 실행 · 무료 오픈소스 · v1.0.0
+          </div>
+          <h1>
+            에듀파인 10MB 제한,<br />
+            <span>드래그 한 번</span>으로 끝.
+          </h1>
+          <p>
+            한글(HWP)에서 저장한 대용량 PDF도 사진 가로줄이나 깨짐 없이, 10MB 이하 선명한 문서로
+            자동 최적화합니다. 외부 프로그램 설치도, 서버 업로드도 필요 없습니다.
+          </p>
+          <div class="hero-actions">
+            <a
+              class="btn-primary"
+              href="https://github.com/n3wr1ch/EduPDF/releases/latest/download/EduPDF-v1.0.0-windows-x64.exe"
+            >
+              Windows 무료 다운로드 (v1.0.0)
+            </a>
+            <a
+              class="btn-secondary"
+              href="https://github.com/n3wr1ch/EduPDF"
+              target="_blank"
+              rel="noopener"
+            >
+              GitHub 저장소 보기
+            </a>
+          </div>
+          <div class="hero-meta">
+            단일 실행파일 (~18.6 MB) · Ghostscript/Python 설치 불필요 · MIT 오픈소스
+          </div>
+        </div>
+
+        <div class="showcase" aria-label="에듀PDF 실제 압축 예시">
+          <div class="win-bar">
+            <div class="win-brand">
+              <img src="appicon.png" alt="에듀PDF 아이콘" />
+              <div>
+                <div class="win-title">에듀PDF</div>
+              </div>
+            </div>
+            <span class="win-pill">에듀파인 10MB 전용</span>
+          </div>
+
+          <div class="result-header">
+            <span class="result-title">공모전 신청서 (10페이지)</span>
+            <span class="pass-pill">10MB 이하 통과 ✓</span>
+          </div>
+
+          <div class="metric-box">
+            <div>
+              <div class="metric-label">원본 용량</div>
+              <div class="metric-val-orig">63.3 MB</div>
+            </div>
+            <div>
+              <div class="saving-pill">-88% 절감</div>
+            </div>
+            <div>
+              <div class="metric-label">최적화 용량</div>
+              <div class="metric-val-new">7.3 MB</div>
+            </div>
+          </div>
+
+          <div class="showcase-foot">
+            <span>순수 Go 엔진 · 원본 텍스트 및 사진 보존</span>
+            <span>100% 오프라인 로컬 처리</span>
+          </div>
+        </div>
+      </section>
+
+      <section id="features">
+        <div class="section-head">
+          <h2>왜 에듀PDF인가요?</h2>
+          <p>학교 행정·공문 PDF 특유의 용량 폭증과 깨짐 현상을 해결하기 위해 처음부터 새로 설계했습니다.</p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <div class="card-icon">10</div>
+            <h3>에듀파인 10MB 자동 맞춤</h3>
+            <p>
+              복잡한 DPI·품질 옵션 없이도 9.5MB 이하 안전선을 목표로 다단계 자동 최적화해 한 번에
+              업로드할 수 있습니다.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">H</div>
+            <h3>한글(HWP) PDF 줄무늬 방지</h3>
+            <p>
+              HWP 내보내기 특유의 <code>/Subtype /Image</code> 생략 구조와
+              <code>[FlateDecode /DCTDecode]</code> 이중 필터를 직접 처리해 가로 흰 줄 없이 선명합니다.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">🔒</div>
+            <h3>100% 오프라인 로컬 보안</h3>
+            <p>
+              공문, 결재 서류, 학생 활동 사진이 외부 웹사이트로 전송되지 않고 내 PC 안에서만 안전하게
+              처리됩니다.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">＋</div>
+            <h3>다중 PDF 자동 병합</h3>
+            <p>
+              여러 개의 PDF 파일을 창에 끌어다 놓고 위/아래로 순서를 맞추면 하나의 PDF로 합친 뒤
+              최적화합니다.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">👁</div>
+            <h3>원본 · 결과 나란히 미리보기</h3>
+            <p>
+              저장 전·후 언제든지 원본과 압축 결과 페이지를 좌우로 나란히 비교하며 화질을 직접 확인할
+              수 있습니다.
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">⚡</div>
+            <h3>설치 없는 단일 EXE</h3>
+            <p>
+              Ghostscript나 Python 같은 무거운 외부 프로그램 없이 <code>에듀PDF.exe</code> 하나만
+              더블클릭해 바로 실행합니다.
+            </p>
+          </article>
+        </div>
+      </section>
+
+      <section id="how-to">
+        <div class="section-head">
+          <h2>3단계로 끝나는 초간단 사용법</h2>
+          <p>복잡한 설정 없이 누구나 바로 사용할 수 있습니다.</p>
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <div class="step-num">1</div>
+            <h3>PDF 끌어다 놓기</h3>
+            <p>
+              줄이거나 합칠 PDF 파일들을 앱 창 아무 곳에나 드래그하세요. 여러 개를 넣으면 순서
+              조정도 가능합니다.
+            </p>
+          </div>
+
+          <div class="card">
+            <div class="step-num">2</div>
+            <h3>미리보기 &amp; 압축 저장</h3>
+            <p>
+              <strong>에듀파인용으로 압축 저장</strong> 버튼을 누르면 원본 화질을 최대한 유지하면서
+              9.5MB 이하로 자동 저장됩니다.
+            </p>
+          </div>
+
+          <div class="card">
+            <div class="step-num">3</div>
+            <h3>에듀파인 바로 첨부</h3>
+            <p>
+              완료 화면에서 <strong>폴더에서 파일 보기</strong>를 눌러 저장된 PDF를 에듀파인에 바로
+              업로드하세요.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section id="faq">
+        <div class="section-head">
+          <h2>자주 묻는 질문</h2>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq">
+            <summary>Windows에서 실행할 때 "PC 보호" 경고가 뜨면 어떻게 하나요?</summary>
+            <p>
+              개인 개발 오픈소스 앱에는 유료 코드 서명 인증서가 없어 Windows SmartScreen 안내가 뜰
+              수 있습니다. 창 왼쪽의 <strong>추가 정보</strong>를 누른 뒤
+              <strong>실행</strong>을 클릭하면 정상 실행됩니다. 모든 소스코드는 GitHub에 투명하게
+              공개되어 있습니다.
+            </p>
+          </details>
+
+          <details class="faq">
+            <summary>학교 공문이나 학생 사진이 외부 서버로 전송되나요?</summary>
+            <p>
+              아니요. 에듀PDF는 네트워크 업로드 기능 자체가 없으며 100% 사용자 PC 내부 메모리와
+              임시 폴더에서만 처리됩니다.
+            </p>
+          </details>
+
+          <details class="faq">
+            <summary>한글(HWP)에서 만든 PDF의 사진에 가로줄이 생기지 않나요?</summary>
+            <p>
+              네. 1차 단계에서는 리사이징 없이 원본 픽셀을 유지하며, 10MB를 넘는 초대형 HWP 분할
+              스트립 이미지도 <code>[FlateDecode /DCTDecode]</code> 이중 필터를 순수 Go 엔진이 직접
+              디코딩해 무링잉 보간으로 처리하므로 가로줄이 생기지 않습니다.
+            </p>
+          </details>
+
+          <details class="faq">
+            <summary>일반 압축으로 10MB가 안 줄어드는 특수 PDF도 해결되나요?</summary>
+            <p>
+              네. 1차 순수 Go 압축 후에도 9.5MB를 초과하는 특수 스캔 문서의 경우, 자동으로 내장
+              WebView 래스터 변환(2차 폴백)이 동작해 10MB 이하로 맞춰 저장합니다.
+            </p>
+          </details>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="container foot-inner">
+        <span>에듀PDF · MIT License · Pure Go + Wails v2</span>
+        <div class="foot-links">
+          <a href="https://github.com/n3wr1ch/EduPDF" target="_blank" rel="noopener">GitHub</a>
+          <a href="https://github.com/n3wr1ch/EduPDF/releases" target="_blank" rel="noopener">
+            Releases
+          </a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

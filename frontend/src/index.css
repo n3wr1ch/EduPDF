@@ -1,0 +1,59 @@
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "@fontsource-variable/geist";
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  .theme {
+    --font-heading: var(--font-sans);
+    --font-sans: "Pretendard", "SUIT", "Malgun Gothic", "Apple SD Gothic Neo", "Geist Variable", sans-serif;
+  }
+  :root {
+    --background: oklch(0.98 0.004 265);
+    --foreground: oklch(0.18 0.02 260);
+    --card: oklch(1 0 0);
+    --card-foreground: oklch(0.18 0.02 260);
+    --popover: oklch(1 0 0);
+    --popover-foreground: oklch(0.18 0.02 260);
+    --primary: oklch(0.5 0.21 264);
+    --primary-foreground: oklch(0.99 0 0);
+    --secondary: oklch(0.96 0.008 265);
+    --secondary-foreground: oklch(0.24 0.02 260);
+    --muted: oklch(0.95 0.006 265);
+    --muted-foreground: oklch(0.52 0.02 260);
+    --accent: oklch(0.95 0.015 264);
+    --accent-foreground: oklch(0.32 0.14 264);
+    --destructive: oklch(0.577 0.245 27.325);
+    --border: oklch(0.91 0.008 265);
+    --input: oklch(0.91 0.008 265);
+    --ring: oklch(0.55 0.2 264);
+    --radius: 0.75rem;
+  }
+
+  body {
+    @apply bg-[#F6F7FB] text-slate-900 antialiased select-none;
+    font-family: "Pretendard", "SUIT", "Malgun Gothic", "Apple SD Gothic Neo", "Geist Variable", system-ui, sans-serif;
+    background-image: radial-gradient(ellipse 85% 45% at 50% -12%, rgba(79, 70, 229, 0.1), transparent);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.custom-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background-color: #cbd5e1;
+  border-radius: 9999px;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: #94a3b8;
+}
