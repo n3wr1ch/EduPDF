@@ -184,10 +184,10 @@
 
       /* Hero */
       .hero {
-        padding: 64px 0 56px;
+        padding: 44px 0 40px;
         display: grid;
         grid-template-columns: minmax(0, 1.02fr) minmax(0, 0.98fr);
-        gap: 48px;
+        gap: 44px;
         align-items: center;
       }
 
@@ -202,7 +202,7 @@
         color: var(--primary-dark);
         background: var(--primary-soft);
         border: 1px solid var(--primary-line);
-        margin-bottom: 20px;
+        margin-bottom: 18px;
       }
 
       .eyebrow-dot {
@@ -214,7 +214,7 @@
       }
 
       .hero h1 {
-        margin: 0 0 18px;
+        margin: 0 0 16px;
         font-size: clamp(1.92rem, 3.2vw, 2.7rem);
         line-height: 1.2;
         letter-spacing: -0.035em;
@@ -227,8 +227,8 @@
       }
 
       .hero-lead {
-        margin: 0 0 28px;
-        font-size: 1.05rem;
+        margin: 0 0 24px;
+        font-size: 1.04rem;
         color: var(--muted);
         word-break: keep-all;
         max-width: 520px;
@@ -283,8 +283,33 @@
       }
 
       .hero-meta {
-        margin-top: 16px;
+        margin-top: 14px;
         font-size: 0.82rem;
+        color: var(--subtle);
+        word-break: keep-all;
+      }
+
+      .hero-proof {
+        margin-top: 22px;
+        padding-top: 18px;
+        border-top: 1px solid var(--line);
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 12px;
+      }
+
+      .hero-proof-item strong {
+        display: block;
+        font-size: 0.88rem;
+        font-weight: 800;
+        color: var(--ink);
+        letter-spacing: -0.015em;
+      }
+
+      .hero-proof-item span {
+        display: block;
+        margin-top: 2px;
+        font-size: 0.75rem;
         color: var(--subtle);
         word-break: keep-all;
       }
@@ -294,7 +319,7 @@
         background: var(--surface);
         border: 1px solid var(--line);
         border-radius: var(--radius-xl);
-        padding: 22px;
+        padding: 18px;
         box-shadow: var(--shadow-card);
       }
 
@@ -303,9 +328,9 @@
         align-items: center;
         justify-content: space-between;
         gap: 12px;
-        padding-bottom: 16px;
+        padding-bottom: 12px;
         border-bottom: 1px solid var(--surface-muted);
-        margin-bottom: 16px;
+        margin-bottom: 12px;
       }
 
       .app-brand {
@@ -386,7 +411,7 @@
         display: grid;
         grid-template-columns: repeat(3, 1fr);
         gap: 6px;
-        margin-bottom: 16px;
+        margin-bottom: 10px;
       }
 
       .scenario-tab {
@@ -394,8 +419,8 @@
         background: var(--bg);
         color: var(--muted);
         border-radius: 10px;
-        padding: 8px 10px;
-        font-size: 0.78rem;
+        padding: 6px 8px;
+        font-size: 0.76rem;
         font-weight: 600;
         cursor: pointer;
         text-align: center;
@@ -422,17 +447,21 @@
         align-items: center;
         justify-content: space-between;
         gap: 10px;
-        margin-bottom: 14px;
+        margin-bottom: 10px;
       }
 
       .doc-name {
         font-weight: 700;
-        font-size: 0.96rem;
+        font-size: 0.92rem;
         letter-spacing: -0.01em;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
 
       .pass-pill {
-        font-size: 0.74rem;
+        font-size: 0.72rem;
         font-weight: 700;
         padding: 4px 10px;
         border-radius: 999px;
@@ -443,41 +472,48 @@
         flex-shrink: 0;
       }
 
+      .result-card {
+        background: var(--bg);
+        border: 1px solid var(--line);
+        border-radius: var(--radius-lg);
+        overflow: hidden;
+      }
+
       .metric-box {
         display: grid;
         grid-template-columns: 1fr auto 1fr;
         align-items: center;
         gap: 10px;
-        background: var(--bg);
-        border: 1px solid var(--line);
-        border-radius: var(--radius-lg);
-        padding: 18px 16px;
+        background: transparent;
+        border: 0;
+        border-radius: 0;
+        padding: 11px 12px;
         text-align: center;
       }
 
       .metric-label {
-        font-size: 0.72rem;
+        font-size: 0.7rem;
         color: var(--subtle);
         font-weight: 600;
       }
 
       .metric-val-orig {
-        font-size: 1.28rem;
+        font-size: 1.12rem;
         font-weight: 800;
         color: var(--muted);
-        margin-top: 3px;
+        margin-top: 2px;
       }
 
       .metric-val-new {
-        font-size: 1.55rem;
+        font-size: 1.32rem;
         font-weight: 800;
         color: var(--primary);
-        margin-top: 3px;
+        margin-top: 2px;
       }
 
       .saving-pill {
         display: inline-block;
-        font-size: 0.75rem;
+        font-size: 0.72rem;
         font-weight: 800;
         color: var(--emerald);
         background: var(--emerald-bg);
@@ -488,11 +524,12 @@
 
       /* Size ratio meter */
       .ratio-track {
-        margin-top: 14px;
-        padding: 12px 14px;
-        border-radius: var(--radius-md);
-        background: var(--bg);
-        border: 1px solid var(--line);
+        margin-top: 0;
+        padding: 10px 12px;
+        border-radius: 0;
+        background: rgba(255, 255, 255, 0.55);
+        border: 0;
+        border-top: 1px solid var(--line);
       }
 
       .ratio-head {
@@ -500,22 +537,28 @@
         align-items: center;
         justify-content: space-between;
         gap: 8px;
-        font-size: 0.76rem;
-        margin-bottom: 8px;
+        font-size: 0.74rem;
+        margin-bottom: 6px;
       }
 
       .ratio-engine {
         font-weight: 700;
         color: var(--ink);
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
 
       .ratio-target {
         color: var(--subtle);
         font-weight: 600;
+        white-space: nowrap;
+        flex-shrink: 0;
       }
 
       .bar-rail {
-        height: 8px;
+        height: 6px;
         border-radius: 999px;
         background: #e2e8f0;
         overflow: hidden;
@@ -532,21 +575,21 @@
       .keep-tags {
         display: flex;
         flex-wrap: wrap;
-        gap: 6px;
-        margin-top: 10px;
+        gap: 5px;
+        margin-top: 8px;
       }
 
       .keep-tag {
         display: inline-flex;
         align-items: center;
-        gap: 5px;
-        font-size: 0.74rem;
+        gap: 4px;
+        font-size: 0.71rem;
         font-weight: 600;
         color: var(--muted);
         background: var(--surface);
         border: 1px solid var(--line);
         border-radius: 999px;
-        padding: 4px 10px;
+        padding: 3px 8px;
       }
 
       .keep-tag svg {
@@ -555,8 +598,10 @@
       }
 
       .showcase-note {
-        margin: 10px 0 0;
-        font-size: 0.73rem;
+        margin: 8px 0 0;
+        font-size: 0.71rem;
+        line-height: 1.45;
+        min-height: 2.9em;
         color: var(--subtle);
         word-break: keep-all;
       }
@@ -575,26 +620,36 @@
       }
 
       .sim-stage {
-        min-height: 368px;
         display: flex;
         flex-direction: column;
-        justify-content: space-between;
       }
 
-      .sim-panel[hidden] {
-        display: none;
+      .sim-panels {
+        display: grid;
+      }
+
+      .sim-panel {
+        grid-area: 1 / 1;
+        min-width: 0;
+        transition: opacity 0.16s ease, visibility 0.16s ease;
+      }
+
+      .sim-panel.is-hidden {
+        opacity: 0;
+        visibility: hidden;
+        pointer-events: none;
       }
 
       /* Before / After Split Comparison Viewport */
       .ba-stage {
         --pos: 52%;
         position: relative;
-        height: 152px;
+        height: 118px;
         border-radius: var(--radius-lg);
         border: 1px solid var(--line);
         background: #f8fafc;
         overflow: hidden;
-        margin-bottom: 12px;
+        margin-bottom: 10px;
         user-select: none;
       }
 
@@ -606,11 +661,18 @@
       .ba-layer {
         position: absolute;
         inset: 0;
-        padding: 34px 14px 12px;
+        padding: 28px 10px 8px;
         display: flex;
         align-items: center;
         justify-content: center;
         pointer-events: none;
+      }
+
+      .ba-layer svg {
+        width: 100%;
+        max-width: 300px;
+        height: auto;
+        max-height: 76px;
       }
 
       .ba-after {
@@ -625,25 +687,25 @@
 
       .ba-chip {
         position: absolute;
-        top: 9px;
+        top: 7px;
         z-index: 3;
-        font-size: 0.68rem;
+        font-size: 0.66rem;
         font-weight: 700;
-        padding: 3px 8px;
+        padding: 2px 8px;
         border-radius: 999px;
         pointer-events: none;
         white-space: nowrap;
       }
 
       .ba-chip-before {
-        left: 10px;
+        left: 8px;
         color: var(--muted);
         background: rgba(255, 255, 255, 0.92);
         border: 1px solid var(--line-strong);
       }
 
       .ba-chip-after {
-        right: 10px;
+        right: 8px;
         color: var(--emerald);
         background: var(--emerald-bg);
         border: 1px solid var(--emerald-line);
@@ -667,8 +729,8 @@
         top: 50%;
         left: 50%;
         transform: translate(-50%, -50%);
-        width: 30px;
-        height: 30px;
+        width: 28px;
+        height: 28px;
         border-radius: 999px;
         background: var(--surface);
         border: 2px solid var(--primary);
@@ -676,7 +738,7 @@
         display: flex;
         align-items: center;
         justify-content: center;
-        font-size: 0.76rem;
+        font-size: 0.74rem;
         font-weight: 800;
         letter-spacing: -1px;
         box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16);
@@ -695,10 +757,10 @@
 
       .ba-hint {
         position: absolute;
-        bottom: 7px;
-        right: 10px;
+        bottom: 6px;
+        right: 8px;
         z-index: 3;
-        font-size: 0.66rem;
+        font-size: 0.64rem;
         font-weight: 600;
         color: var(--subtle);
         background: rgba(255, 255, 255, 0.85);
@@ -712,7 +774,7 @@
         display: grid;
         grid-template-columns: 1fr auto;
         gap: 8px;
-        margin-top: 12px;
+        margin-top: 10px;
       }
 
       .btn-sim {
@@ -720,12 +782,12 @@
         align-items: center;
         justify-content: center;
         gap: 7px;
-        padding: 10px 16px;
+        padding: 9px 14px;
         border-radius: 11px;
         border: 0;
         background: var(--primary);
         color: #ffffff;
-        font-size: 0.84rem;
+        font-size: 0.83rem;
         font-weight: 700;
         cursor: pointer;
         box-shadow: 0 10px 20px -10px rgba(79, 70, 229, 0.6);
@@ -746,8 +808,8 @@
         background: var(--surface);
         color: var(--muted);
         border-radius: 11px;
-        padding: 10px 13px;
-        font-size: 0.78rem;
+        padding: 9px 13px;
+        font-size: 0.77rem;
         font-weight: 600;
         cursor: pointer;
         white-space: nowrap;
@@ -762,13 +824,15 @@
 
       /* Running State */
       .run-card {
+        height: 100%;
         background: var(--bg);
         border: 1px solid var(--line);
         border-radius: var(--radius-lg);
-        padding: 20px 18px;
+        padding: 18px 16px;
         display: flex;
         flex-direction: column;
-        gap: 14px;
+        justify-content: center;
+        gap: 12px;
       }
 
       .run-top {
@@ -890,17 +954,17 @@
 
       /* Ready / Queue State */
       .ready-card {
+        height: 100%;
         border: 1.5px dashed var(--primary-line);
         background: linear-gradient(180deg, #f8faff 0%, #ffffff 100%);
         border-radius: var(--radius-lg);
-        padding: 26px 18px;
+        padding: 22px 18px;
         text-align: center;
         display: flex;
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        gap: 12px;
-        min-height: 280px;
+        gap: 10px;
       }
 
       .ready-icon {
@@ -1385,7 +1449,8 @@
         .bar-fill,
         .btn-primary,
         .nav-cta,
-        .btn-sim {
+        .btn-sim,
+        .sim-panel {
           transition: none;
         }
         .run-spinner {
@@ -1431,17 +1496,21 @@
           grid-template-columns: repeat(2, minmax(0, 1fr));
         }
         .metric-box {
-          padding: 14px 10px;
+          padding: 11px 8px;
         }
         .metric-val-orig {
-          font-size: 1.1rem;
+          font-size: 1.05rem;
         }
         .metric-val-new {
-          font-size: 1.32rem;
+          font-size: 1.24rem;
         }
         .btn-primary,
         .btn-secondary {
           width: 100%;
+        }
+        .hero-proof {
+          grid-template-columns: 1fr;
+          gap: 10px;
         }
         .sim-actions {
           grid-template-columns: 1fr;
@@ -1518,6 +1587,20 @@
           <div class="hero-meta">
             ZIP 압축 배포 (<span class="num" data-latest-size>~7.2 MB</span>) · 압축 해제 후 <code>에듀PDF.exe</code> 바로 실행 · 자동 업데이트 지원 · MIT 라이선스
           </div>
+          <div class="hero-proof" aria-label="핵심 강점">
+            <div class="hero-proof-item">
+              <strong>100% 오프라인</strong>
+              <span>외부 서버 전송 없음</span>
+            </div>
+            <div class="hero-proof-item">
+              <strong>글자·직인 보존</strong>
+              <span>Sauvola G4 · 경량 MRC</span>
+            </div>
+            <div class="hero-proof-item">
+              <strong>단일 실행 파일</strong>
+              <span>별도 설치 불필요</span>
+            </div>
+          </div>
         </div>
 
         <aside class="app-frame" id="app-simulator" data-state="done" aria-label="에듀PDF 실시간 압축 체험 시뮬레이터">
@@ -1548,111 +1631,115 @@
           </div>
 
           <div class="sim-stage">
-            <!-- Completed View (Default) -->
-            <div class="sim-panel" id="panel-done">
-              <div class="ba-stage" id="ba-stage">
-                <span class="ba-chip ba-chip-before num" id="ba-label-before">원본 63.3 MB</span>
-                <span class="ba-chip ba-chip-after num" id="ba-label-after">최적화 7.3 MB</span>
-                <div class="ba-layer ba-before" id="ba-before-art" aria-hidden="true"></div>
-                <div class="ba-layer ba-after" id="ba-after-art" aria-hidden="true"></div>
-                <div class="ba-divider" aria-hidden="true"><span class="ba-knob">‹ ›</span></div>
-                <span class="ba-hint" aria-hidden="true">좌우 드래그 비교</span>
-                <input
-                  type="range"
-                  class="ba-range"
-                  id="ba-slider"
-                  min="12"
-                  max="88"
-                  value="52"
-                  aria-label="최적화 전후 품질 비교 슬라이더"
-                />
+            <div class="sim-panels">
+              <!-- Completed View (Default) -->
+              <div class="sim-panel" id="panel-done" aria-hidden="false">
+                <div class="ba-stage" id="ba-stage">
+                  <span class="ba-chip ba-chip-before num" id="ba-label-before">원본 63.3 MB</span>
+                  <span class="ba-chip ba-chip-after num" id="ba-label-after">최적화 7.3 MB</span>
+                  <div class="ba-layer ba-before" id="ba-before-art" aria-hidden="true"></div>
+                  <div class="ba-layer ba-after" id="ba-after-art" aria-hidden="true"></div>
+                  <div class="ba-divider" aria-hidden="true"><span class="ba-knob">‹ ›</span></div>
+                  <span class="ba-hint" aria-hidden="true">좌우 드래그 비교</span>
+                  <input
+                    type="range"
+                    class="ba-range"
+                    id="ba-slider"
+                    min="12"
+                    max="88"
+                    value="52"
+                    aria-label="최적화 전후 품질 비교 슬라이더"
+                  />
+                </div>
+
+                <div class="result-card">
+                  <div class="metric-box">
+                    <div>
+                      <div class="metric-label">원본 용량</div>
+                      <div class="metric-val-orig num" id="sc-orig">63.3 MB</div>
+                    </div>
+                    <div>
+                      <span class="saving-pill num" id="sc-saving">-88% 절감</span>
+                    </div>
+                    <div>
+                      <div class="metric-label">최적화 용량</div>
+                      <div class="metric-val-new num" id="sc-comp">7.3 MB</div>
+                    </div>
+                  </div>
+
+                  <div class="ratio-track">
+                    <div class="ratio-head">
+                      <span class="ratio-engine" id="sc-engine">jpegli + 이중 필터 직접 처리</span>
+                      <span class="ratio-target num" id="sc-ratio-label">원본 대비 11.5% 크기</span>
+                    </div>
+                    <div class="bar-rail" aria-hidden="true">
+                      <div class="bar-fill" id="sc-bar"></div>
+                    </div>
+                    <div class="keep-tags" id="sc-tags">
+                      <span class="keep-tag">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
+                        가로줄 없음
+                      </span>
+                      <span class="keep-tag">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
+                        원본 텍스트 유지
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="sim-actions">
+                  <button type="button" class="btn-sim" id="btn-simulate">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" /></svg>
+                    압축 과정 실시간 체험
+                  </button>
+                  <button type="button" class="btn-sim-ghost" id="btn-reset-ready">대기 상태 보기</button>
+                </div>
               </div>
 
-              <div class="metric-box">
-                <div>
-                  <div class="metric-label">원본 용량</div>
-                  <div class="metric-val-orig num" id="sc-orig">63.3 MB</div>
-                </div>
-                <div>
-                  <span class="saving-pill num" id="sc-saving">-88% 절감</span>
-                </div>
-                <div>
-                  <div class="metric-label">최적화 용량</div>
-                  <div class="metric-val-new num" id="sc-comp">7.3 MB</div>
+              <!-- Running Live Compression View -->
+              <div class="sim-panel is-hidden" id="panel-running" aria-hidden="true" inert aria-live="polite">
+                <div class="run-card">
+                  <div class="run-top">
+                    <span class="run-status-wrap">
+                      <span class="run-spinner" aria-hidden="true"></span>
+                      <span id="run-status-label">엔진 분석 중…</span>
+                    </span>
+                    <span class="run-pct num" id="run-pct">0%</span>
+                  </div>
+
+                  <div class="run-live-row">
+                    <span class="run-size-orig num" id="run-size-orig">원본 63.3 MB</span>
+                    <span class="run-size-live num" id="run-size-live">63.3 MB</span>
+                  </div>
+
+                  <div class="run-bar-rail" aria-hidden="true">
+                    <div class="run-bar-fill" id="run-progress-bar"></div>
+                  </div>
+
+                  <ul class="run-steps" id="run-steps"></ul>
                 </div>
               </div>
 
-              <div class="ratio-track">
-                <div class="ratio-head">
-                  <span class="ratio-engine" id="sc-engine">jpegli + 이중 필터 직접 처리</span>
-                  <span class="ratio-target num" id="sc-ratio-label">원본 대비 11.5% 크기</span>
+              <!-- Ready / Queue View -->
+              <div class="sim-panel is-hidden" id="panel-ready" aria-hidden="true" inert>
+                <div class="ready-card">
+                  <div class="ready-icon" aria-hidden="true">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                      <polyline points="14 2 14 8 20 8" />
+                      <line x1="12" y1="18" x2="12" y2="12" />
+                      <line x1="9" y1="15" x2="15" y2="15" />
+                    </svg>
+                  </div>
+                  <div class="ready-queue-pill num" id="ready-file-pill">PDF 1개 대기 · 63.3 MB</div>
+                  <h3 class="ready-title" id="ready-title">지금 바로 용량 최적화를 시작해 보세요</h3>
+                  <p class="ready-meta" id="ready-meta">선택한 기준(9.5 MiB 이하)에 맞춰 화질을 유지하며 자동으로 줄입니다.</p>
+                  <button type="button" class="btn-sim" id="btn-start-compress">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" /></svg>
+                    지금 바로 압축 체험하기
+                  </button>
                 </div>
-                <div class="bar-rail" aria-hidden="true">
-                  <div class="bar-fill" id="sc-bar"></div>
-                </div>
-                <div class="keep-tags" id="sc-tags">
-                  <span class="keep-tag">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                    가로줄 없음
-                  </span>
-                  <span class="keep-tag">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                    원본 텍스트 유지
-                  </span>
-                </div>
-              </div>
-
-              <div class="sim-actions">
-                <button type="button" class="btn-sim" id="btn-simulate">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" /></svg>
-                  압축 과정 실시간 체험
-                </button>
-                <button type="button" class="btn-sim-ghost" id="btn-reset-ready">대기 상태 보기</button>
-              </div>
-            </div>
-
-            <!-- Running Live Compression View -->
-            <div class="sim-panel" id="panel-running" hidden aria-live="polite">
-              <div class="run-card">
-                <div class="run-top">
-                  <span class="run-status-wrap">
-                    <span class="run-spinner" aria-hidden="true"></span>
-                    <span id="run-status-label">엔진 분석 중…</span>
-                  </span>
-                  <span class="run-pct num" id="run-pct">0%</span>
-                </div>
-
-                <div class="run-live-row">
-                  <span class="run-size-orig num" id="run-size-orig">원본 63.3 MB</span>
-                  <span class="run-size-live num" id="run-size-live">63.3 MB</span>
-                </div>
-
-                <div class="run-bar-rail" aria-hidden="true">
-                  <div class="run-bar-fill" id="run-progress-bar"></div>
-                </div>
-
-                <ul class="run-steps" id="run-steps"></ul>
-              </div>
-            </div>
-
-            <!-- Ready / Queue View -->
-            <div class="sim-panel" id="panel-ready" hidden>
-              <div class="ready-card">
-                <div class="ready-icon" aria-hidden="true">
-                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                    <polyline points="14 2 14 8 20 8" />
-                    <line x1="12" y1="18" x2="12" y2="12" />
-                    <line x1="9" y1="15" x2="15" y2="15" />
-                  </svg>
-                </div>
-                <div class="ready-queue-pill num" id="ready-file-pill">PDF 1개 대기 · 63.3 MB</div>
-                <h3 class="ready-title" id="ready-title">지금 바로 용량 최적화를 시작해 보세요</h3>
-                <p class="ready-meta" id="ready-meta">선택한 기준(9.5 MiB 이하)에 맞춰 화질을 유지하며 자동으로 줄입니다.</p>
-                <button type="button" class="btn-sim" id="btn-start-compress">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" /></svg>
-                  지금 바로 압축 체험하기
-                </button>
               </div>
             </div>
 
@@ -2222,12 +2309,19 @@
           }
         }
 
+        function applyPanelActive(panel, active) {
+          if (!panel) return;
+          panel.classList.toggle("is-hidden", !active);
+          panel.setAttribute("aria-hidden", active ? "false" : "true");
+          panel.inert = !active;
+        }
+
         function setSimState(nextState) {
           currentState = nextState;
           if (simEl) simEl.setAttribute("data-state", nextState);
-          if (panelDone) panelDone.hidden = nextState !== "done";
-          if (panelRunning) panelRunning.hidden = nextState !== "running";
-          if (panelReady) panelReady.hidden = nextState !== "ready";
+          applyPanelActive(panelDone, nextState === "done");
+          applyPanelActive(panelRunning, nextState === "running");
+          applyPanelActive(panelReady, nextState === "ready");
         }
 
         function syncHeaderControls() {
@@ -2298,6 +2392,27 @@
           document.getElementById("ready-meta").textContent = modeData.readyMeta;
         }
 
+        function renderRunningShell(item) {
+          var stepsEl = document.getElementById("run-steps");
+          document.getElementById("run-size-orig").textContent = "원본 " + item.orig;
+          document.getElementById("run-size-live").textContent = item.orig;
+          document.getElementById("run-status-label").textContent = item.steps[0];
+          stepsEl.innerHTML = item.steps
+            .map(function (label, idx) {
+              return (
+                '<li class="run-step" data-step-idx="' +
+                idx +
+                '"><span class="run-step-dot" aria-hidden="true"></span><span>' +
+                (idx + 1) +
+                ". " +
+                label +
+                "</span></li>"
+              );
+            })
+            .join("");
+          return stepsEl;
+        }
+
         function runSimulation(durationMs) {
           cancelActiveRun();
           var modeData = SCENARIOS[currentMode];
@@ -2316,25 +2431,9 @@
 
           var pctEl = document.getElementById("run-pct");
           var barEl = document.getElementById("run-progress-bar");
-          var sizeOrigEl = document.getElementById("run-size-orig");
           var sizeLiveEl = document.getElementById("run-size-live");
           var statusLabelEl = document.getElementById("run-status-label");
-          var stepsEl = document.getElementById("run-steps");
-
-          sizeOrigEl.textContent = "원본 " + item.orig;
-          stepsEl.innerHTML = item.steps
-            .map(function (label, idx) {
-              return (
-                '<li class="run-step" data-step-idx="' +
-                idx +
-                '"><span class="run-step-dot" aria-hidden="true"></span><span>' +
-                (idx + 1) +
-                ". " +
-                label +
-                "</span></li>"
-              );
-            })
-            .join("");
+          var stepsEl = renderRunningShell(item);
 
           var stepNodes = Array.prototype.slice.call(stepsEl.querySelectorAll(".run-step"));
           var startTime = null;
@@ -2436,6 +2535,7 @@
         syncHeaderControls();
         renderDoneData();
         renderReadyData();
+        renderRunningShell(SCENARIOS[currentMode].items[currentScenario]);
       })();
 
       (function syncLatestRelease() {
