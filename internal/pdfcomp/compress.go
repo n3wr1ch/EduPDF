@@ -42,12 +42,13 @@ func init() {
 // ProgressFunc reports compression progress (0-100) and a status message.
 type ProgressFunc func(percent int, message string)
 
-// PDFFileInfo describes basic metadata of an input PDF file.
+// PDFFileInfo describes basic metadata of an input PDF or image file.
 type PDFFileInfo struct {
 	Path      string `json:"path"`
 	Name      string `json:"name"`
 	Size      int64  `json:"size"`
 	PageCount int    `json:"pageCount"`
+	Kind      string `json:"kind"`
 }
 
 // CompressResult summarizes the outcome of compression and merging.
@@ -81,7 +82,7 @@ func reportProgress(fn ProgressFunc, percent int, msg string) {
 	}
 }
 
-// InspectFile returns size and page count for a PDF file.
+// InspectFile returns size, page count, and file kind for a PDF or supported image file.
 func InspectFile(path string) (PDFFileInfo, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -89,6 +90,31 @@ func InspectFile(path string) (PDFFileInfo, error) {
 	}
 	if info.IsDir() {
 		return PDFFileInfo{}, fmt.Errorf("폴더는 선택할 수 없습니다: %s", path)
+	}
+
+	if IsSupportedImageExt(path) {
+		f, err := os.Open(path)
+		if err != nil {
+			return PDFFileInfo{}, fmt.Errorf("이미지 열기 실패 (%s): %w", filepath.Base(path), err)
+		}
+		defer f.Close()
+
+		cfg, _, err := image.DecodeConfig(f)
+		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+			return PDFFileInfo{}, fmt.Errorf("유효한 이미지 파일이 아닙니다 (%s)", filepath.Base(path))
+		}
+
+		return PDFFileInfo{
+			Path:      path,
+			Name:      filepath.Base(path),
+			Size:      info.Size(),
+			PageCount: 1,
+			Kind:      "image",
+		}, nil
+	}
+
+	if !strings.EqualFold(filepath.Ext(path), ".pdf") {
+		return PDFFileInfo{}, fmt.Errorf("지원하지 않는 파일 형식입니다 (%s)", filepath.Base(path))
 	}
 
 	pageCount, err := countPagesRelaxed(path)
@@ -101,6 +127,7 @@ func InspectFile(path string) (PDFFileInfo, error) {
 		Name:      filepath.Base(path),
 		Size:      info.Size(),
 		PageCount: pageCount,
+		Kind:      "pdf",
 	}, nil
 }
 
@@ -151,11 +178,19 @@ func CompressAndMerge(inputPaths []string, outputPath string, onProgress Progres
 	defer os.RemoveAll(workDir)
 
 	srcPath := inputPaths[0]
-	if len(inputPaths) > 1 {
-		reportProgress(onProgress, 10, fmt.Sprintf("PDF %d개 파일 병합 중...", len(inputPaths)))
+	singleImageInput := len(inputPaths) == 1 && IsSupportedImageExt(inputPaths[0])
+	if singleImageInput {
+		reportProgress(onProgress, 10, "이미지를 PDF 페이지로 변환 중...")
+		convertedPath := filepath.Join(workDir, "input_image.pdf")
+		if err := ConvertImageToA4PDF(inputPaths[0], convertedPath); err != nil {
+			return nil, err
+		}
+		srcPath = convertedPath
+	} else if len(inputPaths) > 1 {
+		reportProgress(onProgress, 10, fmt.Sprintf("파일 %d개를 하나의 PDF로 병합 중...", len(inputPaths)))
 		mergedPath := filepath.Join(workDir, "merged.pdf")
 		if err := MergeFiles(inputPaths, mergedPath); err != nil {
-			return nil, fmt.Errorf("PDF 병합 실패: %w", err)
+			return nil, fmt.Errorf("파일 병합 실패: %w", err)
 		}
 		srcPath = mergedPath
 	}
@@ -256,12 +291,12 @@ func CompressAndMerge(inputPaths []string, outputPath string, onProgress Progres
 		}
 	}
 
-	// Never produce a larger file than the merged/original input.
-	if len(inputPaths) == 1 && bestSize >= originalSize {
+	// Never produce a larger file than the merged/original PDF source.
+	if len(inputPaths) == 1 && !singleImageInput && bestSize >= originalSize {
 		bestPath = srcPath
 		bestSize = originalSize
 		bestPageCount = 0
-	} else if len(inputPaths) > 1 && srcStat.Size() < bestSize {
+	} else if (len(inputPaths) > 1 || singleImageInput) && srcStat.Size() < bestSize {
 		bestPath = srcPath
 		bestSize = srcStat.Size()
 		bestPageCount = 0
@@ -301,17 +336,46 @@ func CompressAndMerge(inputPaths []string, outputPath string, onProgress Progres
 	}, nil
 }
 
-// MergeFiles merges multiple PDFs into outPath using relaxed validation.
+// MergeFiles converts any images to A4 PDFs and merges multiple inputs into outPath in exact order.
 func MergeFiles(inputPaths []string, outPath string) error {
 	if len(inputPaths) == 0 {
 		return fmt.Errorf("병합할 파일이 없습니다")
 	}
-	if len(inputPaths) == 1 {
+
+	hasImage := false
+	for _, p := range inputPaths {
+		if IsSupportedImageExt(p) {
+			hasImage = true
+			break
+		}
+	}
+
+	if !hasImage && len(inputPaths) == 1 {
 		return copyFileAtomic(inputPaths[0], outPath)
 	}
+
+	resolvedPaths := inputPaths
+	if hasImage {
+		workDir, err := os.MkdirTemp("", "edupdf-imgprep-*")
+		if err != nil {
+			return fmt.Errorf("임시 작업 폴더 생성 실패: %w", err)
+		}
+		defer os.RemoveAll(workDir)
+
+		prepared, err := PrepareInputPDFs(inputPaths, workDir)
+		if err != nil {
+			return err
+		}
+		resolvedPaths = prepared
+	}
+
+	if len(resolvedPaths) == 1 {
+		return copyFileAtomic(resolvedPaths[0], outPath)
+	}
+
 	conf := newRelaxedConfig()
 	conf.Cmd = model.MERGECREATE
-	return api.MergeCreateFile(context.Background(), inputPaths, outPath, false, conf)
+	return api.MergeCreateFile(context.Background(), resolvedPaths, outPath, false, conf)
 }
 
 type imageDecodeMode uint8

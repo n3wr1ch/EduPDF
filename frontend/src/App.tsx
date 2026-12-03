@@ -19,6 +19,7 @@ import {
   Globe,
   ShieldCheck,
   ArrowUpCircle,
+  Image as ImageIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
@@ -65,6 +66,7 @@ interface PDFFileItem {
   name: string;
   size: number;
   pageCount: number;
+  kind: "pdf" | "image";
 }
 
 interface ProgressState {
@@ -103,10 +105,17 @@ export default function App() {
   const [isUpdateBannerDismissed, setIsUpdateBannerDismissed] = useState(false);
 
   const dragCounterRef = useRef(0);
+  const lastResultRef = useRef<pdfcomp.CompressResult | null>(null);
+
+  useEffect(() => {
+    lastResultRef.current = lastResult;
+  }, [lastResult]);
 
   const appendInfos = (infos: pdfcomp.PDFFileInfo[]) => {
+    const startFresh = lastResultRef.current !== null;
     setFiles((prev) => {
-      const existingPaths = new Set(prev.map((f) => f.path));
+      const base = startFresh ? [] : prev;
+      const existingPaths = new Set(base.map((f) => f.path));
       const additions: PDFFileItem[] = [];
       for (const info of infos) {
         if (!existingPaths.has(info.path)) {
@@ -117,10 +126,11 @@ export default function App() {
             name: info.name,
             size: info.size,
             pageCount: info.pageCount,
+            kind: info.kind === "image" ? "image" : "pdf",
           });
         }
       }
-      return [...prev, ...additions];
+      return [...base, ...additions];
     });
     setErrorMsg(null);
     setLastResult(null);
@@ -278,7 +288,7 @@ export default function App() {
     try {
       const baseName =
         files.length === 1
-          ? files[0].name.replace(/\.pdf$/i, "") + "_에듀PDF.pdf"
+          ? files[0].name.replace(/\.[^.]+$/, "") + "_에듀PDF.pdf"
           : "에듀PDF_병합최적화.pdf";
 
       const savePath = await SelectSavePath(baseName);
@@ -387,9 +397,9 @@ export default function App() {
             <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center shadow-lg shadow-indigo-500/30 mb-4">
               <FileUp className="w-8 h-8" />
             </div>
-            <p className="text-lg font-bold text-slate-900">여기에 놓아서 PDF 추가</p>
+            <p className="text-lg font-bold text-slate-900">여기에 놓아서 PDF · 이미지 추가</p>
             <p className="text-xs text-slate-500 mt-1">
-              여러 PDF를 함께 놓으면 순서대로 자동 병합됩니다
+              PDF와 이미지(JPG·PNG·WebP 등)를 함께 놓으면 순서대로 자동 병합됩니다
             </p>
           </div>
         </div>
@@ -499,7 +509,7 @@ export default function App() {
             </div>
           ) : lastResult ? (
             /* STATE 2: Result Complete */
-            <div className="py-4 flex flex-col">
+            <div className="py-2 flex flex-col">
               <div className="flex items-center justify-between mb-5">
                 <div className="flex items-center gap-2.5">
                   <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-600 flex items-center justify-center">
@@ -564,7 +574,7 @@ export default function App() {
                 <span className="truncate">저장 위치: {lastResult.outputPath}</span>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex items-center gap-2.5">
                 <Button
                   className="flex-1 h-11 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white shadow-lg shadow-indigo-500/25 gap-2 font-semibold"
                   onClick={() => OpenOutputFolder(lastResult.outputPath)}
@@ -585,15 +595,18 @@ export default function App() {
                   )}
                   품질 비교 보기
                 </Button>
-                <Button
-                  variant="ghost"
-                  className="h-11 px-3.5 rounded-xl text-slate-500 hover:text-slate-800 gap-1.5"
-                  onClick={clearFiles}
-                >
-                  <RotateCcw className="w-4 h-4" />
-                  새 작업
-                </Button>
               </div>
+              <Button
+                variant="outline"
+                className="mt-2.5 w-full h-11 rounded-xl bg-indigo-50/90 hover:bg-indigo-100 border-indigo-200 text-indigo-700 hover:text-indigo-800 gap-2 font-semibold shadow-xs"
+                onClick={clearFiles}
+              >
+                <RotateCcw className="w-4 h-4" />
+                다른 파일 변환하기 (새 작업)
+              </Button>
+              <p className="mt-2 text-center text-[11px] text-slate-400">
+                또는 새 PDF·이미지를 창 아무 곳에나 바로 끌어다 놓으세요
+              </p>
             </div>
           ) : files.length === 0 ? (
             /* STATE 3: Empty Dropzone */
@@ -606,10 +619,10 @@ export default function App() {
               </div>
 
               <h2 className="text-lg font-bold text-slate-900 mb-1.5">
-                PDF 파일을 끌어다 놓거나 선택하세요
+                PDF 또는 이미지를 끌어다 놓거나 선택하세요
               </h2>
               <p className="text-xs text-slate-500 max-w-md leading-relaxed mb-6">
-                여러 개의 PDF를 넣으면 순서대로 하나의 문서로 합친 뒤,
+                여러 PDF와 이미지(JPG·PNG·WebP·BMP·TIFF)를 순서대로 하나의 PDF로 합친 뒤,
                 <br />
                 사진 가로줄이나 깨짐 없이 에듀파인 업로드 기준(10MB 이하)으로 맞춰드립니다.
               </p>
@@ -619,11 +632,11 @@ export default function App() {
                 className="h-11 px-6 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white shadow-lg shadow-indigo-500/25 font-semibold gap-2 pointer-events-none"
               >
                 <Plus className="w-4 h-4" />
-                PDF 파일 선택하기
+                PDF · 이미지 선택하기
               </Button>
 
               <div className="flex flex-wrap items-center justify-center gap-2 mt-6">
-                {["10MB 이하 자동 맞춤", "사진 화질 최대 보존", "다중 PDF 자동 병합"].map(
+                {["10MB 이하 자동 맞춤", "사진 화질 최대 보존", "PDF · 이미지 혼합 병합"].map(
                   (label) => (
                     <span
                       key={label}
@@ -646,7 +659,7 @@ export default function App() {
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200/70 transition"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  PDF 추가 (또는 창 아무 곳에나 드래그)
+                  파일 추가 (PDF · 이미지 드래그 가능)
                 </button>
                 <button
                   type="button"
@@ -667,15 +680,28 @@ export default function App() {
                       <span className="w-6 h-6 rounded-lg bg-slate-200/80 text-slate-700 text-xs font-bold flex items-center justify-center shrink-0 tabular-nums">
                         {idx + 1}
                       </span>
-                      <div className="p-2 rounded-lg bg-indigo-50 text-indigo-600 shrink-0">
-                        <FileText className="w-4 h-4" />
+                      <div
+                        className={`p-2 rounded-lg shrink-0 ${
+                          fileObj.kind === "image"
+                            ? "bg-violet-50 text-violet-600"
+                            : "bg-indigo-50 text-indigo-600"
+                        }`}
+                      >
+                        {fileObj.kind === "image" ? (
+                          <ImageIcon className="w-4 h-4" />
+                        ) : (
+                          <FileText className="w-4 h-4" />
+                        )}
                       </div>
                       <div className="min-w-0">
                         <p className="text-sm font-semibold text-slate-800 truncate">
                           {fileObj.name}
                         </p>
                         <p className="text-xs text-slate-500 tabular-nums">
-                          {formatSize(fileObj.size)} · {fileObj.pageCount}페이지
+                          {formatSize(fileObj.size)} ·{" "}
+                          {fileObj.kind === "image"
+                            ? "이미지 (A4 1페이지)"
+                            : `${fileObj.pageCount}페이지`}
                         </p>
                       </div>
                     </div>

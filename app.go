@@ -137,7 +137,7 @@ func (a *App) assetHandler() http.Handler {
 	})
 }
 
-// InspectFiles filters dropped/selected paths for valid PDFs and returns their metadata.
+// InspectFiles filters dropped/selected paths for valid PDFs or supported images and returns their metadata.
 func (a *App) InspectFiles(paths []string) ([]pdfcomp.PDFFileInfo, error) {
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("추가할 파일이 없습니다")
@@ -146,7 +146,7 @@ func (a *App) InspectFiles(paths []string) ([]pdfcomp.PDFFileInfo, error) {
 	infos := make([]pdfcomp.PDFFileInfo, 0, len(paths))
 	var skipped int
 	for _, p := range paths {
-		if !strings.EqualFold(filepath.Ext(p), ".pdf") {
+		if !pdfcomp.IsSupportedInputFile(p) {
 			skipped++
 			continue
 		}
@@ -159,19 +159,27 @@ func (a *App) InspectFiles(paths []string) ([]pdfcomp.PDFFileInfo, error) {
 	}
 
 	if len(infos) == 0 && skipped > 0 {
-		return nil, fmt.Errorf("유효한 PDF(.pdf) 파일만 추가할 수 있습니다")
+		return nil, fmt.Errorf("유효한 PDF 또는 이미지(JPG·PNG·WebP·BMP·TIFF) 파일만 추가할 수 있습니다")
 	}
 	return infos, nil
 }
 
-// SelectPDFFiles opens a native multi-file dialog for selecting PDF files.
+// SelectPDFFiles opens a native multi-file dialog for selecting PDF or image files.
 func (a *App) SelectPDFFiles() ([]pdfcomp.PDFFileInfo, error) {
 	paths, err := runtime.OpenMultipleFilesDialog(a.ctx, runtime.OpenDialogOptions{
-		Title: "PDF 파일 선택 (여러 개 선택 가능)",
+		Title: "PDF 또는 이미지 파일 선택 (여러 개 선택 가능)",
 		Filters: []runtime.FileFilter{
+			{
+				DisplayName: "지원 파일 (PDF, 이미지)",
+				Pattern:     "*.pdf;*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.tif;*.tiff;*.gif",
+			},
 			{
 				DisplayName: "PDF 파일 (*.pdf)",
 				Pattern:     "*.pdf",
+			},
+			{
+				DisplayName: "이미지 파일 (*.jpg, *.png, *.webp, *.bmp, *.tif)",
+				Pattern:     "*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.tif;*.tiff;*.gif",
 			},
 		},
 	})
@@ -230,7 +238,7 @@ func (a *App) resolveOriginalPreviewPath(inputPaths []string) (string, int64, er
 		origSize += st.Size()
 	}
 
-	if len(inputPaths) == 1 {
+	if len(inputPaths) == 1 && !pdfcomp.IsSupportedImageExt(inputPaths[0]) {
 		return inputPaths[0], origSize, nil
 	}
 
@@ -324,7 +332,7 @@ func (a *App) PrepareMergedForRaster(inputPaths []string) (string, error) {
 	if len(inputPaths) == 0 {
 		return "", fmt.Errorf("변환할 PDF 파일이 없습니다")
 	}
-	if len(inputPaths) == 1 {
+	if len(inputPaths) == 1 && !pdfcomp.IsSupportedImageExt(inputPaths[0]) {
 		return a.registerPDFToken(inputPaths[0]), nil
 	}
 	dir, err := a.newTempDir("edupdf-raster-src-*")

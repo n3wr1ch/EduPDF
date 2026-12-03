@@ -66,6 +66,7 @@ export namespace pdfcomp {
 	    name: string;
 	    size: number;
 	    pageCount: number;
+	    kind: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new PDFFileInfo(source);
@@ -77,6 +78,7 @@ export namespace pdfcomp {
 	        this.name = source["name"];
 	        this.size = source["size"];
 	        this.pageCount = source["pageCount"];
+	        this.kind = source["kind"];
 	    }
 	}
 
