@@ -25,6 +25,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve release version and sync wails.json
         run: |
@@ -98,6 +100,56 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $notes = ""
+          if (Test-Path "CHANGELOG.md") {
+            $lines = Get-Content "CHANGELOG.md" -Encoding UTF8
+            $collecting = $false
+            $buf = New-Object System.Collections.Generic.List[string]
+            $escapedVer = [regex]::Escape($env:APP_VERSION)
+            $startPattern = "^##\s+v?$escapedVer(\s|$)"
+            foreach ($line in $lines) {
+              if ($line -match '^##\s+') {
+                if ($collecting) { break }
+                if ($line -match $startPattern) {
+                  $collecting = $true
+                  continue
+                }
+              } elseif ($collecting) {
+                $buf.Add($line)
+              }
+            }
+            $notes = ($buf -join "`n").Trim()
+          }
+
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            $ErrorActionPreference = "Continue"
+            $prevTag = (& git describe --tags --abbrev=0 --exclude "$env:RELEASE_TAG" HEAD 2>$null)
+            $hasPrev = ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($prevTag))
+            $ErrorActionPreference = "Stop"
+
+            if ($hasPrev) {
+              $subjects = & git log "$prevTag..HEAD" --no-merges --pretty=format:"%s"
+            } else {
+              $subjects = & git log -n 10 --no-merges --pretty=format:"%s"
+            }
+
+            $bullets = @()
+            foreach ($s in $subjects) {
+              $clean = ($s -replace '^(feat|fix|perf|docs|ci|refactor|chore|style|test)(\([^)]+\))?:\s*', '').Trim()
+              if (-not [string]::IsNullOrWhiteSpace($clean)) {
+                $bullets += "- $clean"
+              }
+            }
+            if ($bullets.Count -gt 0) {
+              $notes = $bullets -join "`n"
+            } else {
+              $notes = "- 안정화 및 기능 개선 업데이트"
+            }
+          }
+
+          $notesPath = Join-Path $env:RUNNER_TEMP "release_notes.md"
+          [System.IO.File]::WriteAllText($notesPath, $notes + "`n", [System.Text.UTF8Encoding]::new($false))
+
           $ErrorActionPreference = "Continue"
           gh release view "$env:RELEASE_TAG" *> $null
           $exists = ($LASTEXITCODE -eq 0)
@@ -105,11 +157,13 @@ jobs:
 
           if ($exists) {
             gh release upload "$env:RELEASE_TAG" "build\bin\EduPDF-windows-x64.zip" --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit "$env:RELEASE_TAG" --notes-file "$notesPath"
           } else {
             gh release create "$env:RELEASE_TAG" "build\bin\EduPDF-windows-x64.zip" `
               --target "${{ github.sha }}" `
               --title "에듀PDF $env:RELEASE_TAG" `
-              --generate-notes `
+              --notes-file "$notesPath" `
               --latest
           }
           if ($LASTEXITCODE -ne 0) {
