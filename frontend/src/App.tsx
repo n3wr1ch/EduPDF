@@ -39,14 +39,16 @@ import {
 import { rasterizePdfToJpegs } from "@/lib/rasterFallback";
 
 import {
-  SelectPDFFiles,
+  SelectPDFFilesWithWarnings,
   SelectSavePath,
-  InspectFiles,
+  InspectFilesWithWarnings,
   CompressAndMerge,
   CreatePreview,
   CreatePreviewFromSaved,
   PrepareMergedForRaster,
   SaveRasterizedPDF,
+  DiscardGoCandidate,
+  CleanupPreview,
   OpenOutputFolder,
   GetAppVersion,
   CheckForUpdate,
@@ -67,6 +69,46 @@ interface PDFFileItem {
   size: number;
   pageCount: number;
   kind: "pdf" | "image";
+}
+
+interface PendingInspection {
+  epoch: number;
+  done: boolean;
+  result?: main.FileInspection | null;
+  error?: string;
+}
+
+interface InspectionWarning {
+  key: string;
+  path?: string;
+  message: string;
+}
+
+function formatInspectionWarnings(warnings: InspectionWarning[]): string {
+  if (warnings.length === 0) return "";
+  const groups = new Map<string, { count: number; suffixCounts: Map<string, number> }>();
+  const entries = warnings.map(({ message, path }) => {
+    const group = groups.get(message) ?? { count: 0, suffixCounts: new Map<string, number>() };
+    groups.set(message, group);
+    group.count++;
+    const parts = path?.split(/[\\/]/) ?? [];
+    const suffixes: string[] = [];
+    for (let i = parts.length - 2; i >= 0; i--) {
+      const suffix = parts.slice(i).join("/");
+      suffixes.push(suffix);
+      group.suffixCounts.set(suffix, (group.suffixCounts.get(suffix) ?? 0) + 1);
+    }
+    return { message, path, basename: parts[parts.length - 1], group, suffixes };
+  });
+  const lines = entries.map(({ message, path, basename, group, suffixes }) => {
+    if (group.count === 1 || !path) return message;
+    const label = suffixes.find(suffix => group.suffixCounts.get(suffix) === 1) ?? path;
+    const filename = `(${basename})`;
+    return message.endsWith(filename)
+      ? `${message.slice(0, -filename.length)}(${label})`
+      : `${message} (${label})`;
+  });
+  return [`파일 ${warnings.length}개를 제외했습니다.`, ...lines].join("\n");
 }
 
 interface ProgressState {
@@ -98,10 +140,10 @@ const TARGET_PRESETS: Record<TargetMode, TargetPreset> = {
     label: "일반 첨부",
     badgeLabel: "10MB 미만",
     toggleLabel: "일반 · 10MB",
-    stripDesc: "일반 에듀파인 첨부 기준 (9.5MB 이하 안전 맞춤)",
+    stripDesc: "일반 에듀파인 첨부 기준 (9.5MiB 이하 안전 맞춤)",
     limitLabel: "10MB",
-    safeLabel: "9.5MB",
-    limitBytes: 10 * 1024 * 1024,
+    safeLabel: "9.5MiB",
+    limitBytes: 10_000_000,
     safeBytes: 9_961_472,
     rasterTargetBytes: 9_200_000,
     saveButtonLabel: "에듀파인용(10MB 미만) 압축 저장",
@@ -113,10 +155,10 @@ const TARGET_PRESETS: Record<TargetMode, TargetPreset> = {
     label: "품의용",
     badgeLabel: "5MB 미만",
     toggleLabel: "품의 · 5MB",
-    stripDesc: "품의 첨부 기준 (4.75MB 이하 안전 맞춤)",
+    stripDesc: "품의 첨부 기준 (4.75MiB 이하 안전 맞춤)",
     limitLabel: "5MB",
-    safeLabel: "4.75MB",
-    limitBytes: 5 * 1024 * 1024,
+    safeLabel: "4.75MiB",
+    limitBytes: 5_000_000,
     safeBytes: 4_980_736,
     rasterTargetBytes: 4_450_000,
     saveButtonLabel: "품의용(5MB 미만) 압축 저장",
@@ -135,6 +177,7 @@ export default function App() {
   const [progress, setProgress] = useState<ProgressState>({ percent: 0, message: "" });
   const [lastResult, setLastResult] = useState<pdfcomp.CompressResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [inspectWarnings, setInspectWarnings] = useState<InspectionWarning[]>([]);
 
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
@@ -155,6 +198,14 @@ export default function App() {
   const [isUpdateDialogOpen, setIsUpdateDialogOpen] = useState(false);
   const [isUpdateBannerDismissed, setIsUpdateBannerDismissed] = useState(false);
 
+  const [lastResultInputPaths, setLastResultInputPaths] = useState<string[]>([]);
+  const isCompressingRef = useRef(false);
+  const saveDialogOpenRef = useRef(false);
+  const pendingInspectionsRef = useRef<PendingInspection[]>([]);
+  const inputEpochRef = useRef(0);
+  const previewReqIdRef = useRef(0);
+  const previewBusyRef = useRef(false);
+  const previewVisibleRef = useRef(false);
   const dragCounterRef = useRef(0);
   const lastResultRef = useRef<pdfcomp.CompressResult | null>(null);
 
@@ -162,17 +213,42 @@ export default function App() {
   const resultPreset = TARGET_PRESETS[lastResultMode];
   const previewPreset = TARGET_PRESETS[previewMode];
 
-  useEffect(() => {
-    lastResultRef.current = lastResult;
-  }, [lastResult]);
+  const invalidatePreview = () => {
+    previewReqIdRef.current++;
+    if (!previewVisibleRef.current) return;
+    previewVisibleRef.current = false;
+    setIsPreviewOpen(false);
+    setPreviewData(null);
+    previewBusyRef.current = true;
+    setIsPreviewLoading(true);
+    void CleanupPreview().catch((err) => setErrorMsg(String(err))).finally(() => {
+      previewBusyRef.current = false;
+      setIsPreviewLoading(false);
+    });
+  };
 
-  const appendInfos = (infos: pdfcomp.PDFFileInfo[]) => {
-    const startFresh = lastResultRef.current !== null;
+  const appendInspection = (inspection: main.FileInspection) => {
+    const startFresh = inspection.files.length > 0 && lastResultRef.current !== null;
+    const succeededPaths = new Set(inspection.files.map(f => f.path));
+    const warnings = inspection.excluded?.length
+      ? inspection.excluded.map(({ path, message }) => ({ key: path, path, message }))
+      : inspection.warnings.map(message => ({ key: message, message }));
+    if (startFresh || warnings.length || succeededPaths.size > 0) {
+      setInspectWarnings(prev => {
+        const byKey = new Map((startFresh ? [] : prev).map(warning => [warning.key, warning]));
+        for (const path of succeededPaths) byKey.delete(path);
+        for (const warning of warnings) byKey.set(warning.key, warning);
+        return [...byKey.values()];
+      });
+    }
+    if (!inspection.files.length) return;
+    invalidatePreview();
+    lastResultRef.current = null;
     setFiles((prev) => {
       const base = startFresh ? [] : prev;
       const existingPaths = new Set(base.map((f) => f.path));
       const additions: PDFFileItem[] = [];
-      for (const info of infos) {
+      for (const info of inspection.files) {
         if (!existingPaths.has(info.path)) {
           existingPaths.add(info.path);
           additions.push({
@@ -187,24 +263,53 @@ export default function App() {
       }
       return [...base, ...additions];
     });
-    setErrorMsg(null);
     setLastResult(null);
+  };
+
+  const flushPendingInspections = () => {
+    if (saveDialogOpenRef.current || isCompressingRef.current) return;
+    const queue = pendingInspectionsRef.current;
+    const ready: PendingInspection[] = [];
+    while (queue[0]?.done) {
+      const slot = queue.shift()!;
+      if (slot.epoch === inputEpochRef.current) ready.push(slot);
+    }
+    if (ready.length === 0) return;
+    const flushErrors = [...new Set(ready.flatMap(slot => slot.error ? [slot.error] : []))];
+    for (const slot of ready) {
+      if (slot.result) appendInspection(slot.result);
+    }
+    if (ready.some(slot => Boolean(slot.error || slot.result))) {
+      setErrorMsg(flushErrors.length > 0 ? flushErrors.join("\n") : null);
+    }
+  };
+
+  const runInspection = async (inspect: () => Promise<main.FileInspection | null>, errorPrefix = "") => {
+    if (saveDialogOpenRef.current || isCompressingRef.current) return;
+    const slot: PendingInspection = { epoch: inputEpochRef.current, done: false };
+    pendingInspectionsRef.current.push(slot);
+    try {
+      slot.result = await inspect();
+    } catch (err) {
+      slot.error = errorPrefix + String(err);
+    } finally {
+      slot.done = true;
+      flushPendingInspections();
+    }
+  };
+
+  const invalidatePendingInspections = () => {
+    inputEpochRef.current++;
+    pendingInspectionsRef.current = [];
   };
 
   useEffect(() => {
     // Register Wails native Windows WebView2 file drop across the entire window.
-    OnFileDrop(async (_x, _y, paths) => {
+    OnFileDrop((_x, _y, paths) => {
       dragCounterRef.current = 0;
       setIsDragging(false);
       if (!Array.isArray(paths) || paths.length === 0) return;
-      try {
-        const infos = await InspectFiles(paths);
-        if (Array.isArray(infos) && infos.length > 0) {
-          appendInfos(infos);
-        }
-      } catch (err) {
-        setErrorMsg(String(err));
-      }
+      return runInspection(() => InspectFilesWithWarnings(paths));
     }, false);
 
     const offProg = EventsOn("compress-progress", (ev: ProgressState) => {
@@ -289,29 +394,27 @@ export default function App() {
     [files],
   );
 
-  const handleSelectFiles = async () => {
-    try {
-      const selected = await SelectPDFFiles();
-      if (Array.isArray(selected) && selected.length > 0) {
-        appendInfos(selected);
-      }
-    } catch (err) {
-      setErrorMsg(`파일을 불러오지 못했습니다: ${String(err)}`);
-    }
-  };
+  const handleSelectFiles = () => runInspection(SelectPDFFilesWithWarnings, "파일을 불러오지 못했습니다: ");
 
   const removeFile = (id: string) => {
+    invalidatePreview();
     setFiles((prev) => prev.filter((f) => f.id !== id));
     setLastResult(null);
   };
 
   const clearFiles = () => {
+    invalidatePreview();
+    invalidatePendingInspections();
+    lastResultRef.current = null;
+    setLastResultInputPaths([]);
     setFiles([]);
     setLastResult(null);
     setErrorMsg(null);
+    setInspectWarnings([]);
   };
 
   const moveFile = (index: number, delta: -1 | 1) => {
+    invalidatePreview();
     setFiles((prev) => {
       const target = index + delta;
       if (target < 0 || target >= prev.length) return prev;
@@ -325,7 +428,7 @@ export default function App() {
 
   const formatSize = (bytes: number) => {
     if (bytes <= 0) return "0 B";
-    const k = 1024;
+    const k = 1000;
     const sizes = ["B", "KB", "MB", "GB"];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
@@ -337,9 +440,13 @@ export default function App() {
   };
 
   const startCompression = async () => {
-    if (files.length === 0) return;
+    if (!files.length || saveDialogOpenRef.current || isCompressingRef.current || previewBusyRef.current || previewVisibleRef.current) return;
+    saveDialogOpenRef.current = true;
+    setIsCompressing(true);
+    setProgress({ percent: 0, message: "저장 위치 선택 중..." });
     setErrorMsg(null);
     const preset = activePreset;
+    const inputPaths = files.map((f) => f.path);
 
     try {
       const baseName =
@@ -347,66 +454,81 @@ export default function App() {
           ? files[0].name.replace(/\.[^.]+$/, "") + preset.fileSuffix
           : preset.mergedDefaultName;
 
-      const savePath = await SelectSavePath(baseName);
+      let savePath = "";
+      try {
+        savePath = await SelectSavePath(baseName);
+      } finally {
+        saveDialogOpenRef.current = false;
+        if (!savePath) flushPendingInspections();
+      }
       if (!savePath) return;
-
-      setIsCompressing(true);
+      invalidatePendingInspections();
+      isCompressingRef.current = true;
       setLastResult(null);
       setProgress({
         percent: 5,
         message: `${preset.label}(${preset.badgeLabel}) 최적화 준비 중...`,
       });
 
-      const inputPaths = files.map((f) => f.path);
       let result = await CompressAndMerge(inputPaths, savePath, preset.safeBytes);
 
       if (result.needsRasterFallback) {
         setProgress({
           percent: 12,
-          message: `${preset.limitLabel} 미만 보장을 위해 고강도 정밀 변환으로 전환 중...`,
+          message: `${preset.limitLabel} 목표에 맞춰 고강도 정밀 변환 중...`,
         });
-        const srcUrl = await PrepareMergedForRaster(inputPaths);
-        const jpegPages = await rasterizePdfToJpegs(
-          srcUrl,
-          preset.rasterTargetBytes,
-          (percent, message) => setProgress({ percent, message }),
-          preset.limitLabel,
-        );
-        result = await SaveRasterizedPDF(jpegPages, savePath, totalOriginalSize, preset.safeBytes);
+        try {
+          const srcUrl = await PrepareMergedForRaster(inputPaths);
+          const raster = await rasterizePdfToJpegs(
+            srcUrl,
+            preset.rasterTargetBytes,
+            (percent, message) => setProgress({ percent, message }),
+            preset.limitLabel,
+          );
+          result = await SaveRasterizedPDF(
+            raster.pages, raster.pageDims, savePath, result.originalSize, preset.safeBytes,
+          );
+        } catch (err) {
+          await DiscardGoCandidate(savePath);
+          throw err;
+        }
       }
 
+      lastResultRef.current = result;
+      setInspectWarnings([]);
+      setLastResultInputPaths(inputPaths);
       setLastResultMode(preset.mode);
       setLastResult(result);
     } catch (err) {
       setErrorMsg(`변환 중 오류가 발생했습니다: ${String(err)}`);
     } finally {
+      isCompressingRef.current = false;
       setIsCompressing(false);
     }
   };
 
   const handlePreview = async () => {
-    if (files.length === 0) return;
+    if (!files.length || saveDialogOpenRef.current || isCompressingRef.current || previewBusyRef.current || previewVisibleRef.current) return;
+    const request = ++previewReqIdRef.current;
+    previewBusyRef.current = true;
+    setIsPreviewLoading(true);
     setErrorMsg(null);
     try {
-      setIsPreviewLoading(true);
-      const inputPaths = files.map((f) => f.path);
-      let resp: main.PreviewResponse;
-      if (lastResult) {
-        resp = await CreatePreviewFromSaved(
-          inputPaths,
-          lastResult.outputPath,
-          resultPreset.safeBytes,
-        );
-        setPreviewMode(lastResultMode);
-      } else {
-        resp = await CreatePreview(inputPaths, activePreset.safeBytes);
-        setPreviewMode(targetMode);
+      const resp = lastResult
+        ? await CreatePreviewFromSaved(lastResultInputPaths, lastResult.outputPath, resultPreset.safeBytes)
+        : await CreatePreview(files.map((f) => f.path), activePreset.safeBytes);
+      if (request !== previewReqIdRef.current) {
+        await CleanupPreview();
+        return;
       }
+      setPreviewMode(lastResult ? lastResultMode : targetMode);
       setPreviewData(resp);
+      previewVisibleRef.current = true;
       setIsPreviewOpen(true);
     } catch (err) {
-      setErrorMsg(`미리보기 생성 중 오류: ${String(err)}`);
+      if (request === previewReqIdRef.current) setErrorMsg(`미리보기 생성 중 오류: ${String(err)}`);
     } finally {
+      previewBusyRef.current = false;
       setIsPreviewLoading(false);
     }
   };
@@ -456,8 +578,11 @@ export default function App() {
     }
   };
 
+  const isPassed = lastResult !== null && lastResult.compressedSize <= resultPreset.safeBytes && !lastResult.needsRasterFallback;
   const isOverSafeTarget = totalOriginalSize > activePreset.safeBytes;
   const isOverHardLimit = totalOriginalSize >= activePreset.limitBytes;
+  const warningMessage = useMemo(() => formatInspectionWarnings(inspectWarnings), [inspectWarnings]);
+  const alertMessage = [errorMsg, warningMessage].filter(Boolean).join("\n");
 
   return (
     <div className="relative h-screen w-full overflow-hidden flex flex-col justify-between px-6 py-5">
@@ -541,14 +666,17 @@ export default function App() {
 
       {/* Main Content Studio */}
       <main className="w-full max-w-[720px] mx-auto flex-1 min-h-0 flex flex-col justify-center py-4">
-        {errorMsg && (
+        {alertMessage && (
           <div className="mb-3 px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 flex items-center justify-between text-xs shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <AlertCircle className="w-4 h-4 shrink-0" />
-              <span className="truncate">{errorMsg}</span>
+              <span role="alert" className="max-h-24 overflow-y-auto whitespace-pre-line break-words">{alertMessage}</span>
             </div>
             <button
-              onClick={() => setErrorMsg(null)}
+              onClick={() => {
+                setErrorMsg(null);
+                setInspectWarnings([]);
+              }}
               className="p-1 hover:bg-red-100 rounded-md shrink-0 ml-2"
             >
               <X className="w-3.5 h-3.5" />
@@ -584,12 +712,12 @@ export default function App() {
             <div className="py-2 flex flex-col">
               <div className="flex items-center justify-between mb-5">
                 <div className="flex items-center gap-2.5">
-                  <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-600 flex items-center justify-center">
-                    <CheckCircle2 className="w-6 h-6" />
+                  <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${isPassed ? "bg-emerald-100 text-emerald-600" : "bg-amber-100 text-amber-700"}`}>
+                    {isPassed ? <CheckCircle2 className="w-6 h-6" /> : <AlertCircle className="w-6 h-6" />}
                   </div>
                   <div>
                     <h2 className="text-lg font-bold text-slate-900">
-                      {resultPreset.label} 업로드 준비 완료
+                      {isPassed ? `${resultPreset.label} 업로드 준비 완료` : "목표 용량 초과 (파일 분할 필요)"}
                     </h2>
                     <p className="text-xs text-slate-500">
                       총 {lastResult.pageCount}페이지 ·{" "}
@@ -601,14 +729,14 @@ export default function App() {
                 </div>
                 <span
                   className={`px-3 py-1 rounded-full text-xs font-bold ${
-                    lastResult.compressedSize < resultPreset.limitBytes
+                    isPassed
                       ? "bg-emerald-100 text-emerald-700"
                       : "bg-amber-100 text-amber-700"
                   }`}
                 >
-                  {lastResult.compressedSize < resultPreset.limitBytes
+                  {isPassed
                     ? `${resultPreset.limitLabel} 미만 통과`
-                    : `${resultPreset.limitLabel} 이상`}
+                    : "안전 목표 초과"}
                 </span>
               </div>
 
@@ -649,7 +777,7 @@ export default function App() {
               <div className="flex items-center gap-2.5">
                 <Button
                   className="flex-1 h-11 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white shadow-lg shadow-indigo-500/25 gap-2 font-semibold"
-                  onClick={() => OpenOutputFolder(lastResult.outputPath)}
+                  onClick={() => OpenOutputFolder(lastResult.outputPath).catch((err) => setErrorMsg(`폴더를 열지 못했습니다: ${String(err)}`))}
                 >
                   <FolderOpen className="w-4 h-4" />
                   폴더에서 파일 보기
@@ -657,7 +785,7 @@ export default function App() {
                 <Button
                   variant="outline"
                   className="h-11 px-4 rounded-xl border-slate-200 hover:bg-slate-50 text-slate-700 gap-1.5 font-medium"
-                  disabled={isPreviewLoading}
+                  disabled={isPreviewLoading || isCompressing}
                   onClick={handlePreview}
                 >
                   {isPreviewLoading ? (
@@ -712,7 +840,11 @@ export default function App() {
                         type="button"
                         role="radio"
                         aria-checked={selected}
-                        onClick={() => setTargetMode(mode)}
+                        onClick={() => {
+                          if (selected) return;
+                          invalidatePreview();
+                          setTargetMode(mode);
+                        }}
                         className={`relative z-10 px-3 py-1.5 rounded-md text-xs font-semibold tabular-nums whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none ${
                           selected ? activeColor : "text-slate-500 hover:text-slate-900"
                         }`}
@@ -738,7 +870,7 @@ export default function App() {
                 PDF 또는 이미지를 끌어다 놓거나 선택하세요
               </h2>
               <p className="text-xs text-slate-500 max-w-md leading-relaxed mb-5">
-                여러 PDF와 이미지(JPG·PNG·WebP·BMP·TIFF)를 순서대로 하나의 PDF로 합친 뒤,
+                여러 PDF와 이미지(JPG·PNG·WebP·BMP·TIFF·GIF)를 순서대로 하나의 PDF로 합친 뒤,
                 <br />
                 사진 가로줄이나 깨짐 없이 에듀파인 {activePreset.label} 기준(
                 {activePreset.limitLabel} 미만)으로 맞춰드립니다.
@@ -890,7 +1022,7 @@ export default function App() {
                 <Button
                   variant="outline"
                   className="h-12 px-5 rounded-xl border-slate-200 hover:bg-slate-50 text-slate-700 gap-2 font-medium"
-                  disabled={isPreviewLoading}
+                  disabled={isPreviewLoading || isCompressing}
                   onClick={handlePreview}
                 >
                   {isPreviewLoading ? (
@@ -907,6 +1039,7 @@ export default function App() {
                       ? "bg-gradient-to-r from-violet-600 to-purple-600 hover:from-violet-700 hover:to-purple-700 shadow-violet-500/25"
                       : "bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 shadow-indigo-500/25"
                   }`}
+                  disabled={isPreviewLoading || isCompressing}
                   onClick={startCompression}
                 >
                   <Sparkles className="w-4 h-4" />
@@ -986,7 +1119,7 @@ export default function App() {
       />
 
       {/* Preview Dialog */}
-      <Dialog open={isPreviewOpen} onOpenChange={setIsPreviewOpen}>
+      <Dialog open={isPreviewOpen} onOpenChange={(open) => { if (!open) invalidatePreview(); }}>
         <DialogContent className="max-w-5xl w-full h-[84vh] flex flex-col">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
@@ -1003,8 +1136,9 @@ export default function App() {
                   원본 {formatSize(previewData.origSize)} → 최적화{" "}
                   <strong className="text-indigo-600">{formatSize(previewData.compSize)}</strong> (
                   {previewData.pageCount}페이지)
-                  {previewData.needsRasterFallback &&
-                    ` · 저장 시 ${previewPreset.limitLabel} 미만 보장을 위해 고강도 변환이 자동 적용됩니다`}
+                  {previewData.needsRasterFallback && (lastResult
+                    ? " · 저장된 파일이 목표 용량을 초과합니다"
+                    : ` · 저장 시 ${previewPreset.limitLabel} 목표에 맞춰 고강도 변환이 자동 적용됩니다`)}
                 </span>
               )}
             </DialogDescription>

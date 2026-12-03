@@ -8,15 +8,21 @@ export function ApplyUpdate():Promise<void>;
 
 export function CheckForUpdate():Promise<updater.UpdateInfo>;
 
+export function CleanupPreview():Promise<void>;
+
 export function CompressAndMerge(arg1:Array<string>,arg2:string,arg3:number):Promise<pdfcomp.CompressResult>;
 
 export function CreatePreview(arg1:Array<string>,arg2:number):Promise<main.PreviewResponse>;
 
 export function CreatePreviewFromSaved(arg1:Array<string>,arg2:string,arg3:number):Promise<main.PreviewResponse>;
 
+export function DiscardGoCandidate(arg1:string):Promise<void>;
+
 export function GetAppVersion():Promise<string>;
 
 export function InspectFiles(arg1:Array<string>):Promise<Array<pdfcomp.PDFFileInfo>>;
+
+export function InspectFilesWithWarnings(arg1:Array<string>):Promise<main.FileInspection>;
 
 export function LaunchPendingUpdate():Promise<void>;
 
@@ -24,8 +30,10 @@ export function OpenOutputFolder(arg1:string):Promise<void>;
 
 export function PrepareMergedForRaster(arg1:Array<string>):Promise<string>;
 
-export function SaveRasterizedPDF(arg1:Array<string>,arg2:string,arg3:number,arg4:number):Promise<pdfcomp.CompressResult>;
+export function SaveRasterizedPDF(arg1:Array<string>,arg2:Array<pdfcomp.PageDim>,arg3:string,arg4:number,arg5:number):Promise<pdfcomp.CompressResult>;
 
 export function SelectPDFFiles():Promise<Array<pdfcomp.PDFFileInfo>>;
+
+export function SelectPDFFilesWithWarnings():Promise<main.FileInspection|null>;
 
 export function SelectSavePath(arg1:string):Promise<string>;

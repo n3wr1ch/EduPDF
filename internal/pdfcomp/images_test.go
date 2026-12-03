@@ -11,6 +11,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
@@ -208,5 +209,22 @@ func TestCompressSingleImage(t *testing.T) {
 	rawOut, err := os.ReadFile(outPDF)
 	if err != nil || !bytes.HasPrefix(rawOut, []byte("%PDF-")) {
 		t.Fatalf("expected valid PDF output starting with %%PDF-, err=%v", err)
+	}
+}
+
+func TestImagePixelLimitBeforeDecode(t *testing.T) {
+	// Minimal GIF logical screen header. No large pixel allocation is needed.
+	data := []byte("GIF89a\x11\x27\x10\x27\x00\x00\x00")
+	dir := t.TempDir()
+	p := filepath.Join(dir, "large.gif")
+	if err := os.WriteFile(p, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, inspectErr := InspectFile(p)
+	convertErr := ConvertImageToA4PDF(p, filepath.Join(dir, "out.pdf"))
+	for _, err := range []error{inspectErr, convertErr} {
+		if err == nil || !strings.Contains(err.Error(), "픽셀") {
+			t.Errorf("wanted pixel limit error: %v", err)
+		}
 	}
 }

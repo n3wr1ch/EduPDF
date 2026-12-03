@@ -24,6 +24,16 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
+const maxImagePixels = 100_000_000
+
+func exceedsPixelLimit(w, h int) bool {
+	return h > 0 && w > maxImagePixels/h
+}
+
+func pixelLimitError(path string) error {
+	return fmt.Errorf("이미지가 %d 픽셀 한도를 초과합니다 (%s)", maxImagePixels, filepath.Base(path))
+}
+
 // IsSupportedImageExt reports whether path has a supported image file extension.
 func IsSupportedImageExt(path string) bool {
 	switch strings.ToLower(filepath.Ext(path)) {
@@ -204,6 +214,13 @@ func ConvertImageToA4PDF(imgPath string, outPDFPath string) error {
 		return fmt.Errorf("이미지 파일을 읽지 못했습니다 (%s): %w", filepath.Base(imgPath), err)
 	}
 
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("이미지 크기를 확인하지 못했습니다 (%s): %w", filepath.Base(imgPath), err)
+	}
+	if exceedsPixelLimit(cfg.Width, cfg.Height) {
+		return pixelLimitError(imgPath)
+	}
 	img, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return fmt.Errorf("이미지 형식을 해독하지 못했습니다 (%s): %w", filepath.Base(imgPath), err)
@@ -305,7 +322,7 @@ func PrepareInputPDFs(inputPaths []string, workDir string) ([]string, error) {
 		return resolved, nil
 	}
 
-	workers := 4
+	workers := 2
 	if len(tasks) < workers {
 		workers = len(tasks)
 	}

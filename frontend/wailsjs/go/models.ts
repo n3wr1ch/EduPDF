@@ -1,4 +1,35 @@
 export namespace main {
+	export class ExcludedFile {
+	    path: string;
+	    message: string;
+
+	    static createFrom(source: any = {}) {
+	        return new ExcludedFile(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.path = source["path"];
+	        this.message = source["message"];
+	    }
+	}
+
+	export class FileInspection {
+	    files: pdfcomp.PDFFileInfo[];
+	    warnings: string[];
+	    excluded?: ExcludedFile[];
+
+	    static createFrom(source: any = {}) {
+	        return new FileInspection(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.files = (source["files"] ?? []).map(pdfcomp.PDFFileInfo.createFrom);
+	        this.warnings = source["warnings"] ?? [];
+	        this.excluded = source["excluded"]?.map(ExcludedFile.createFrom);
+	    }
+	}
 	
 	export class PreviewResponse {
 	    origUrl: string;
@@ -34,6 +65,21 @@ export namespace main {
 }
 
 export namespace pdfcomp {
+
+	export class PageDim {
+	    widthPt: number;
+	    heightPt: number;
+
+	    static createFrom(source: any = {}) {
+	        return new PageDim(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.widthPt = source["widthPt"];
+	        this.heightPt = source["heightPt"];
+	    }
+	}
 	
 	export class CompressResult {
 	    outputPath: string;

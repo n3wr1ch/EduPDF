@@ -1,13 +1,9 @@
-import { useState } from 'react';
-import { Document, Page, pdfjs } from 'react-pdf';
+import { useState, useMemo } from 'react';
+import { Document, Page } from 'react-pdf';
+import { pdfDocumentOptions } from './lib/rasterFallback';
 import { Loader2, AlertCircle, ChevronLeft, ChevronRight } from 'lucide-react';
 import 'react-pdf/dist/Page/AnnotationLayer.css';
 import 'react-pdf/dist/Page/TextLayer.css';
-
-pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-  'pdfjs-dist/build/pdf.worker.min.mjs',
-  import.meta.url,
-).toString();
 
 interface PdfPreviewProps {
   originalUrl: string;
@@ -15,6 +11,11 @@ interface PdfPreviewProps {
 }
 
 export function PdfPreview({ originalUrl, compressedUrl }: PdfPreviewProps) {
+  return <PreviewPages key={JSON.stringify([originalUrl, compressedUrl])} originalUrl={originalUrl} compressedUrl={compressedUrl} />;
+}
+
+function PreviewPages({ originalUrl, compressedUrl }: PdfPreviewProps) {
+  const options = useMemo(() => pdfDocumentOptions, []);
   const [numPages, setNumPages] = useState<number>();
   const [pageNumber, setPageNumber] = useState<number>(1);
   const [origLoaded, setOrigLoaded] = useState(false);
@@ -52,6 +53,7 @@ export function PdfPreview({ originalUrl, compressedUrl }: PdfPreviewProps) {
             </div>
           ) : (
             <Document
+              options={options}
               file={originalUrl}
               onLoadSuccess={(doc) => {
                 setOrigLoaded(true);
@@ -84,6 +86,7 @@ export function PdfPreview({ originalUrl, compressedUrl }: PdfPreviewProps) {
             </div>
           ) : (
             <Document
+              options={options}
               file={compressedUrl}
               onLoadSuccess={() => setCompLoaded(true)}
               onLoadError={(err) => setCompError(err.message)}

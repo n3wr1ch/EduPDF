@@ -1,68 +1,75 @@
 import { pdfjs } from 'react-pdf';
+import type { pdfcomp } from '../../wailsjs/go/models';
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL(
   'pdfjs-dist/build/pdf.worker.min.mjs',
   import.meta.url,
 ).toString();
 
+export const pdfDocumentOptions = {
+  cMapUrl: new URL('/pdfjs-cmaps/', document.baseURI).href,
+  cMapPacked: true,
+  wasmUrl: new URL('/pdfjs-wasm/', document.baseURI).href,
+  useWorkerFetch: true, // PDF.js initializes its ICC decoder only in worker-fetch mode.
+  isEvalSupported: false,
+};
 export type RasterProgressCallback = (percent: number, message: string) => void;
 
+export interface RasterizeResult {
+  pages: string[];
+  pageDims: pdfcomp.PageDim[];
+  estimatedBytes: number;
+  overTarget: boolean;
+}
+
 function estimateBase64Bytes(dataUrl: string): number {
-  const commaIdx = dataUrl.indexOf(',');
-  const b64Len = commaIdx >= 0 ? dataUrl.length - commaIdx - 1 : dataUrl.length;
-  return Math.floor((b64Len * 3) / 4);
+  const length = dataUrl.length - dataUrl.indexOf(',') - 1;
+  const padding = dataUrl.endsWith('==') ? 2 : dataUrl.endsWith('=') ? 1 : 0;
+  return Math.floor(length * 3 / 4) - padding;
 }
 
 async function renderAllPages(
   pdfDoc: Awaited<ReturnType<typeof pdfjs.getDocument>['promise']>,
   dpi: number,
   quality: number,
-  passLabel: string,
-  basePercent: number,
-  spanPercent: number,
+  pass: number,
+  targetLabel: string,
   onProgress?: RasterProgressCallback,
-): Promise<{ pages: string[]; totalBytes: number }> {
-  const numPages = pdfDoc.numPages;
+) {
   const pages: string[] = [];
-  let totalBytes = 0;
-  const scale = dpi / 72;
+  const pageDims: pdfcomp.PageDim[] = [];
+  let estimatedBytes = 0;
 
-  for (let i = 1; i <= numPages; i++) {
+  for (let i = 1; i <= pdfDoc.numPages; i++) {
     onProgress?.(
-      basePercent + Math.round((i / numPages) * spanPercent),
-      `${passLabel} (${i}/${numPages}페이지, ${dpi} DPI)...`,
+      15 + (pass - 1) * 18 + Math.round(i / pdfDoc.numPages * 18),
+      `${targetLabel} 목표 ${pass}차 변환 중 (${i}/${pdfDoc.numPages}페이지, ${dpi} DPI)...`,
     );
-
     const page = await pdfDoc.getPage(i);
-    const viewport = page.getViewport({ scale });
     const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(viewport.width));
-    canvas.height = Math.max(1, Math.round(viewport.height));
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('캔버스 컨텍스트를 생성할 수 없습니다.');
+    try {
+      const base = page.getViewport({ scale: 1 });
+      pageDims.push({ widthPt: base.width, heightPt: base.height });
+      const viewport = page.getViewport({ scale: dpi / 72 });
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error(`${i}페이지의 캔버스 컨텍스트를 생성할 수 없습니다.`);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+      const dataUrl = canvas.toDataURL('image/jpeg', quality);
+      if (!dataUrl || dataUrl.length < 32 || !dataUrl.startsWith('data:image/jpeg;base64,')) {
+        throw new Error(`${i}페이지를 JPEG로 변환하지 못했습니다.`);
+      }
+      estimatedBytes += estimateBase64Bytes(dataUrl);
+      pages.push(dataUrl);
+    } finally {
+      canvas.width = canvas.height = 0;
+      page.cleanup();
     }
-
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    await page.render({
-      canvasContext: ctx,
-      viewport,
-      canvas,
-    }).promise;
-
-    const dataUrl = canvas.toDataURL('image/jpeg', quality);
-    totalBytes += estimateBase64Bytes(dataUrl);
-    pages.push(dataUrl);
-
-    canvas.width = 0;
-    canvas.height = 0;
-    page.cleanup();
   }
-
-  return { pages, totalBytes };
+  return { pages, pageDims, estimatedBytes };
 }
 
 export async function rasterizePdfToJpegs(
@@ -70,42 +77,26 @@ export async function rasterizePdfToJpegs(
   targetBytes: number = 9_200_000,
   onProgress?: RasterProgressCallback,
   targetLabel: string = '10MB',
-): Promise<string[]> {
+): Promise<RasterizeResult> {
   onProgress?.(10, '고강도 압축을 위해 PDF 페이지 분석 중...');
-  const loadingTask = pdfjs.getDocument(pdfUrl);
-  const pdfDoc = await loadingTask.promise;
-
+  const task = pdfjs.getDocument({ url: pdfUrl, ...pdfDocumentOptions });
   try {
-    const pass1 = await renderAllPages(
-      pdfDoc,
-      120,
-      0.68,
-      '고강도 압축 1차 변환 중',
-      15,
-      40,
-      onProgress,
-    );
-
-    if (pass1.totalBytes <= targetBytes) {
-      return pass1.pages;
+    const pdfDoc = await task.promise;
+    let dpi = 120;
+    let quality = 0.68;
+    for (let pass = 1; ; pass++) {
+      const result = await renderAllPages(pdfDoc, dpi, quality, pass, targetLabel, onProgress);
+      const overTarget = result.estimatedBytes > targetBytes;
+      if (!overTarget || pass === 4) return { ...result, overTarget };
+      const ratio = Math.sqrt(targetBytes / result.estimatedBytes) * 0.92;
+      const nextDpi = Math.max(40, Math.floor(dpi * ratio));
+      const nextQuality = Math.max(0.25, quality * Math.max(0.65, ratio));
+      if (nextDpi === dpi && nextQuality === quality) return { ...result, overTarget: true };
+      result.pages.length = 0;
+      dpi = nextDpi;
+      quality = nextQuality;
     }
-
-    const ratio = Math.sqrt(targetBytes / pass1.totalBytes) * 0.9;
-    const dpi2 = Math.max(55, Math.min(110, Math.round(120 * ratio)));
-    const quality2 = Math.max(0.35, Math.min(0.60, Number((0.68 * ratio).toFixed(2))));
-
-    const pass2 = await renderAllPages(
-      pdfDoc,
-      dpi2,
-      quality2,
-      `${targetLabel} 미만 맞춤 재압축 중`,
-      55,
-      32,
-      onProgress,
-    );
-
-    return pass2.pages;
   } finally {
-    await pdfDoc.destroy();
+    await task.destroy();
   }
 }

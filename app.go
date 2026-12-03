@@ -9,8 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
@@ -38,17 +42,47 @@ type ProgressEvent struct {
 	Message string `json:"message"`
 }
 
+// Each document stream belongs to one operation, including tokens for user files.
+type documentScope struct {
+	dir    string
+	tokens []string
+}
+
+type inputSnapshot struct {
+	dir           string
+	inputs        []string
+	snappedInputs []string
+}
+
+type goCandidate struct {
+	inputSnapshot
+	result *pdfcomp.CompressResult
+	seq    uint64
+}
+
+type savedComparison struct {
+	inputSnapshot
+	output       string
+	replacements map[string]string
+	backupErr    error
+}
+
 // App exposes PDF compression and file management methods to the Wails frontend.
 type App struct {
-	ctx               context.Context
-	version           string
-	mu                sync.Mutex
-	tokens            map[string]string
-	tempDirs          []string
-	updateMu          sync.Mutex
-	latestUpdate      *updater.UpdateInfo
-	isUpdating        bool
-	pendingRestartExe string
+	ctx                 context.Context
+	version             string
+	mu                  sync.RWMutex
+	tokens              map[string]string
+	workMu              sync.Mutex // serializes document creation, replacement and cleanup
+	preview             documentScope
+	raster              documentScope
+	pendingGoCandidates map[string]goCandidate
+	candidateSeq        uint64
+	saved               savedComparison
+	updateMu            sync.Mutex
+	latestUpdate        *updater.UpdateInfo
+	isUpdating          bool
+	pendingRestartExe   string
 }
 
 // NewApp creates a new App instance.
@@ -58,46 +92,99 @@ func NewApp(version string) *App {
 		v = "1.0.0"
 	}
 	return &App{
-		version: v,
-		tokens:  make(map[string]string),
+		version:             v,
+		tokens:              make(map[string]string),
+		pendingGoCandidates: make(map[string]goCandidate),
 	}
 }
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	go updater.CleanupOldBinaryWithRetry("")
+	go removeStaleTempDirs(os.TempDir(), time.Now().Add(-24*time.Hour))
+}
+
+// Match only directories created by EduPDF's MkdirTemp calls.
+var ownedTempName = regexp.MustCompile(`^edupdf-(?:(?:preview|orig|candidate|raster-src|raster|imgprep|comparison)-)?[0-9]+$`)
+
+func newOwnedTempDir(pattern string) (string, error) {
+	return pdfcomp.NewOwnedTempDir(pattern)
+}
+
+func tempOwnerActive(dir string) bool {
+	data, err := os.ReadFile(filepath.Join(dir, pdfcomp.TempOwnerMarker))
+	if err != nil {
+		// Older versions have no marker. Leave inaccessible directories alone.
+		return !os.IsNotExist(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	return err == nil && pid > 0 && processAlive(pid)
+}
+
+func removeStaleTempDirs(root string, cutoff time.Time) {
+	entries, _ := os.ReadDir(root)
+	for _, entry := range entries {
+		if !entry.IsDir() || !ownedTempName.MatchString(entry.Name()) {
+			continue
+		}
+		dir := filepath.Join(root, entry.Name())
+		if info, err := entry.Info(); err == nil && info.ModTime().Before(cutoff) && !tempOwnerActive(dir) {
+			_ = os.RemoveAll(dir)
+		}
+	}
 }
 
 func (a *App) shutdown(_ context.Context) {
-	a.mu.Lock()
-	dirs := append([]string(nil), a.tempDirs...)
-	a.tempDirs = nil
-	a.tokens = make(map[string]string)
-	a.mu.Unlock()
-
-	for _, d := range dirs {
-		_ = os.RemoveAll(d)
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
+	a.clearScope(&a.preview)
+	a.clearScope(&a.raster)
+	for path := range a.pendingGoCandidates {
+		a.discardCandidate(path)
 	}
+	if a.saved.dir != "" {
+		_ = os.RemoveAll(a.saved.dir)
+	}
+	a.saved = savedComparison{}
 }
 
-func (a *App) newTempDir(prefix string) (string, error) {
-	dir, err := os.MkdirTemp("", prefix)
-	if err != nil {
-		return "", err
-	}
+func (a *App) clearScope(scope *documentScope) {
 	a.mu.Lock()
-	a.tempDirs = append(a.tempDirs, dir)
+	for _, token := range scope.tokens {
+		delete(a.tokens, token)
+	}
 	a.mu.Unlock()
-	return dir, nil
+	if scope.dir != "" {
+		_ = os.RemoveAll(scope.dir)
+	}
+	*scope = documentScope{}
 }
 
-func (a *App) registerPDFToken(filePath string) string {
+func (scope *documentScope) ensureDir(prefix string) (string, error) {
+	if scope.dir != "" {
+		return scope.dir, nil
+	}
+	dir, err := newOwnedTempDir(prefix)
+	if err == nil {
+		scope.dir = dir
+	}
+	return dir, err
+}
+
+func (a *App) CleanupPreview() {
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
+	a.clearScope(&a.preview)
+}
+
+func (a *App) registerPDFToken(scope *documentScope, filePath string) string {
 	var b [12]byte
 	_, _ = rand.Read(b[:])
 	token := hex.EncodeToString(b[:])
 
 	a.mu.Lock()
 	a.tokens[token] = filePath
+	scope.tokens = append(scope.tokens, token)
 	a.mu.Unlock()
 
 	return "/api/pdf/" + token
@@ -111,9 +198,10 @@ func (a *App) assetHandler() http.Handler {
 		}
 		token := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/pdf/"))
 
-		a.mu.Lock()
+		// Windows cannot remove an open PDF. Let in-flight reads finish before revoking its scope.
+		a.mu.RLock()
+		defer a.mu.RUnlock()
 		filePath, ok := a.tokens[token]
-		a.mu.Unlock()
 		if !ok || filePath == "" {
 			http.NotFound(w, r)
 			return
@@ -138,35 +226,75 @@ func (a *App) assetHandler() http.Handler {
 	})
 }
 
-// InspectFiles filters dropped/selected paths for valid PDFs or supported images and returns their metadata.
+type ExcludedFile struct {
+	Path    string `json:"path"`
+	Message string `json:"message"`
+}
+
+type FileInspection struct {
+	Files    []pdfcomp.PDFFileInfo `json:"files"`
+	Warnings []string              `json:"warnings"`
+	Excluded []ExcludedFile        `json:"excluded,omitempty"`
+}
+
+func (r *FileInspection) exclude(path, message string) {
+	r.Warnings = append(r.Warnings, message)
+	r.Excluded = append(r.Excluded, ExcludedFile{Path: filepath.Clean(path), Message: message})
+}
+
+// InspectFiles returns the metadata for valid PDFs and images.
 func (a *App) InspectFiles(paths []string) ([]pdfcomp.PDFFileInfo, error) {
+	result, err := a.InspectFilesWithWarnings(paths)
+	if err != nil {
+		return nil, err
+	}
+	return result.Files, nil
+}
+
+// InspectFilesWithWarnings also explains why individual paths were excluded.
+func (a *App) InspectFilesWithWarnings(paths []string) (*FileInspection, error) {
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("추가할 파일이 없습니다")
 	}
 
-	infos := make([]pdfcomp.PDFFileInfo, 0, len(paths))
-	var skipped int
+	result := &FileInspection{Files: make([]pdfcomp.PDFFileInfo, 0, len(paths)), Warnings: []string{}}
+	var firstErr error
 	for _, p := range paths {
 		if !pdfcomp.IsSupportedInputFile(p) {
-			skipped++
+			result.exclude(p, fmt.Sprintf("지원하지 않는 파일 형식입니다 (%s)", filepath.Base(p)))
 			continue
 		}
 		info, err := pdfcomp.InspectFile(p)
 		if err != nil {
-			skipped++
+			if firstErr == nil {
+				firstErr = err
+			}
+			result.exclude(p, err.Error())
 			continue
 		}
-		infos = append(infos, info)
+		result.Files = append(result.Files, info)
 	}
 
-	if len(infos) == 0 && skipped > 0 {
-		return nil, fmt.Errorf("유효한 PDF 또는 이미지(JPG·PNG·WebP·BMP·TIFF) 파일만 추가할 수 있습니다")
+	if len(result.Files) == 0 {
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		return nil, fmt.Errorf("유효한 PDF 또는 이미지(JPG·PNG·WebP·BMP·TIFF·GIF) 파일만 추가할 수 있습니다")
 	}
-	return infos, nil
+	return result, nil
 }
 
 // SelectPDFFiles opens a native multi-file dialog for selecting PDF or image files.
 func (a *App) SelectPDFFiles() ([]pdfcomp.PDFFileInfo, error) {
+	result, err := a.SelectPDFFilesWithWarnings()
+	if err != nil || result == nil {
+		return nil, err
+	}
+	return result.Files, nil
+}
+
+// SelectPDFFilesWithWarnings preserves exclusions for the file picker as well as drops.
+func (a *App) SelectPDFFilesWithWarnings() (*FileInspection, error) {
 	paths, err := runtime.OpenMultipleFilesDialog(a.ctx, runtime.OpenDialogOptions{
 		Title: "PDF 또는 이미지 파일 선택 (여러 개 선택 가능)",
 		Filters: []runtime.FileFilter{
@@ -179,7 +307,7 @@ func (a *App) SelectPDFFiles() ([]pdfcomp.PDFFileInfo, error) {
 				Pattern:     "*.pdf",
 			},
 			{
-				DisplayName: "이미지 파일 (*.jpg, *.png, *.webp, *.bmp, *.tif)",
+				DisplayName: "이미지 파일 (*.jpg, *.png, *.webp, *.bmp, *.tif, *.tiff, *.gif)",
 				Pattern:     "*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.tif;*.tiff;*.gif",
 			},
 		},
@@ -190,7 +318,7 @@ func (a *App) SelectPDFFiles() ([]pdfcomp.PDFFileInfo, error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}
-	return a.InspectFiles(paths)
+	return a.InspectFilesWithWarnings(paths)
 }
 
 // SelectSavePath opens a native save dialog for the compressed PDF output.
@@ -219,14 +347,161 @@ func (a *App) SelectSavePath(defaultName string) (string, error) {
 
 // CompressAndMerge merges and optimizes inputPaths under targetBytes (defaults to 9.5 MB when <= 0).
 func (a *App) CompressAndMerge(inputPaths []string, outputPath string, targetBytes int64) (*pdfcomp.CompressResult, error) {
-	return pdfcomp.CompressAndMergeWithTarget(inputPaths, outputPath, targetBytes, func(percent int, message string) {
-		if a.ctx != nil {
-			runtime.EventsEmit(a.ctx, "compress-progress", ProgressEvent{
-				Percent: percent,
-				Message: message,
-			})
+	if strings.TrimSpace(outputPath) == "" {
+		return nil, fmt.Errorf("저장 경로가 비어 있습니다")
+	}
+	if len(inputPaths) == 0 {
+		return nil, fmt.Errorf("입력 PDF 파일이 없습니다")
+	}
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
+	path := filepath.Clean(outputPath)
+	a.discardCandidate(path)
+	dir, err := newOwnedTempDir("edupdf-candidate-*")
+	if err != nil {
+		return nil, err
+	}
+	keepPending := false
+	defer func() {
+		if !keepPending && dir != a.saved.dir {
+			_ = os.RemoveAll(dir)
 		}
-	})
+	}()
+	inputs := cleanInputPaths(inputPaths)
+	snappedInputs := make([]string, len(inputs))
+	for i, p := range inputPaths {
+		snappedInputs[i] = filepath.Join(dir, "inputs", fmt.Sprintf("%04d", i), filepath.Base(p))
+		if err := pdfcomp.CopyFileAtomic(p, snappedInputs[i]); err != nil {
+			return nil, fmt.Errorf("입력 파일 복사 실패 (%s): %w", p, err)
+		}
+	}
+	result, err := pdfcomp.CompressAndMergeWithTarget(snappedInputs, filepath.Join(dir, "native.pdf"), targetBytes, a.reportProgress)
+	if err != nil {
+		return nil, err
+	}
+	snapshot := inputSnapshot{dir: dir, inputs: inputs, snappedInputs: snappedInputs}
+	if result.NeedsRasterFallback {
+		a.candidateSeq++
+		a.pendingGoCandidates[path] = goCandidate{
+			inputSnapshot: snapshot, result: result, seq: a.candidateSeq,
+		}
+		keepPending = true
+		pending := *result
+		pending.OutputPath = path
+		return &pending, nil
+	}
+	return a.saveCandidate(result, path, snapshot, result.TargetBytes)
+}
+
+func cleanInputPaths(paths []string) []string {
+	cleaned := make([]string, len(paths))
+	for i, path := range paths {
+		cleaned[i] = filepath.Clean(path)
+	}
+	return cleaned
+}
+
+func (a *App) discardCandidate(path string) {
+	if c, ok := a.pendingGoCandidates[path]; ok {
+		if c.dir != a.saved.dir {
+			_ = os.RemoveAll(c.dir)
+		}
+		delete(a.pendingGoCandidates, path)
+	}
+}
+
+// DiscardGoCandidate cancels a fallback without replacing the user's destination.
+func (a *App) DiscardGoCandidate(outputPath string) {
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
+	a.discardCandidate(filepath.Clean(outputPath))
+	a.clearScope(&a.raster)
+}
+
+// Prefer the compression snapshot. Without one, back up inputs that the output replaces.
+func originalForComparison(path string, snapshot inputSnapshot) (savedComparison, error) {
+	saved := savedComparison{inputSnapshot: snapshot, output: path}
+	if len(snapshot.snappedInputs) > 0 {
+		saved.replacements = make(map[string]string, len(snapshot.inputs))
+		for i, input := range snapshot.inputs {
+			saved.replacements[input] = snapshot.snappedInputs[i]
+		}
+		return saved, nil
+	}
+	dst, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return saved, nil
+	}
+	if err != nil {
+		return saved, err
+	}
+	var backup string
+	for _, input := range snapshot.inputs {
+		src, err := os.Stat(input)
+		if err != nil {
+			continue
+		}
+		if !os.SameFile(src, dst) {
+			continue
+		}
+		if saved.dir == "" {
+			dir, err := newOwnedTempDir("edupdf-comparison-*")
+			if err != nil {
+				return saved, err
+			}
+			saved.dir = dir
+			saved.replacements = make(map[string]string)
+			backup = filepath.Join(dir, "original"+filepath.Ext(input))
+			if err := pdfcomp.CopyFileAtomic(input, backup); err != nil {
+				return saved, err
+			}
+		}
+		saved.replacements[input] = backup
+	}
+	return saved, nil
+}
+
+func (a *App) saveCandidate(result *pdfcomp.CompressResult, path string, snapshot inputSnapshot, target int64) (*pdfcomp.CompressResult, error) {
+	saved, backupErr := originalForComparison(path, snapshot)
+	if backupErr != nil {
+		if saved.dir != "" {
+			_ = os.RemoveAll(saved.dir)
+		}
+		saved = savedComparison{output: path, backupErr: backupErr}
+	}
+	if err := pdfcomp.CopyFileAtomic(result.OutputPath, path); err != nil {
+		if saved.dir != "" {
+			_ = os.RemoveAll(saved.dir)
+		}
+		return nil, err
+	}
+	if len(snapshot.snappedInputs) > 0 {
+		_ = os.Remove(filepath.Join(snapshot.dir, "native.pdf"))
+	}
+	if a.saved.dir != "" {
+		a.mu.Lock() // Wait for any original-preview response streaming the previous snapshot.
+		_ = os.RemoveAll(a.saved.dir)
+		a.mu.Unlock()
+	}
+	a.saved = saved
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	result.OutputPath = path
+	result.CompressedSize = st.Size()
+	result.TargetBytes = target
+	result.NeedsRasterFallback = st.Size() > target
+	return result, nil
+}
+
+func (a *App) reportProgress(percent int, message string) {
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "compress-progress", ProgressEvent{
+			Percent: percent,
+			Message: message,
+		})
+	}
 }
 
 func (a *App) resolveOriginalPreviewPath(inputPaths []string) (string, int64, error) {
@@ -243,7 +518,7 @@ func (a *App) resolveOriginalPreviewPath(inputPaths []string) (string, int64, er
 		return inputPaths[0], origSize, nil
 	}
 
-	dir, err := a.newTempDir("edupdf-orig-*")
+	dir, err := a.preview.ensureDir("edupdf-preview-*")
 	if err != nil {
 		return "", 0, fmt.Errorf("임시 폴더 생성 실패: %w", err)
 	}
@@ -255,7 +530,15 @@ func (a *App) resolveOriginalPreviewPath(inputPaths []string) (string, int64, er
 }
 
 // CreatePreview compresses to temp files and returns preview URLs and compression stats.
-func (a *App) CreatePreview(inputPaths []string, targetBytes int64) (*PreviewResponse, error) {
+func (a *App) CreatePreview(inputPaths []string, targetBytes int64) (response *PreviewResponse, err error) {
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
+	a.clearScope(&a.preview)
+	defer func() {
+		if err != nil {
+			a.clearScope(&a.preview)
+		}
+	}()
 	if len(inputPaths) == 0 {
 		return nil, fmt.Errorf("미리보기할 PDF 파일이 없습니다")
 	}
@@ -265,27 +548,20 @@ func (a *App) CreatePreview(inputPaths []string, targetBytes int64) (*PreviewRes
 		return nil, err
 	}
 
-	dir, err := a.newTempDir("edupdf-preview-*")
+	dir, err := a.preview.ensureDir("edupdf-preview-*")
 	if err != nil {
 		return nil, fmt.Errorf("임시 폴더 생성 실패: %w", err)
 	}
 
 	compPath := filepath.Join(dir, "preview_compressed.pdf")
-	res, err := pdfcomp.CompressAndMergeWithTarget(inputPaths, compPath, targetBytes, func(percent int, message string) {
-		if a.ctx != nil {
-			runtime.EventsEmit(a.ctx, "compress-progress", ProgressEvent{
-				Percent: percent,
-				Message: message,
-			})
-		}
-	})
+	res, err := pdfcomp.CompressAndMergeWithTarget(inputPaths, compPath, targetBytes, a.reportProgress)
 	if err != nil {
 		return nil, err
 	}
 
 	return &PreviewResponse{
-		OrigURL:             a.registerPDFToken(origPath),
-		CompURL:             a.registerPDFToken(compPath),
+		OrigURL:             a.registerPDFToken(&a.preview, origPath),
+		CompURL:             a.registerPDFToken(&a.preview, compPath),
 		OrigSize:            res.OriginalSize,
 		CompSize:            res.CompressedSize,
 		TargetBytes:         res.TargetBytes,
@@ -298,7 +574,15 @@ func (a *App) CreatePreview(inputPaths []string, targetBytes int64) (*PreviewRes
 }
 
 // CreatePreviewFromSaved compares inputPaths against an already saved output PDF without re-compressing.
-func (a *App) CreatePreviewFromSaved(inputPaths []string, savedOutputPath string, targetBytes int64) (*PreviewResponse, error) {
+func (a *App) CreatePreviewFromSaved(inputPaths []string, savedOutputPath string, targetBytes int64) (response *PreviewResponse, err error) {
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
+	a.clearScope(&a.preview)
+	defer func() {
+		if err != nil {
+			a.clearScope(&a.preview)
+		}
+	}()
 	if len(inputPaths) == 0 {
 		return nil, fmt.Errorf("원본 PDF 파일이 없습니다")
 	}
@@ -306,6 +590,23 @@ func (a *App) CreatePreviewFromSaved(inputPaths []string, savedOutputPath string
 		return nil, fmt.Errorf("저장된 PDF 경로가 비어 있습니다")
 	}
 
+	if a.saved.output == filepath.Clean(savedOutputPath) {
+		if a.saved.backupErr != nil {
+			return nil, fmt.Errorf("저장 전 원본 사본을 만들 수 없어 품질을 비교할 수 없습니다: %w", a.saved.backupErr)
+		}
+		if len(a.saved.snappedInputs) > 0 && slices.Equal(cleanInputPaths(inputPaths), a.saved.inputs) {
+			// Repeated paths have a distinct snapshot for each position in the merge.
+			inputPaths = a.saved.snappedInputs
+		} else {
+			paths := slices.Clone(inputPaths)
+			for i, path := range paths {
+				if backup, ok := a.saved.replacements[filepath.Clean(path)]; ok {
+					paths[i] = backup
+				}
+			}
+			inputPaths = paths
+		}
+	}
 	origPath, origSize, err := a.resolveOriginalPreviewPath(inputPaths)
 	if err != nil {
 		return nil, err
@@ -319,8 +620,8 @@ func (a *App) CreatePreviewFromSaved(inputPaths []string, savedOutputPath string
 	resolvedTarget := pdfcomp.ResolveTargetBytes(targetBytes)
 
 	return &PreviewResponse{
-		OrigURL:             a.registerPDFToken(origPath),
-		CompURL:             a.registerPDFToken(savedOutputPath),
+		OrigURL:             a.registerPDFToken(&a.preview, origPath),
+		CompURL:             a.registerPDFToken(&a.preview, savedOutputPath),
 		OrigSize:            origSize,
 		CompSize:            info.Size,
 		TargetBytes:         resolvedTarget,
@@ -332,45 +633,78 @@ func (a *App) CreatePreviewFromSaved(inputPaths []string, savedOutputPath string
 	}, nil
 }
 
-// PrepareMergedForRaster merges inputPaths (if >1) into a temporary PDF and returns its stream URL.
+// PrepareMergedForRaster streams the latest matching compression snapshot during fallback.
 func (a *App) PrepareMergedForRaster(inputPaths []string) (string, error) {
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
+	a.clearScope(&a.raster)
 	if len(inputPaths) == 0 {
 		return "", fmt.Errorf("변환할 PDF 파일이 없습니다")
 	}
-	if len(inputPaths) == 1 && !pdfcomp.IsSupportedImageExt(inputPaths[0]) {
-		return a.registerPDFToken(inputPaths[0]), nil
+	inputs := cleanInputPaths(inputPaths)
+	var latest goCandidate
+	for _, candidate := range a.pendingGoCandidates {
+		if candidate.seq > latest.seq && slices.Equal(candidate.inputs, inputs) {
+			latest = candidate
+		}
 	}
-	dir, err := a.newTempDir("edupdf-raster-src-*")
+	singlePDF := len(inputPaths) == 1 && !pdfcomp.IsSupportedImageExt(inputPaths[0])
+	if latest.snappedInputs != nil {
+		inputPaths = latest.snappedInputs
+	} else if singlePDF {
+		return a.registerPDFToken(&a.raster, inputPaths[0]), nil
+	}
+	dir, err := a.raster.ensureDir("edupdf-raster-src-*")
 	if err != nil {
 		return "", fmt.Errorf("임시 폴더 생성 실패: %w", err)
 	}
-	mergedPath := filepath.Join(dir, "merged.pdf")
-	if err := pdfcomp.MergeFiles(inputPaths, mergedPath); err != nil {
+	name := "merged.pdf"
+	if singlePDF {
+		name = "source.pdf"
+	}
+	rasterPath := filepath.Join(dir, name)
+	// MergeFiles atomically copies a single PDF. The raster token then owns its source
+	// independently of candidate replacement or cleanup.
+	if err := pdfcomp.MergeFiles(inputPaths, rasterPath); err != nil {
+		a.clearScope(&a.raster)
 		return "", fmt.Errorf("PDF 병합 실패: %w", err)
 	}
-	return a.registerPDFToken(mergedPath), nil
+	return a.registerPDFToken(&a.raster, rasterPath), nil
 }
 
 // SaveRasterizedPDF builds a PDF from WebView-rendered JPEG pages.
-func (a *App) SaveRasterizedPDF(jpegBase64Pages []string, outputPath string, originalSize int64, targetBytes int64) (*pdfcomp.CompressResult, error) {
-	if a.ctx != nil {
-		runtime.EventsEmit(a.ctx, "compress-progress", ProgressEvent{
-			Percent: 90,
-			Message: "고강도 변환 페이지를 PDF로 조립 중...",
-		})
+func (a *App) SaveRasterizedPDF(jpegBase64Pages []string, pageDims []pdfcomp.PageDim, outputPath string, originalSize, targetBytes int64) (*pdfcomp.CompressResult, error) {
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
+	path := filepath.Clean(outputPath)
+	defer a.clearScope(&a.raster)
+	defer a.discardCandidate(path)
+	candidate, pending := a.pendingGoCandidates[path]
+	if pending {
+		if len(jpegBase64Pages) != candidate.result.PageCount {
+			return nil, fmt.Errorf("입력 파일의 페이지 수가 달라 저장을 중단했습니다 (압축 전 %d쪽, 래스터 변환 후 %d쪽)", candidate.result.PageCount, len(jpegBase64Pages))
+		}
+		originalSize = candidate.result.OriginalSize
 	}
-	res, err := pdfcomp.BuildPDFFromJPEGs(jpegBase64Pages, outputPath, originalSize)
+	a.reportProgress(90, "고강도 변환 페이지를 PDF로 조립 중...")
+	dir, err := a.raster.ensureDir("edupdf-raster-*")
 	if err != nil {
 		return nil, err
 	}
-	res.TargetBytes = pdfcomp.ResolveTargetBytes(targetBytes)
-	if a.ctx != nil {
-		runtime.EventsEmit(a.ctx, "compress-progress", ProgressEvent{
-			Percent: 100,
-			Message: "에듀파인 최적화 완료",
-		})
+	target := pdfcomp.ResolveTargetBytes(targetBytes)
+	result, err := pdfcomp.BuildPDFFromJPEGsWithOptions(jpegBase64Pages, pageDims, filepath.Join(dir, "rasterized.pdf"), originalSize, target)
+	if err != nil {
+		return nil, err
 	}
-	return res, nil
+	// The smaller file always satisfies at least the same targets. Prefer native on a tie.
+	if pending && candidate.result.CompressedSize <= result.CompressedSize {
+		result = candidate.result
+	}
+	result, err = a.saveCandidate(result, path, candidate.inputSnapshot, target)
+	if err == nil {
+		a.reportProgress(100, "에듀파인 최적화 완료")
+	}
+	return result, err
 }
 
 // OpenOutputFolder opens Windows Explorer highlighting the generated output file.

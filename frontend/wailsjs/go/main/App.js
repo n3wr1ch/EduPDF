@@ -10,6 +10,10 @@ export function CheckForUpdate() {
   return window['go']['main']['App']['CheckForUpdate']();
 }
 
+export function CleanupPreview() {
+  return window['go']['main']['App']['CleanupPreview']();
+}
+
 export function CompressAndMerge(arg1, arg2, arg3) {
   return window['go']['main']['App']['CompressAndMerge'](arg1, arg2, arg3);
 }
@@ -22,12 +26,20 @@ export function CreatePreviewFromSaved(arg1, arg2, arg3) {
   return window['go']['main']['App']['CreatePreviewFromSaved'](arg1, arg2, arg3);
 }
 
+export function DiscardGoCandidate(arg1) {
+  return window['go']['main']['App']['DiscardGoCandidate'](arg1);
+}
+
 export function GetAppVersion() {
   return window['go']['main']['App']['GetAppVersion']();
 }
 
 export function InspectFiles(arg1) {
   return window['go']['main']['App']['InspectFiles'](arg1);
+}
+
+export function InspectFilesWithWarnings(arg1) {
+  return window['go']['main']['App']['InspectFilesWithWarnings'](arg1);
 }
 
 export function LaunchPendingUpdate() {
@@ -42,12 +54,16 @@ export function PrepareMergedForRaster(arg1) {
   return window['go']['main']['App']['PrepareMergedForRaster'](arg1);
 }
 
-export function SaveRasterizedPDF(arg1, arg2, arg3, arg4) {
-  return window['go']['main']['App']['SaveRasterizedPDF'](arg1, arg2, arg3, arg4);
+export function SaveRasterizedPDF(arg1, arg2, arg3, arg4, arg5) {
+  return window['go']['main']['App']['SaveRasterizedPDF'](arg1, arg2, arg3, arg4, arg5);
 }
 
 export function SelectPDFFiles() {
   return window['go']['main']['App']['SelectPDFFiles']();
+}
+
+export function SelectPDFFilesWithWarnings() {
+  return window['go']['main']['App']['SelectPDFFilesWithWarnings']();
 }
 
 export function SelectSavePath(arg1) {

@@ -13,16 +13,19 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const (
-	DefaultOwner       = "n3wr1ch"
-	DefaultRepo        = "EduPDF"
-	DefaultAPIBaseURL  = "https://api.github.com"
-	DefaultReleasesURL = "https://github.com/n3wr1ch/EduPDF/releases/latest"
+	defaultBodyIdleTimeout = 30 * time.Second
+	DefaultOwner           = "n3wr1ch"
+	DefaultRepo            = "EduPDF"
+	DefaultAPIBaseURL      = "https://api.github.com"
+	DefaultReleasesURL     = "https://github.com/n3wr1ch/EduPDF/releases/latest"
 )
 
 // UpdateInfo describes the result of checking GitHub Releases for a newer version.
@@ -78,6 +81,7 @@ type Updater struct {
 	APIBaseURL           string
 	HTTPClient           *http.Client
 	AllowInsecureForTest bool
+	BodyIdleTimeout      time.Duration
 }
 
 // New creates an Updater configured for the EduPDF GitHub repository.
@@ -87,10 +91,11 @@ func New(currentVersion string) *Updater {
 		ver = "1.0.0"
 	}
 	return &Updater{
-		Owner:          DefaultOwner,
-		Repo:           DefaultRepo,
-		CurrentVersion: ver,
-		APIBaseURL:     DefaultAPIBaseURL,
+		BodyIdleTimeout: defaultBodyIdleTimeout,
+		Owner:           DefaultOwner,
+		Repo:            DefaultRepo,
+		CurrentVersion:  ver,
+		APIBaseURL:      DefaultAPIBaseURL,
 	}
 }
 
@@ -200,7 +205,6 @@ func SelectWindowsAsset(assets []ReleaseAsset) (ReleaseAsset, string, bool) {
 	var tier2Exe []ReleaseAsset
 	var tier3Zip []ReleaseAsset
 	var tier4Exe []ReleaseAsset
-	var tier5Exe []ReleaseAsset
 
 	for _, asset := range assets {
 		lower := strings.ToLower(strings.TrimSpace(asset.Name))
@@ -212,23 +216,28 @@ func SelectWindowsAsset(assets []ReleaseAsset) (ReleaseAsset, string, bool) {
 		if !isZip && !isExe {
 			continue
 		}
+		if isInstallerExecutable(lower) {
+			continue
+		}
 
 		isOtherOS := strings.Contains(lower, "linux") || strings.Contains(lower, "darwin") ||
 			strings.Contains(lower, "macos") || strings.Contains(lower, "osx")
-		isOtherArch := strings.Contains(lower, "arm64") || strings.Contains(lower, "386") || strings.Contains(lower, "x86")
-		isWindowsX64 := strings.Contains(lower, "windows") && (strings.Contains(lower, "x64") || strings.Contains(lower, "amd64"))
+		isX64, isWin, compatible := windowsAssetArchitecture(lower)
+		isWindowsX64 := isWin && isX64
+
+		if isOtherOS || !compatible {
+			continue
+		}
 
 		switch {
-		case isZip && isWindowsX64 && !isOtherOS && !isOtherArch:
+		case isZip && isWindowsX64:
 			tier1Zip = append(tier1Zip, asset)
-		case isExe && isWindowsX64 && !isOtherOS && !isOtherArch:
+		case isExe && isWindowsX64:
 			tier2Exe = append(tier2Exe, asset)
-		case isZip && !isOtherOS && !isOtherArch:
+		case isZip:
 			tier3Zip = append(tier3Zip, asset)
-		case isExe && !isOtherOS && !isOtherArch:
-			tier4Exe = append(tier4Exe, asset)
 		case isExe:
-			tier5Exe = append(tier5Exe, asset)
+			tier4Exe = append(tier4Exe, asset)
 		}
 	}
 
@@ -243,8 +252,6 @@ func SelectWindowsAsset(assets []ReleaseAsset) (ReleaseAsset, string, bool) {
 		chosen, found = tier3Zip[0], true
 	case len(tier4Exe) > 0:
 		chosen, found = tier4Exe[0], true
-	case len(tier5Exe) > 0:
-		chosen, found = tier5Exe[0], true
 	}
 
 	if !found {
@@ -253,6 +260,52 @@ func SelectWindowsAsset(assets []ReleaseAsset) (ReleaseAsset, string, bool) {
 
 	checksumURL := findChecksumURL(assets, chosen.Name)
 	return chosen, checksumURL, true
+}
+
+func isInstallerExecutable(lowerName string) bool {
+	tokens := strings.FieldsFunc(lowerName, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	for _, token := range tokens {
+		switch token {
+		case "install", "uninstall", "uninst", "nsis", "inno":
+			return true
+		}
+		if strings.HasSuffix(token, "setup") || strings.HasSuffix(token, "installer") {
+			return true
+		}
+	}
+	return false
+}
+
+// Split off a joined Windows prefix, keeping dotted versions and x86-64 aliases intact.
+var assetNameToken = regexp.MustCompile(`(windows|win)?(x86[-_]64|v?[0-9]+(?:\.[0-9]+)+|[^-_.]+)(?:[-_.]+|$)`)
+
+func windowsAssetArchitecture(lowerName string) (x64, isWin, compatible bool) {
+	isWin = strings.Contains(lowerName, "windows")
+	compatible = true
+	var win32 bool
+	for _, match := range assetNameToken.FindAllStringSubmatch(lowerName, -1) {
+		switch match[2] {
+		case "win":
+			isWin = true
+		case "amd64", "x64", "x86_64", "x86-64":
+			x64 = true
+		case "arm", "arm32", "arm64", "arm64ec", "aarch64", "armv7", "armv7l", "armhf", "armel",
+			"x86", "386", "i386", "i686":
+			compatible = false
+		case "32", "64":
+			if match[2] == "32" && match[1] != "" {
+				win32 = true
+			}
+		case "32bit":
+			win32 = true
+		default:
+			continue
+		}
+		isWin = isWin || match[1] != ""
+	}
+	return x64, isWin, compatible && (x64 || !win32)
 }
 
 func findChecksumURL(assets []ReleaseAsset, assetName string) string {
@@ -364,7 +417,9 @@ func (u *Updater) DownloadAndReplace(ctx context.Context, info *UpdateInfo, targ
 		Message: fmt.Sprintf("v%s 다운로드 서버 연결 중...", info.LatestVersion),
 	})
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.AssetURL, nil)
+	downloadCtx, cancelDownload := context.WithCancel(ctx)
+	defer cancelDownload()
+	req, err := http.NewRequestWithContext(downloadCtx, http.MethodGet, info.AssetURL, nil)
 	if err != nil {
 		return fmt.Errorf("다운로드 요청 생성 실패: %w", err)
 	}
@@ -444,8 +499,9 @@ func (u *Updater) DownloadAndReplace(ctx context.Context, info *UpdateInfo, targ
 	lastPercent := 5
 	lastEmit := time.Time{}
 
+	reader := u.idleReader(resp.Body, cancelDownload)
 	for {
-		n, readErr := resp.Body.Read(buf)
+		n, readErr := reader.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
 			if _, wErr := tmpFile.Write(chunk); wErr != nil {
@@ -640,7 +696,8 @@ func extractExeFromZip(zipPath string, exeDir string, onExtract func(extracted, 
 			continue
 		}
 		base := filepath.Base(norm)
-		if !strings.HasSuffix(strings.ToLower(base), ".exe") {
+		lowerBase := strings.ToLower(base)
+		if !strings.HasSuffix(lowerBase, ".exe") || isInstallerExecutable(lowerBase) {
 			continue
 		}
 		if strings.EqualFold(base, "에듀PDF.exe") {
@@ -721,22 +778,44 @@ func extractExeFromZip(zipPath string, exeDir string, onExtract func(extracted, 
 	return outPath, nil
 }
 
+type idleBodyReader struct {
+	io.Reader
+	timeout time.Duration
+	cancel  context.CancelFunc
+}
+
+func (r idleBodyReader) Read(p []byte) (int, error) {
+	timer := time.AfterFunc(r.timeout, r.cancel)
+	n, err := r.Reader.Read(p)
+	if !timer.Stop() {
+		return n, fmt.Errorf("다운로드 본문 수신 시간 초과: %w", context.DeadlineExceeded)
+	}
+	return n, err
+}
+
+func (u *Updater) idleReader(body io.Reader, cancel context.CancelFunc) idleBodyReader {
+	timeout := u.BodyIdleTimeout
+	if timeout <= 0 {
+		timeout = defaultBodyIdleTimeout
+	}
+	return idleBodyReader{body, timeout, cancel}
+}
+
 func (u *Updater) verifyDigest(ctx context.Context, info *UpdateInfo, actualHex string) error {
 	digest := strings.TrimSpace(info.AssetDigest)
-	if digest != "" {
-		lower := strings.ToLower(digest)
-		if strings.HasPrefix(lower, "sha256:") {
-			expected := strings.TrimSpace(strings.TrimPrefix(lower, "sha256:"))
-			if len(expected) == 64 && !strings.EqualFold(actualHex, expected) {
-				return fmt.Errorf("SHA-256 무결성 검증에 실패했습니다")
-			}
-			return nil
+	if expected, ok := strings.CutPrefix(strings.ToLower(digest), "sha256:"); ok {
+		if !isHex64(expected) {
+			return fmt.Errorf("SHA-256 해시 형식이 올바르지 않습니다")
 		}
+		if !strings.EqualFold(actualHex, expected) {
+			return fmt.Errorf("SHA-256 무결성 검증에 실패했습니다")
+		}
+		return nil
 	}
 
 	checksumURL := strings.TrimSpace(info.ChecksumURL)
 	if checksumURL == "" {
-		return nil
+		return fmt.Errorf("업데이트의 SHA-256 검증 정보가 없습니다")
 	}
 	if err := ValidateDownloadURL(checksumURL, u.AllowInsecureForTest); err != nil {
 		return err
@@ -751,7 +830,7 @@ func (u *Updater) verifyDigest(ctx context.Context, info *UpdateInfo, actualHex 
 	}
 	req.Header.Set("User-Agent", "EduPDF/"+NormalizeVersion(u.CurrentVersion))
 
-	resp, err := u.apiClient().Do(req)
+	resp, err := u.downloadClient(nil).Do(req)
 	if err != nil {
 		return fmt.Errorf("체크섬 파일을 내려받지 못했습니다: %w", err)
 	}
@@ -761,7 +840,7 @@ func (u *Updater) verifyDigest(ctx context.Context, info *UpdateInfo, actualHex 
 		return fmt.Errorf("체크섬 파일 서버 오류(HTTP %d)", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(u.idleReader(resp.Body, cancel), 1<<20))
 	if err != nil {
 		return fmt.Errorf("체크섬 파일을 읽지 못했습니다: %w", err)
 	}
@@ -788,17 +867,20 @@ func parseExpectedSHA256(content string, assetName string) (string, bool) {
 
 	for _, line := range nonEmpty {
 		fields := strings.Fields(line)
-		if len(fields) >= 2 && isHex64(fields[0]) {
-			name := strings.TrimPrefix(fields[len(fields)-1], "*")
-			if strings.EqualFold(filepath.Base(name), assetName) || strings.EqualFold(name, assetName) {
+		if !isHex64(fields[0]) {
+			continue
+		}
+		if len(fields) == 1 {
+			if len(nonEmpty) == 1 {
 				return strings.ToLower(fields[0]), true
 			}
+			continue
 		}
-	}
-
-	if len(nonEmpty) == 1 {
-		fields := strings.Fields(nonEmpty[0])
-		if len(fields) >= 1 && isHex64(fields[0]) {
+		name := strings.TrimPrefix(strings.TrimSpace(line[len(fields[0]):]), "*")
+		if strings.HasPrefix(name, "./") || strings.HasPrefix(name, `.\`) {
+			name = name[2:]
+		}
+		if strings.EqualFold(name, assetName) {
 			return strings.ToLower(fields[0]), true
 		}
 	}

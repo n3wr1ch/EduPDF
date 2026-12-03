@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,12 +34,28 @@ const (
 	// TargetPoomuiBytes is 4.75 MiB (safety margin below Edufine's 5 MB approval/품의 attachment limit, also < 5,000,000 bytes).
 	TargetPoomuiBytes int64 = 4_980_736
 
+	// TempOwnerMarker holds the PID of the process that owns a work directory.
+	TempOwnerMarker = ".edupdf.pid"
+
 	minImageBytesToProcess = 4096
 	maxStreamDecodeBytes   = 256 * 1024 * 1024
 	maxDecodedCacheBytes   = 256 << 20
 	estimateMarginBytes    = 256 * 1024
 	maxParallelWorkers     = 8
 )
+
+// NewOwnedTempDir creates a temporary work directory with a marker for startup cleanup.
+func NewOwnedTempDir(pattern string) (string, error) {
+	dir, err := os.MkdirTemp("", pattern)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, TempOwnerMarker), []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
+}
 
 // ResolveTargetBytes normalizes a target byte budget; non-positive values default to TargetEdufineBytes.
 func ResolveTargetBytes(targetBytes int64) int64 {
@@ -117,8 +135,11 @@ func InspectFile(path string) (PDFFileInfo, error) {
 			return PDFFileInfo{}, fmt.Errorf("유효한 이미지 파일이 아닙니다 (%s)", filepath.Base(path))
 		}
 
+		if exceedsPixelLimit(cfg.Width, cfg.Height) {
+			return PDFFileInfo{}, pixelLimitError(path)
+		}
 		return PDFFileInfo{
-			Path:      path,
+			Path:      filepath.Clean(path),
 			Name:      filepath.Base(path),
 			Size:      info.Size(),
 			PageCount: 1,
@@ -136,7 +157,7 @@ func InspectFile(path string) (PDFFileInfo, error) {
 	}
 
 	return PDFFileInfo{
-		Path:      path,
+		Path:      filepath.Clean(path),
 		Name:      filepath.Base(path),
 		Size:      info.Size(),
 		PageCount: pageCount,
@@ -155,8 +176,8 @@ func countPagesRelaxed(path string) (int, error) {
 	return api.PageCount(context.Background(), f, conf)
 }
 
-func edufinePassSchedule() []passSpec {
-	return []passSpec{
+func passScheduleForTarget(targetBytes int64) []passSpec {
+	passes := []passSpec{
 		{DPI: 0, Quality: 85},
 		{DPI: 200, Quality: 82},
 		{DPI: 150, Quality: 74},
@@ -164,6 +185,10 @@ func edufinePassSchedule() []passSpec {
 		{DPI: 95, Quality: 50},
 		{DPI: 75, Quality: 38},
 	}
+	if targetBytes <= TargetPoomuiBytes {
+		passes = append(passes, passSpec{DPI: 60, Quality: 32})
+	}
+	return passes
 }
 
 // CompressAndMerge merges inputPaths (if >1) and optimizes for Edufine (<= 9.5 MB).
@@ -194,7 +219,7 @@ func CompressAndMergeWithTarget(inputPaths []string, outputPath string, targetBy
 		originalSize += st.Size()
 	}
 
-	workDir, err := os.MkdirTemp("", "edupdf-*")
+	workDir, err := NewOwnedTempDir("edupdf-*")
 	if err != nil {
 		return nil, fmt.Errorf("임시 작업 폴더 생성 실패: %w", err)
 	}
@@ -223,7 +248,7 @@ func CompressAndMergeWithTarget(inputPaths []string, outputPath string, targetBy
 		return nil, fmt.Errorf("원본 확인 실패: %w", err)
 	}
 
-	passes := edufinePassSchedule()
+	passes := passScheduleForTarget(targetBytes)
 	bestPath := srcPath
 	bestSize := srcStat.Size()
 	bestDPI := 0
@@ -234,7 +259,7 @@ func CompressAndMergeWithTarget(inputPaths []string, outputPath string, targetBy
 
 	ctx, err := readPDFContext(srcPath)
 	if err == nil {
-		jobs, totalImageRawBytes, totalDecodedBytes := collectImageJobs(ctx)
+		jobs, totalImageRawBytes, totalDecodedBytes, hasDuplicateCandidates := collectImageJobs(ctx)
 		defer func() {
 			for i := range jobs {
 				jobs[i].decoded = nil
@@ -273,9 +298,10 @@ func CompressAndMergeWithTarget(inputPaths []string, outputPath string, targetBy
 				results, totalImgBytes := encodePassParallel(jobs, spec, useDecodedCache)
 				estimatedSize := nonImageOverhead + totalImgBytes
 				isFinalPass := idx == len(passes)-1
-				mayShrinkNonImage := idx == 0 && nonImageOverhead > targetBytes/2
+				measureFirst := idx == 0 && (totalImgBytes <= targetBytes || nonImageOverhead > targetBytes/2 ||
+					hasDuplicateCandidates || hasDuplicateEncodedResults(jobs, results))
 
-				if estimatedSize > targetBytes+margin && !isFinalPass && !mayShrinkNonImage {
+				if estimatedSize > targetBytes+margin && !isFinalPass && !measureFirst {
 					continue
 				}
 
@@ -294,9 +320,7 @@ func CompressAndMergeWithTarget(inputPaths []string, outputPath string, targetBy
 					continue
 				}
 
-				if adjusted := size - totalImgBytes; adjusted >= 0 {
-					nonImageOverhead = adjusted
-				}
+				nonImageOverhead = max(0, size-effectiveImageBytes(jobs, results))
 
 				if !hasBest || size < bestSize {
 					bestPath = passOut
@@ -319,14 +343,16 @@ func CompressAndMergeWithTarget(inputPaths []string, outputPath string, targetBy
 		bestPath = srcPath
 		bestSize = originalSize
 		bestPageCount = 0
+		bestDPI, bestQuality = 0, 0
 	} else if (len(inputPaths) > 1 || singleImageInput) && srcStat.Size() < bestSize {
 		bestPath = srcPath
 		bestSize = srcStat.Size()
 		bestPageCount = 0
+		bestDPI, bestQuality = 0, 0
 	}
 
 	reportProgress(onProgress, 92, "최종 PDF 파일 저장 중...")
-	if err := copyFileAtomic(bestPath, outputPath); err != nil {
+	if err := CopyFileAtomic(bestPath, outputPath); err != nil {
 		return nil, fmt.Errorf("결과 파일 저장 실패: %w", err)
 	}
 
@@ -375,12 +401,12 @@ func MergeFiles(inputPaths []string, outPath string) error {
 	}
 
 	if !hasImage && len(inputPaths) == 1 {
-		return copyFileAtomic(inputPaths[0], outPath)
+		return CopyFileAtomic(inputPaths[0], outPath)
 	}
 
 	resolvedPaths := inputPaths
 	if hasImage {
-		workDir, err := os.MkdirTemp("", "edupdf-imgprep-*")
+		workDir, err := NewOwnedTempDir("edupdf-imgprep-*")
 		if err != nil {
 			return fmt.Errorf("임시 작업 폴더 생성 실패: %w", err)
 		}
@@ -394,7 +420,7 @@ func MergeFiles(inputPaths []string, outPath string) error {
 	}
 
 	if len(resolvedPaths) == 1 {
-		return copyFileAtomic(resolvedPaths[0], outPath)
+		return CopyFileAtomic(resolvedPaths[0], outPath)
 	}
 
 	conf := newRelaxedConfig()
@@ -413,6 +439,7 @@ const (
 type imageJob struct {
 	objNr                 int
 	origRawLen            int
+	duplicate             bool
 	w                     int
 	h                     int
 	hasSMask              bool
@@ -448,11 +475,13 @@ func readPDFContext(srcPath string) (*model.Context, error) {
 	return api.ReadAndValidate(context.Background(), f, newRelaxedConfig())
 }
 
-func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64) {
+func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64, bool) {
 	maskObjNrs := collectMaskObjectNumbers(ctx)
+	imageGroups := make(map[[sha256.Size]byte][]types.Dict)
 	var jobs []imageJob
 	var totalOrigRaw int64
 	var totalDecoded int64
+	var hasDuplicateCandidates bool
 
 	for objNr, entry := range ctx.XRefTable.Table {
 		if entry == nil || entry.Free || maskObjNrs[objNr] {
@@ -479,7 +508,7 @@ func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64) {
 		}
 
 		w, h, ok := resolveImageDimensions(ctx, &sd)
-		if !ok || (w <= 64 && h <= 64) {
+		if !ok || exceedsPixelLimit(w, h) || (w <= 64 && h <= 64) {
 			continue
 		}
 		if smaskHasMatte(ctx, &sd) {
@@ -496,12 +525,13 @@ func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64) {
 		}
 
 		fpl := nonCryptFilters(&sd)
+		mask, _ := sd.Dict.Find("SMask")
 		job := imageJob{
 			objNr:          objNr,
 			origRawLen:     len(sd.Raw),
 			w:              w,
 			h:              h,
-			hasSMask:       sd.Dict.HasEntry("SMask"),
+			hasSMask:       mask != nil && mask != types.Name("None"),
 			isStrip:        isTiledStripImage(w, h),
 			isGray:         isGray,
 			colorComp:      comp,
@@ -518,12 +548,11 @@ func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64) {
 			job.rawBytes = sd.Raw
 			job.dctColorTransformZero = hasDCTColorTransformZero(ctx, &sd)
 		case len(fpl) == 0 || (len(fpl) == 1 && fpl[0].Name == "FlateDecode"):
-			bpc := 8
-			if bpcPtr := sd.IntEntry("BitsPerComponent"); bpcPtr != nil {
-				bpc = *bpcPtr
-			}
-			if bpc != 8 {
-				continue
+			if obj, found := sd.Dict.Find("BitsPerComponent"); found {
+				value, err := ctx.DereferenceInteger(obj)
+				if err != nil || value == nil || *value != 8 {
+					continue
+				}
 			}
 			job.mode = decodeRawOrFlate
 			sdCopy := sd
@@ -534,16 +563,41 @@ func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64) {
 			continue
 		}
 
-		bytesPerPixel := int64(4)
-		if job.isGray {
-			bytesPerPixel = 1
+		// A potential match warrants measuring Q85. Only OptimizeContext
+		// determines which image objects actually disappear from the output.
+		if !hasDuplicateCandidates {
+			hash := sha256.Sum256(sd.Raw)
+			dict := jpegBaseDict(sd.Dict)
+			for _, other := range imageGroups[hash] {
+				if equal, err := model.EqualObjects(context.Background(), other, dict, ctx.XRefTable, nil); err == nil && equal {
+					hasDuplicateCandidates = true
+					break
+				}
+			}
+			imageGroups[hash] = append(imageGroups[hash], dict)
 		}
 		totalOrigRaw += int64(job.origRawLen)
-		totalDecoded += int64(w) * int64(h) * bytesPerPixel
+		totalDecoded += job.decodedBytes()
 		jobs = append(jobs, job)
 	}
 
-	return jobs, totalOrigRaw, totalDecoded
+	return jobs, totalOrigRaw, totalDecoded, hasDuplicateCandidates
+}
+
+func (job *imageJob) decodedBytes() int64 {
+	pixels := int64(job.w) * int64(job.h)
+	if job.isGray {
+		return pixels
+	}
+	return pixels * 4
+}
+
+func jpegBaseDict(source types.Dict) types.Dict {
+	dict := source.Clone().(types.Dict)
+	for _, key := range [...]string{"Interpolate", "DecodeParms", "Decode", "Intent", "ColorTransform", "Length"} {
+		dict.Delete(key)
+	}
+	return dict
 }
 
 func decodeJobImage(job *imageJob) (image.Image, bool, bool) {
@@ -685,6 +739,9 @@ func encodePassParallel(jobs []imageJob, spec passSpec, useDecodedCache bool) ([
 			results[i] = encodeOneJob(&jobs[i], maxLongEdge, spec.Quality, useDecodedCache)
 		}
 	} else {
+		// A job larger than the budget runs alone.
+		available := int64(maxDecodedCacheBytes)
+		budget := sync.NewCond(&sync.Mutex{})
 		var nextIdx atomic.Int64
 		var wg sync.WaitGroup
 		wg.Add(workers)
@@ -696,22 +753,64 @@ func encodePassParallel(jobs []imageJob, spec passSpec, useDecodedCache bool) ([
 					if idx >= len(jobs) {
 						return
 					}
+					weight := min(jobs[idx].decodedBytes(), int64(maxDecodedCacheBytes))
+					budget.L.Lock()
+					for weight > available {
+						budget.Wait()
+					}
+					available -= weight
+					budget.L.Unlock()
 					results[idx] = encodeOneJob(&jobs[idx], maxLongEdge, spec.Quality, useDecodedCache)
+					budget.L.Lock()
+					available += weight
+					budget.Broadcast()
+					budget.L.Unlock()
 				}
 			}()
 		}
 		wg.Wait()
 	}
 
+	return results, effectiveImageBytes(jobs, results)
+}
+
+func hasDuplicateEncodedResults(jobs []imageJob, results []encodedImageResult) bool {
+	if len(jobs) < 2 {
+		return false
+	}
+	type imageKey struct {
+		hash   [sha256.Size]byte
+		w, h   int
+		isGray bool
+	}
+	seen := make(map[imageKey]struct{})
+	for i := range jobs {
+		r := results[i]
+		if !r.changed {
+			continue
+		}
+		key := imageKey{sha256.Sum256(r.jpegBytes), r.newW, r.newH, r.isGray}
+		if _, ok := seen[key]; ok {
+			return true
+		}
+		seen[key] = struct{}{}
+	}
+	return false
+}
+
+func effectiveImageBytes(jobs []imageJob, results []encodedImageResult) int64 {
 	var totalImgBytes int64
 	for i := range jobs {
+		if jobs[i].duplicate {
+			continue
+		}
 		if results[i].changed {
 			totalImgBytes += int64(len(results[i].jpegBytes))
 		} else {
 			totalImgBytes += int64(jobs[i].origRawLen)
 		}
 	}
-	return results, totalImgBytes
+	return totalImgBytes
 }
 
 func applyEncodedResultsAndWrite(ctx *model.Context, jobs []imageJob, results []encodedImageResult, outPath string) (int64, int, error) {
@@ -737,7 +836,7 @@ func applyEncodedResultsAndWrite(ctx *model.Context, jobs []imageJob, results []
 		updated.StreamLengthObjNr = nil
 		updated.FilterPipeline = []types.PDFFilter{{Name: "DCTDecode"}}
 
-		newDict := updated.Dict.Clone().(types.Dict)
+		newDict := jpegBaseDict(updated.Dict)
 		newDict.Update("Filter", types.Name("DCTDecode"))
 		newDict.Update("Width", types.Integer(res.newW))
 		newDict.Update("Height", types.Integer(res.newH))
@@ -748,11 +847,6 @@ func applyEncodedResultsAndWrite(ctx *model.Context, jobs []imageJob, results []
 			newDict.Update("ColorSpace", types.Name("DeviceRGB"))
 		}
 		newDict.Update("Length", types.Integer(l))
-		newDict.Delete("DecodeParms")
-		newDict.Delete("Decode")
-		newDict.Delete("Intent")
-		newDict.Delete("ColorTransform")
-		newDict.Delete("Interpolate")
 		updated.Dict = newDict
 
 		entry.Object = updated
@@ -761,6 +855,9 @@ func applyEncodedResultsAndWrite(ctx *model.Context, jobs []imageJob, results []
 	c := context.Background()
 	if err := api.OptimizeContext(c, ctx); err != nil {
 		return 0, 0, err
+	}
+	for i := range jobs {
+		jobs[i].duplicate = ctx.Optimize != nil && ctx.Optimize.DuplicateImages[jobs[i].objNr] != nil
 	}
 
 	if err := api.WriteContextFile(c, ctx, outPath); err != nil {
@@ -828,6 +925,10 @@ func isFlateDCTPipeline(sd *types.StreamDict) bool {
 
 func decodeJPEGBytes(rawJPEG []byte, w, h, expectedComp int, decodeInverted bool, dctColorTransformZero bool) (image.Image, bool, bool) {
 	if expectedComp == 3 && dctColorTransformZero && !hasAdobeAPP14(rawJPEG) {
+		return nil, false, false
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(rawJPEG))
+	if err != nil || cfg.Width != w || cfg.Height != h {
 		return nil, false, false
 	}
 	img, err := jpeg.Decode(bytes.NewReader(rawJPEG))
@@ -1201,8 +1302,19 @@ func resizeIfNeeded(src image.Image, maxLongEdge int, isGray bool, isStrip bool)
 	return dst
 }
 
+type PageDim struct {
+	WidthPt  float64 `json:"widthPt"`
+	HeightPt float64 `json:"heightPt"`
+}
+
 // BuildPDFFromJPEGs assembles base64-encoded JPEG pages into a multi-page PDF.
 func BuildPDFFromJPEGs(jpegBase64Pages []string, outputPath string, originalSize int64) (*CompressResult, error) {
+	return BuildPDFFromJPEGsWithOptions(jpegBase64Pages, nil, outputPath, originalSize, TargetEdufineBytes)
+}
+
+// BuildPDFFromJPEGsWithOptions preserves page sizes in points and measures the assembled PDF.
+func BuildPDFFromJPEGsWithOptions(jpegBase64Pages []string, pageDims []PageDim, outputPath string, originalSize, targetBytes int64) (*CompressResult, error) {
+	targetBytes = ResolveTargetBytes(targetBytes)
 	if len(jpegBase64Pages) == 0 {
 		return nil, fmt.Errorf("PDF로 변환할 이미지 페이지가 없습니다")
 	}
@@ -1210,13 +1322,14 @@ func BuildPDFFromJPEGs(jpegBase64Pages []string, outputPath string, originalSize
 		return nil, fmt.Errorf("저장 경로가 비어 있습니다")
 	}
 
-	workDir, err := os.MkdirTemp("", "edupdf-raster-*")
+	workDir, err := NewOwnedTempDir("edupdf-raster-*")
 	if err != nil {
 		return nil, fmt.Errorf("임시 폴더 생성 실패: %w", err)
 	}
 	defer os.RemoveAll(workDir)
 
 	jpgPaths := make([]string, 0, len(jpegBase64Pages))
+	dims := make([]types.Dim, len(jpegBase64Pages))
 	for i, raw := range jpegBase64Pages {
 		payload := raw
 		if idx := strings.Index(payload, ","); idx != -1 && strings.HasPrefix(payload[:idx], "data:") {
@@ -1226,6 +1339,21 @@ func BuildPDFFromJPEGs(jpegBase64Pages []string, outputPath string, originalSize
 		if err != nil {
 			return nil, fmt.Errorf("페이지 %d 디코딩 실패: %w", i+1, err)
 		}
+		cfg, err := jpeg.DecodeConfig(bytes.NewReader(imgBytes))
+		if err != nil {
+			return nil, fmt.Errorf("페이지 %d JPEG 확인 실패: %w", i+1, err)
+		}
+		dim := *types.PaperSize["A4"]
+		if cfg.Width > cfg.Height {
+			dim.Width, dim.Height = dim.Height, dim.Width
+		}
+		if i < len(pageDims) {
+			d := pageDims[i]
+			if d.WidthPt > 0 && d.HeightPt > 0 && !math.IsInf(d.WidthPt, 0) && !math.IsInf(d.HeightPt, 0) {
+				dim = types.Dim{Width: d.WidthPt, Height: d.HeightPt}
+			}
+		}
+		dims[i] = dim
 		jpgPath := filepath.Join(workDir, fmt.Sprintf("page_%04d.jpg", i+1))
 		if err := os.WriteFile(jpgPath, imgBytes, 0o600); err != nil {
 			return nil, fmt.Errorf("임시 이미지 저장 실패: %w", err)
@@ -1233,16 +1361,41 @@ func BuildPDFFromJPEGs(jpegBase64Pages []string, outputPath string, originalSize
 		jpgPaths = append(jpgPaths, jpgPath)
 	}
 
-	tempOut := filepath.Join(workDir, "rasterized.pdf")
-	imp := api.DefaultImportConfig()
-	conf := newRelaxedConfig()
-	conf.Cmd = model.IMPORTIMAGES
-
-	if err := api.ImportImagesFile(context.Background(), jpgPaths, tempOut, imp, conf); err != nil {
-		return nil, fmt.Errorf("이미지 PDF 생성 실패: %w", err)
+	var parts []string
+	for start := 0; start < len(jpgPaths); {
+		end := start + 1
+		for end < len(dims) && dims[end] == dims[start] {
+			end++
+		}
+		part := filepath.Join(workDir, fmt.Sprintf("part_%d.pdf", start))
+		imp := api.DefaultImportConfig()
+		imp.PageDim = &dims[start]
+		imp.UserDim = true
+		imp.Pos = types.Center
+		imp.Scale = 1
+		imp.ScaleAbs = false
+		imp.InpUnit = types.POINTS
+		conf := newRelaxedConfig()
+		conf.Cmd = model.IMPORTIMAGES
+		if err := api.ImportImagesFile(context.Background(), jpgPaths[start:end], part, imp, conf); err != nil {
+			return nil, fmt.Errorf("이미지 PDF 생성 실패: %w", err)
+		}
+		parts = append(parts, part)
+		start = end
+	}
+	tempOut := parts[0]
+	if len(parts) > 1 {
+		tempOut = filepath.Join(workDir, "rasterized.pdf")
+		conf := newRelaxedConfig()
+		conf.Cmd = model.MERGECREATE
+		conf.CreateBookmarks = false
+		conf.MergeBookmarkMode = model.MergeBookmarkModePreserve
+		if err := api.MergeCreateFile(context.Background(), parts, tempOut, false, conf); err != nil {
+			return nil, err
+		}
 	}
 
-	if err := copyFileAtomic(tempOut, outputPath); err != nil {
+	if err := CopyFileAtomic(tempOut, outputPath); err != nil {
 		return nil, fmt.Errorf("결과 PDF 저장 실패: %w", err)
 	}
 
@@ -1255,17 +1408,18 @@ func BuildPDFFromJPEGs(jpegBase64Pages []string, outputPath string, originalSize
 		OutputPath:          outputPath,
 		OriginalSize:        originalSize,
 		CompressedSize:      st.Size(),
-		TargetBytes:         TargetEdufineBytes,
+		TargetBytes:         targetBytes,
 		PageCount:           len(jpgPaths),
 		Passes:              1,
 		UsedDPI:             0,
 		UsedQuality:         0,
-		NeedsRasterFallback: false,
+		NeedsRasterFallback: st.Size() > targetBytes,
 		Engine:              "webview-raster",
 	}, nil
 }
 
-func copyFileAtomic(src, dst string) error {
+// CopyFileAtomic stages a copy next to dst before replacing it.
+func CopyFileAtomic(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -1275,18 +1429,26 @@ func copyFileAtomic(src, dst string) error {
 	}
 	defer in.Close()
 
-	tmp := dst + ".tmp"
-	out, err := os.Create(tmp)
+	out, err := os.CreateTemp(filepath.Dir(dst), ".edupdf-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
+	defer os.Remove(tmp)
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
-		os.Remove(tmp)
 		return err
 	}
 	if err := out.Close(); err != nil {
-		os.Remove(tmp)
+		return err
+	}
+	perm := os.FileMode(0o644)
+	if st, err := os.Stat(dst); err == nil {
+		perm = st.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Chmod(tmp, perm); err != nil {
 		return err
 	}
 	return os.Rename(tmp, dst)

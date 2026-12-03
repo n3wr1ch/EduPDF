@@ -13,7 +13,10 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
@@ -1114,7 +1117,7 @@ func TestSkipUnsupportedDCTColorSpaceAndSMaskMatte(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read inPDF: %v", err)
 		}
-		jobs, _, _ := collectImageJobs(ctx)
+		jobs, _, _, _ := collectImageJobs(ctx)
 		if len(jobs) != 0 {
 			t.Fatalf("expected Lab DCT image to be skipped, got %d job(s)", len(jobs))
 		}
@@ -1179,7 +1182,7 @@ func TestSkipUnsupportedDCTColorSpaceAndSMaskMatte(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read inPDF: %v", err)
 		}
-		jobs, _, _ := collectImageJobs(ctx)
+		jobs, _, _, _ := collectImageJobs(ctx)
 		if len(jobs) != 0 {
 			t.Fatalf("expected SMask with /Matte image to be skipped, got %d job(s)", len(jobs))
 		}
@@ -1235,5 +1238,515 @@ func TestCompressPoomuiUnder5MB(t *testing.T) {
 	}
 	if res.NeedsRasterFallback {
 		t.Fatalf("expected NeedsRasterFallback=false, got true")
+	}
+}
+
+func TestRasterFallbackA4Dimensions(t *testing.T) {
+	dir := t.TempDir()
+	var b bytes.Buffer
+	if err := jpeg.Encode(&b, makeScannedPageImage(42, 180, 120), nil); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "page.pdf")
+	if _, err := BuildPDFFromJPEGs([]string{base64.StdEncoding.EncodeToString(b.Bytes())}, out, 0); err != nil {
+		t.Fatal(err)
+	}
+	dims, err := api.PageDimsFile(context.Background(), out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a4 := types.PaperSize["A4"]
+	if dims[0].Width != a4.Height || dims[0].Height != a4.Width {
+		t.Fatalf("got %v want A4 landscape", dims)
+	}
+}
+
+func TestCopyAtomicProtectsSiblingAndCleansFailure(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	dst := filepath.Join(dir, "dst")
+	if err := os.WriteFile(src, []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst+".tmp", []byte("mine"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CopyFileAtomic(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dst + ".tmp"); string(got) != "mine" {
+		t.Error("overwrote or removed sibling")
+	}
+	blocked := filepath.Join(dir, "directory")
+	if err := os.Mkdir(blocked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := CopyFileAtomic(src, blocked); err == nil {
+		t.Fatal("expected rename failure")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 4 {
+		t.Fatalf("rename left temporary file: %v", entries)
+	}
+}
+
+func TestCopyFileAtomicKeepsReadablePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.pdf")
+	if err := os.WriteFile(src, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		existing bool
+		want     os.FileMode
+	}{{"new", false, 0o644}, {"existing", true, 0o640}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := filepath.Join(dir, tc.name+".pdf")
+			if tc.existing {
+				if err := os.WriteFile(dst, []byte("original"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dst, tc.want); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := CopyFileAtomic(src, dst); err != nil {
+				t.Fatal(err)
+			}
+			st, err := os.Stat(dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := st.Mode().Perm(); got != tc.want {
+				t.Errorf("permissions = %#o, want %#o", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCollectImagesChecksDimensionsMaskAndIndirectDepth(t *testing.T) {
+	p := buildLargeScannedPDF(t, t.TempDir(), "scan", 1, 240, 240)
+	for _, tc := range []string{"pixels", "none", "indirect1"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx, err := readPDFContext(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range ctx.Table {
+				sd, ok := entry.Object.(types.StreamDict)
+				if !ok || !sd.Image() {
+					continue
+				}
+				switch tc {
+				case "pixels":
+					sd.Dict.Update("Width", types.Integer(1000001))
+				case "none":
+					sd.Dict.Update("SMask", types.Name("None"))
+				case "indirect1":
+					ref, err := ctx.IndRefForNewObject(types.Integer(1))
+					if err != nil {
+						t.Fatal(err)
+					}
+					sd.Dict.Update("BitsPerComponent", *ref)
+				}
+			}
+			jobs, _, _, _ := collectImageJobs(ctx)
+			if tc == "none" {
+				if len(jobs) != 1 || jobs[0].hasSMask {
+					t.Error("SMask None treated as mask")
+				}
+			} else if len(jobs) != 0 {
+				t.Errorf("unexpected %d jobs", len(jobs))
+			}
+		})
+	}
+}
+
+func TestSmallBudgetUsesSeventhPass(t *testing.T) {
+	dir := t.TempDir()
+	p := buildLargeScannedPDF(t, dir, "scan", 1, 240, 240)
+	r, err := CompressAndMergeWithTarget([]string{p}, filepath.Join(dir, "out.pdf"), 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Passes != 7 {
+		t.Fatalf("got %d passes, want 7", r.Passes)
+	}
+}
+
+func TestOriginalCandidateHasNoLossySettings(t *testing.T) {
+	dir := t.TempDir()
+	// This minimal page is smaller than a pdfcpu rewrite, independent of its timestamp.
+	var pdf bytes.Buffer
+	pdf.WriteString("%PDF-1.4\n")
+	objects := []string{"<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Count 1 /Kids [3 0 R] >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] /Resources << >> >>"}
+	var offsets []int
+	for i, obj := range objects {
+		offsets = append(offsets, pdf.Len())
+		fmt.Fprintf(&pdf, "%d 0 obj\n%s\nendobj\n", i+1, obj)
+	}
+	xref := pdf.Len()
+	pdf.WriteString("xref\n0 4\n0000000000 65535 f \n")
+	for _, pos := range offsets {
+		fmt.Fprintf(&pdf, "%010d 00000 n \n", pos)
+	}
+	fmt.Fprintf(&pdf, "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xref)
+	p := filepath.Join(dir, "tiny.pdf")
+	if err := os.WriteFile(p, pdf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := CompressAndMerge([]string{p}, filepath.Join(dir, "out.pdf"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.OriginalSize != r.CompressedSize || r.UsedQuality != 0 || r.UsedDPI != 0 {
+		t.Fatalf("expected unchanged PDF with zero settings: %+v", r)
+	}
+}
+
+func duplicateImagesPDF(t *testing.T, dir string, pages int) string {
+	t.Helper()
+	p := buildLargeScannedPDF(t, dir, "repeated", pages, 400, 500)
+	ctx, err := readPDFContext(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first *types.StreamDict
+	for _, entry := range ctx.Table {
+		sd, ok := entry.Object.(types.StreamDict)
+		if !ok || !sd.Image() {
+			continue
+		}
+		if first == nil {
+			first = &sd
+		} else {
+			entry.Object = *first
+		}
+	}
+	p = filepath.Join(dir, "duplicates.pdf")
+	if err := api.WriteContextFile(context.Background(), ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func measureDuplicateImagePass(t *testing.T, dir, p string, spec passSpec, inputImages, writtenImages int) int64 {
+	t.Helper()
+	ctx, err := readPDFContext(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, _, _, _ := collectImageJobs(ctx)
+	if len(jobs) != inputImages {
+		t.Fatalf("fixture has %d jobs, want %d", len(jobs), inputImages)
+	}
+	encoded, _ := encodePassParallel(jobs, spec, false)
+	var encodedBytes int64
+	for _, result := range encoded {
+		encodedBytes += int64(len(result.jpegBytes))
+	}
+	out := filepath.Join(dir, fmt.Sprintf("measured-%d.pdf", spec.Quality))
+	measured, _, err := applyEncodedResultsAndWrite(ctx, jobs, encoded, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inputImages == 3 && writtenImages == 1 && encodedBytes < 2*(measured+500) {
+		t.Fatalf("fixture not duplicated: encoded %d measured %d", encodedBytes, measured)
+	}
+	written, err := readPDFContext(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	for _, entry := range written.Table {
+		if sd, ok := entry.Object.(types.StreamDict); ok && sd.Image() {
+			count++
+		}
+	}
+	if count != writtenImages {
+		t.Fatalf("Q%d wrote %d image objects, want %d", spec.Quality, count, writtenImages)
+	}
+	return measured
+}
+
+func TestDuplicateImagesMeasureHighQualityPass(t *testing.T) {
+	dir := t.TempDir()
+	p := duplicateImagesPDF(t, dir, 3)
+	target := measureDuplicateImagePass(t, dir, p, passSpec{Quality: 85}, 3, 1) + 500
+	r, err := CompressAndMergeWithTarget([]string{p}, filepath.Join(dir, "out.pdf"), target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Passes != 1 || r.UsedQuality != 85 || r.CompressedSize > target {
+		t.Fatalf("Q85 fits %d, got %+v", target, r)
+	}
+}
+
+func samePixelsDifferentFlatePDF(t *testing.T, dir string) string {
+	t.Helper()
+	ctx, err := readPDFContext(duplicateImagesPDF(t, dir, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Repack only one copy of the scan with an uncompressed Deflate block.
+	// Both streams still use FlateDecode and expand to the same pixel data.
+	for _, entry := range ctx.Table {
+		sd, ok := entry.Object.(types.StreamDict)
+		if !ok || !sd.Image() || !sd.HasSoleFilterNamed("FlateDecode") {
+			continue
+		}
+		pixels, err := decompressZlib(sd.Raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		zw, err := zlib.NewWriterLevel(&buf, zlib.NoCompression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := zw.Write(pixels); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Equal(sd.Raw, buf.Bytes()) {
+			t.Fatal("fixture needs distinct Flate streams")
+		}
+		sd.Dict = sd.Dict.Clone().(types.Dict)
+		sd.Raw = buf.Bytes()
+		sd.Content = nil
+		length := int64(buf.Len())
+		sd.StreamLength = &length
+		sd.StreamLengthObjNr = nil
+		sd.Update("Length", types.Integer(length))
+		entry.Object = sd
+		p := filepath.Join(dir, "same-pixels.pdf")
+		if err := api.WriteContextFile(context.Background(), ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	t.Fatal("fixture needs a Flate image")
+	return ""
+}
+
+func TestEquivalentFlateStreamsKeepFittingQ85(t *testing.T) {
+	dir := t.TempDir()
+	p := samePixelsDifferentFlatePDF(t, dir)
+	q85 := measureDuplicateImagePass(t, dir, p, passSpec{Quality: 85}, 2, 1)
+	target := q85 + 500
+	r, err := CompressAndMergeWithTarget([]string{p}, filepath.Join(dir, "out.pdf"), target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("Q85=%d target=%d saved=%d quality=%d passes=%d", q85, target, r.CompressedSize, r.UsedQuality, r.Passes)
+	if r.Passes != 1 || r.UsedQuality != 85 || r.UsedDPI != 0 || r.PageCount != 2 || r.CompressedSize > target {
+		t.Fatalf("fitting Q85 should preserve both pages in one pass, got %+v", r)
+	}
+}
+
+func TestSamePixelsDifferentFlateMeasureQ82(t *testing.T) {
+	dir := t.TempDir()
+	checkFittingQ82(t, dir, samePixelsDifferentFlatePDF(t, dir), 2, 1)
+}
+
+func TestDuplicateImagesMeasureSecondPassWhenFirstMisses(t *testing.T) {
+	dir := t.TempDir()
+	p := duplicateImagesPDF(t, dir, 3)
+	checkFittingQ82(t, dir, p, 3, 1)
+}
+
+func checkFittingQ82(t *testing.T, dir, p string, inputImages, writtenImages int) {
+	t.Helper()
+	q85 := measureDuplicateImagePass(t, dir, p, passSpec{Quality: 85}, inputImages, writtenImages)
+	q82 := measureDuplicateImagePass(t, dir, p, passSpec{DPI: 200, Quality: 82}, inputImages, writtenImages)
+	target := q82 + 200
+	if q85 <= target {
+		t.Fatalf("fixture needs Q85 over target: Q85=%d Q82=%d target=%d", q85, q82, target)
+	}
+	r, err := CompressAndMergeWithTarget([]string{p}, filepath.Join(dir, "out.pdf"), target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("Q85=%d Q82=%d target=%d saved=%d quality=%d passes=%d", q85, q82, target, r.CompressedSize, r.UsedQuality, r.Passes)
+	if r.UsedQuality != 82 || r.UsedDPI != 200 || r.Passes != 2 || r.CompressedSize > target {
+		t.Fatalf("Q82 fits target, got %+v", r)
+	}
+}
+
+func TestDuplicateImagesWithExplicitDefaultInterpolateKeepQ82(t *testing.T) {
+	dir := t.TempDir()
+	ctx, err := readPDFContext(duplicateImagesPDF(t, dir, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	explicit := false
+	for _, entry := range ctx.Table {
+		if sd, ok := entry.Object.(types.StreamDict); ok && sd.Image() {
+			sd.Dict = sd.Dict.Clone().(types.Dict)
+			sd.Delete("Interpolate")
+			if explicit {
+				sd.Update("Interpolate", types.Boolean(false))
+			}
+			explicit = true
+			entry.Object = sd
+		}
+	}
+	p := filepath.Join(dir, "default-interpolate.pdf")
+	if err := api.WriteContextFile(context.Background(), ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	checkFittingQ82(t, dir, p, 2, 1)
+}
+
+func TestDuplicateOnlyInAnnotationDoesNotSkipFittingPass(t *testing.T) {
+	dir := t.TempDir()
+	p := buildLargeScannedPDF(t, dir, "annot", 1, 500, 3000)
+	ctx, err := readPDFContext(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var duplicate *types.IndirectRef
+	for _, entry := range ctx.Table {
+		if sd, ok := entry.Object.(types.StreamDict); ok && sd.Image() {
+			duplicate, err = ctx.IndRefForNewObject(sd.Clone())
+			if err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+	if duplicate == nil {
+		t.Fatal("fixture needs a page image")
+	}
+	form := types.NewStreamDict(types.Dict{
+		"Type": types.Name("XObject"), "Subtype": types.Name("Form"),
+		"BBox":      types.NewNumberArray(0, 0, 100, 100),
+		"Resources": types.Dict{"XObject": types.Dict{"Im0": *duplicate}},
+	}, 0, nil, nil, nil)
+	form.Content = []byte("q 100 0 0 100 0 0 cm /Im0 Do Q")
+	if err := form.Encode(); err != nil {
+		t.Fatal(err)
+	}
+	appearance, err := ctx.IndRefForNewObject(form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _, _, err := ctx.PageDict(context.Background(), 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp, err := ctx.IndRefForNewObject(types.Dict{
+		"Type": types.Name("Annot"), "Subtype": types.Name("Stamp"),
+		"Rect": types.NewNumberArray(0, 0, 100, 100), "AP": types.Dict{"N": *appearance},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page.Update("Annots", types.Array{*stamp})
+	p = filepath.Join(dir, "annot-duplicate.pdf")
+	if err := api.WriteContextFile(context.Background(), ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	checkFittingQ82(t, dir, p, 2, 2)
+}
+
+type waitingImage struct {
+	image.Image
+	entered chan<- struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (img *waitingImage) Bounds() image.Rectangle {
+	img.once.Do(func() { img.entered <- struct{}{}; <-img.release })
+	return img.Image.Bounds()
+}
+
+func TestParallelPassLimitsDecodedBytes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entered := make(chan struct{}, 2)
+		release := make(chan struct{})
+		jobs := make([]imageJob, 2)
+		for i := range jobs {
+			jobs[i] = imageJob{w: 7000, h: 6000, decodeTried: true, decodeOK: true, decoded: &waitingImage{Image: image.NewGray(image.Rect(0, 0, 10, 10)), entered: entered, release: release}}
+		}
+		go encodePassParallel(jobs, passSpec{Quality: 85}, true)
+		synctest.Wait()
+		if n := len(entered); n != 1 {
+			t.Errorf("%d simultaneous 168 MB image jobs, want 1", n)
+		}
+		close(release)
+	})
+}
+
+func TestRasterMixedPageDimsAndMeasuredTarget(t *testing.T) {
+	dir := t.TempDir()
+	var b bytes.Buffer
+	if err := jpeg.Encode(&b, makeScannedPageImage(2, 120, 80), nil); err != nil {
+		t.Fatal(err)
+	}
+	jpg := base64.StdEncoding.EncodeToString(b.Bytes())
+	dims := []PageDim{{612, 792}, {612, 792}, {842.5, 595.25}, {-1, 0}, {612, 792}}
+	pages := []string{jpg, jpg, jpg, jpg, jpg}
+	out := filepath.Join(dir, "mixed.pdf")
+	r, err := BuildPDFFromJPEGsWithOptions(pages, dims, out, 94321, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := api.PageDimsFile(context.Background(), out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(dims) {
+		t.Fatalf("got %d pages", len(got))
+	}
+	a4 := types.PaperSize["A4"]
+	dims[3] = PageDim{a4.Height, a4.Width}
+	for i, want := range dims {
+		if got[i].Width != want.WidthPt || got[i].Height != want.HeightPt {
+			t.Errorf("page %d got %v want %v", i+1, got[i], want)
+		}
+	}
+	st, err := os.Stat(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.TargetBytes != 1 || !r.NeedsRasterFallback || r.CompressedSize != st.Size() || r.OriginalSize != 94321 {
+		t.Fatalf("incorrect final statistics: %+v", r)
+	}
+}
+
+func TestRasterMixedPageDimsDoNotCreatePartBookmarks(t *testing.T) {
+	dir := t.TempDir()
+	var b bytes.Buffer
+	if err := jpeg.Encode(&b, makeScannedPageImage(2, 120, 80), nil); err != nil {
+		t.Fatal(err)
+	}
+	jpg := base64.StdEncoding.EncodeToString(b.Bytes())
+	dims := []PageDim{{612, 792}, {792, 612}}
+	out := filepath.Join(dir, "mixed-nobookmark.pdf")
+	if _, err := BuildPDFFromJPEGsWithOptions([]string{jpg, jpg}, dims, out, 50000, 9_961_472); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	bookmarks, err := api.Bookmarks(context.Background(), f, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bookmarks) != 0 {
+		t.Fatalf("expected 0 bookmarks on mixed raster output, got %+v", bookmarks)
 	}
 }
