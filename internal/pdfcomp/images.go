@@ -322,11 +322,7 @@ func openJPEGImportContext(outPath string, dim *types.Dim) (*model.Context, erro
 	return api.ReadAndValidate(context.Background(), f, conf)
 }
 
-func importJPEGPagesToPDF(pages []jpegPDFPage, outPath string, scale float64) error {
-	ctx, err := openJPEGImportContext(outPath, &pages[0].dim)
-	if err != nil {
-		return err
-	}
+func appendJPEGPagesToContext(ctx *model.Context, pages []jpegPDFPage, scale float64) error {
 	parent, err := ctx.Pages()
 	if err != nil {
 		return err
@@ -344,7 +340,35 @@ func importJPEGPagesToPDF(pages []jpegPDFPage, outPath string, scale float64) er
 			return fmt.Errorf("페이지 %d JPEG 삽입 실패: %w", i+1, err)
 		}
 	}
+	return nil
+}
+
+func importJPEGPagesToPDF(pages []jpegPDFPage, outPath string, scale float64) error {
+	ctx, err := openJPEGImportContext(outPath, &pages[0].dim)
+	if err != nil {
+		return err
+	}
+	if err := appendJPEGPagesToContext(ctx, pages, scale); err != nil {
+		return err
+	}
 	return api.WriteContextFile(context.Background(), ctx, outPath)
+}
+
+func importJPEGPagesToBytes(pages []jpegPDFPage, scale float64) ([]byte, error) {
+	conf := newRelaxedConfig()
+	conf.Cmd = model.IMPORTIMAGES
+	ctx, err := pdfcpu.CreateContextWithXRefTable(conf, &pages[0].dim)
+	if err != nil {
+		return nil, err
+	}
+	if err := appendJPEGPagesToContext(ctx, pages, scale); err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	if err := api.WriteContext(context.Background(), ctx, &out); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
 
 // ReadJPEGExifOrientation extracts the EXIF Orientation tag (1..8) from raw JPEG bytes, defaulting to 1.
@@ -500,26 +524,21 @@ func flattenToWhiteRGBA(img image.Image) *image.RGBA {
 	return dst
 }
 
-// ConvertImageToA4PDF converts an image file into a single A4 portrait/landscape PDF page.
-func ConvertImageToA4PDF(imgPath string, outPDFPath string) error {
-	raw, err := os.ReadFile(imgPath)
-	if err != nil {
-		return fmt.Errorf("이미지 파일을 읽지 못했습니다 (%s): %w", filepath.Base(imgPath), err)
-	}
-
+func prepareImageForA4PDF(name string, raw []byte) (prepared []byte, w, h int, err error) {
+	base := filepath.Base(name)
 	cfg, err := decodeImageConfigBytes(raw)
 	if err != nil {
-		return fmt.Errorf("이미지 크기를 확인하지 못했습니다 (%s): %w", filepath.Base(imgPath), err)
+		return nil, 0, 0, fmt.Errorf("이미지 크기를 확인하지 못했습니다 (%s): %w", base, err)
 	}
 	if exceedsPixelLimit(cfg.Width, cfg.Height) {
-		return pixelLimitError(imgPath)
+		return nil, 0, 0, pixelLimitError(name)
 	}
 	img, err := decodeImageBytes(raw)
 	if err != nil {
-		return fmt.Errorf("이미지 형식을 해독하지 못했습니다 (%s): %w", filepath.Base(imgPath), err)
+		return nil, 0, 0, fmt.Errorf("이미지 형식을 해독하지 못했습니다 (%s): %w", base, err)
 	}
 
-	isJPG := isJPEGExt(imgPath)
+	isJPG := isJPEGExt(name)
 	orientation := 1
 	if isJPG {
 		orientation = ReadJPEGExifOrientation(raw)
@@ -528,42 +547,88 @@ func ConvertImageToA4PDF(imgPath string, outPDFPath string) error {
 
 	oriented := ApplyExifOrientation(img, orientation)
 	bounds := oriented.Bounds()
-	w, h := bounds.Dx(), bounds.Dy()
+	w, h = bounds.Dx(), bounds.Dy()
 	if w <= 0 || h <= 0 {
-		return fmt.Errorf("올바르지 않은 이미지 크기입니다 (%s)", filepath.Base(imgPath))
+		return nil, 0, 0, fmt.Errorf("올바르지 않은 이미지 크기입니다 (%s)", base)
 	}
 
+	prepared = raw
+	if !isJPG || orientation != 1 || isCMYK {
+		prepared, err = encodeJPEG(flattenToWhiteRGBA(oriented), 92)
+		if err != nil {
+			return nil, 0, 0, fmt.Errorf("이미지 인코딩 실패 (%s): %w", base, err)
+		}
+	}
+	return prepared, w, h, nil
+}
+
+func a4ImportConfig(w, h int) (*pdfcpu.Import, *model.Configuration) {
+	dim := a4PageDim(w, h)
+	imp := api.DefaultImportConfig()
+	imp.PageDim = &dim
+	imp.UserDim = true
+	imp.Pos = types.Center
+	imp.Scale = 0.96
+	conf := newRelaxedConfig()
+	conf.Cmd = model.IMPORTIMAGES
+	return imp, conf
+}
+
+// ConvertImageToA4PDF converts an image file into a single A4 portrait/landscape PDF page.
+func ConvertImageToA4PDF(imgPath string, outPDFPath string) error {
+	raw, err := os.ReadFile(imgPath)
+	if err != nil {
+		return fmt.Errorf("이미지 파일을 읽지 못했습니다 (%s): %w", filepath.Base(imgPath), err)
+	}
 	if err := api.ValidateImportImagesOutput([]string{imgPath}, outPDFPath); err != nil {
 		return fmt.Errorf("이미지 PDF 변환 실패 (%s): %w", filepath.Base(imgPath), err)
 	}
-	if !isJPG || orientation != 1 || isCMYK {
-		raw, err = encodeJPEG(flattenToWhiteRGBA(oriented), 92)
-		if err != nil {
-			return fmt.Errorf("이미지 인코딩 실패 (%s): %w", filepath.Base(imgPath), err)
-		}
+
+	prepared, w, h, err := prepareImageForA4PDF(imgPath, raw)
+	if err != nil {
+		return err
 	}
-	if hasJPEGMagic(raw) {
+
+	if hasJPEGMagic(prepared) {
 		var page jpegPDFPage
-		page, err = newJPEGPDFPage(raw)
+		page, err = newJPEGPDFPage(prepared)
 		if err == nil {
 			err = importJPEGPagesToPDF([]jpegPDFPage{page}, outPDFPath, 0.96)
 		}
 	} else {
 		// A non-JPEG stored with a JPEG extension keeps its original lossless import.
-		dim := a4PageDim(w, h)
-		imp := api.DefaultImportConfig()
-		imp.PageDim = &dim
-		imp.UserDim = true
-		imp.Pos = types.Center
-		imp.Scale = 0.96
-		conf := newRelaxedConfig()
-		conf.Cmd = model.IMPORTIMAGES
+		imp, conf := a4ImportConfig(w, h)
 		err = api.ImportImagesFile(context.Background(), []string{imgPath}, outPDFPath, imp, conf)
 	}
 	if err != nil {
 		return fmt.Errorf("이미지 PDF 변환 실패 (%s): %w", filepath.Base(imgPath), err)
 	}
 	return nil
+}
+
+// ConvertImageBytesToA4PDF converts in-memory image bytes into a single A4 portrait/landscape PDF page.
+func ConvertImageBytesToA4PDF(name string, raw []byte) ([]byte, error) {
+	prepared, w, h, err := prepareImageForA4PDF(name, raw)
+	if err != nil {
+		return nil, err
+	}
+	if hasJPEGMagic(prepared) {
+		page, err := newJPEGPDFPage(prepared)
+		if err != nil {
+			return nil, fmt.Errorf("이미지 PDF 변환 실패 (%s): %w", filepath.Base(name), err)
+		}
+		out, err := importJPEGPagesToBytes([]jpegPDFPage{page}, 0.96)
+		if err != nil {
+			return nil, fmt.Errorf("이미지 PDF 변환 실패 (%s): %w", filepath.Base(name), err)
+		}
+		return out, nil
+	}
+	imp, conf := a4ImportConfig(w, h)
+	var out bytes.Buffer
+	if err := api.ImportImages(context.Background(), nil, &out, []io.Reader{bytes.NewReader(raw)}, imp, conf); err != nil {
+		return nil, fmt.Errorf("이미지 PDF 변환 실패 (%s): %w", filepath.Base(name), err)
+	}
+	return out.Bytes(), nil
 }
 
 // PrepareInputPDFs converts any image entries in inputPaths to A4 PDFs inside workDir while preserving exact order.

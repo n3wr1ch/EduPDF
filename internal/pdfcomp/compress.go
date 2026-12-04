@@ -176,6 +176,10 @@ func countPagesRelaxed(path string) (int, error) {
 	return api.PageCount(context.Background(), f, conf)
 }
 
+func countPagesBytesRelaxed(data []byte) (int, error) {
+	return api.PageCount(context.Background(), bytes.NewReader(data), newRelaxedConfig())
+}
+
 func passScheduleForTarget(targetBytes int64) []passSpec {
 	passes := []passSpec{
 		{DPI: 0, Quality: 85},
@@ -216,10 +220,6 @@ func CompressAndMerge(inputPaths []string, outputPath string, onProgress Progres
 // CompressAndMergeWithTarget merges inputPaths (if >1) and optimizes under targetBytes (defaults to TargetEdufineBytes when <= 0).
 func CompressAndMergeWithTarget(inputPaths []string, outputPath string, targetBytes int64, onProgress ProgressFunc) (*CompressResult, error) {
 	targetBytes = ResolveTargetBytes(targetBytes)
-	margin := int64(estimateMarginBytes)
-	if capMargin := targetBytes / 20; capMargin < margin {
-		margin = capMargin
-	}
 	if len(inputPaths) == 0 {
 		return nil, fmt.Errorf("입력 PDF 파일이 없습니다")
 	}
@@ -265,119 +265,33 @@ func CompressAndMergeWithTarget(inputPaths []string, outputPath string, targetBy
 		return nil, fmt.Errorf("원본 확인 실패: %w", err)
 	}
 
-	passes := passScheduleForTarget(targetBytes)
-	type candidate struct {
-		path  string
-		size  int64
-		pages int
-		spec  passSpec
-	}
-	var best candidate
-	passesRun := 0
-
-	ctx, err := readPDFContext(srcPath)
-	if err == nil {
-		jobs, totalImageRawBytes, totalDecodedBytes, hasDuplicateCandidates := collectImageJobs(ctx)
-		defer func() {
-			for i := range jobs {
-				jobs[i].decoded = nil
-			}
-		}()
-
-		nonImageOverhead := srcStat.Size() - totalImageRawBytes
-		if nonImageOverhead < 0 {
-			nonImageOverhead = 0
-		}
-		useDecodedCache := totalDecodedBytes <= maxDecodedCacheBytes
-		ctxDirty := false
-		writePass := func(name string, spec passSpec, results []encodedImageResult) (candidate, bool) {
-			if ctxDirty {
-				ctx, err = readPDFContext(srcPath)
-				if err != nil {
-					return candidate{}, false
-				}
-			}
-			ctxDirty = true // Optimization mutates the context even if the write fails.
+	best, passesRun := optimizePDFPasses(
+		srcStat.Size(),
+		targetBytes,
+		onProgress,
+		func() (*model.Context, error) {
+			return readPDFContext(srcPath)
+		},
+		func(name string, ctx *model.Context) (int64, int, string, []byte, error) {
 			out := filepath.Join(workDir, name)
-			size, pages, err := applyEncodedResultsAndWrite(ctx, jobs, results, out)
+			if err := api.WriteContextFile(context.Background(), ctx, out); err != nil {
+				return 0, 0, "", nil, err
+			}
+			pages, err := countPagesRelaxed(out)
 			if err != nil {
-				return candidate{}, false
+				return 0, 0, "", nil, err
 			}
-			nonImageOverhead = max(0, size-effectiveImageBytes(jobs, results))
-			return candidate{path: out, size: size, pages: pages, spec: spec}, true
-		}
-
-		if len(jobs) == 0 {
-			passesRun = 1
-			reportProgress(onProgress, 65, "PDF 구조 경량 최적화 중...")
-			best, _ = writePass("pass_1.pdf", passes[0], nil)
-		} else {
-			fitIdx := -1
-			for idx, spec := range passes {
-				passesRun = idx + 1
-				pct := 18 + int(float64(idx+1)/float64(len(passes))*68)
-				if spec.DPI == 0 {
-					reportProgress(onProgress, pct, fmt.Sprintf("최적화 %d/%d단계 진행 중 (원본 해상도 보존 · 고화질 압축)...", idx+1, len(passes)))
-				} else {
-					reportProgress(onProgress, pct, fmt.Sprintf("최적화 %d/%d단계 진행 중 (해상도 %d DPI · 품질 %d)...", idx+1, len(passes), spec.DPI, spec.Quality))
-				}
-
-				results, totalImgBytes := encodePassParallel(jobs, spec, useDecodedCache)
-				estimatedSize := nonImageOverhead + totalImgBytes
-				isFinalPass := idx == len(passes)-1
-				measureFirst := idx == 0 && (totalImgBytes <= targetBytes || nonImageOverhead > targetBytes/2 ||
-					hasDuplicateCandidates || hasDuplicateEncodedResults(jobs, results))
-
-				if estimatedSize-targetBytes > margin && !isFinalPass && !measureFirst {
-					continue
-				}
-
-				measured, ok := writePass(fmt.Sprintf("pass_%d.pdf", idx+1), spec, results)
-				if !ok {
-					continue
-				}
-				if best.path == "" || measured.size < best.size {
-					best = measured
-				}
-				if best.size <= targetBytes {
-					fitIdx = idx
-					break
-				}
+			st, err := os.Stat(out)
+			if err != nil {
+				return 0, 0, "", nil, err
 			}
-			if fitIdx > 0 && useDecodedCache && best.size < targetBytes*95/100 {
-				reportProgress(onProgress, 87, "목표 용량에 맞춰 이미지 품질 조정 중...")
-				refine := func(dpi, lo, hi int, measureAll bool) bool {
-					found := false
-					for step := 0; step < 4 && lo <= hi; step++ {
-						mid := (lo + hi) / 2
-						spec := passSpec{DPI: dpi, Quality: mid}
-						results, imgBytes := encodePassParallel(jobs, spec, true)
-						estimate := nonImageOverhead + imgBytes
-						if measureAll || estimate-targetBytes <= margin || hasDuplicateCandidates || hasDuplicateEncodedResults(jobs, results) {
-							passesRun++
-							name := fmt.Sprintf("pass_refine_%d_%d.pdf", dpi, mid)
-							if measured, ok := writePass(name, spec, results); ok && measured.size <= targetBytes {
-								best = measured
-								found = true
-								lo = mid + 1
-								continue
-							}
-						}
-						hi = mid - 1
-					}
-					return found
-				}
-				prev, fit := passes[fitIdx-1], passes[fitIdx]
-				if !refine(prev.DPI, minQualityForDPI(prev.DPI), prev.Quality-1, false) && best.size < targetBytes*88/100 {
-					refine(fit.DPI, fit.Quality+1, min(85, prev.Quality), true)
-				}
-			}
-		}
-	}
+			return st.Size(), pages, out, nil, nil
+		},
+	)
 
 	// Never produce a larger file than the merged/original PDF source.
 	if best.path == "" || best.size > srcStat.Size() || (len(inputPaths) == 1 && !singleImageInput && best.size == srcStat.Size()) {
-		best = candidate{path: srcPath, size: srcStat.Size()}
+		best = passCandidate{path: srcPath, size: srcStat.Size()}
 	}
 
 	reportProgress(onProgress, 92, "최종 PDF 파일 저장 중...")
@@ -491,6 +405,8 @@ type imageJob struct {
 	bilevel               bilevelCache
 	mrc                   mrcCache
 	mrcEligible           bool
+	contentAnalyzed       bool
+	qualityOffset         int
 }
 
 var enableBilevelG4 = true
@@ -505,23 +421,197 @@ const (
 )
 
 type encodedImageResult struct {
-	changed   bool
-	kind      encodedKind
-	jpegBytes []byte
-	maskG4    []byte
-	maskW     int
-	maskH     int
-	newW      int
-	newH      int
-	isGray    bool
+	changed     bool
+	kind        encodedKind
+	jpegBytes   []byte
+	maskG4      []byte
+	maskW       int
+	maskH       int
+	newW        int
+	newH        int
+	isGray      bool
+	sealPatches []mrcSealPatch
 }
 
 func (r *encodedImageResult) payloadBytes() int64 {
 	size := int64(len(r.jpegBytes))
 	if r.kind == kindMRC {
 		size += int64(len(r.maskG4)) + mrcFormOverhead
+		for _, p := range r.sealPatches {
+			size += int64(len(p.jpeg)) + 96
+		}
 	}
 	return size
+}
+
+type passCandidate struct {
+	hasResult bool
+	path      string
+	data      []byte
+	size      int64
+	pages     int
+	spec      passSpec
+}
+
+type contextWriterFunc func(name string, ctx *model.Context) (size int64, pages int, path string, data []byte, err error)
+
+func optimizePDFPasses(
+	srcSize int64,
+	targetBytes int64,
+	onProgress ProgressFunc,
+	openCtx func() (*model.Context, error),
+	writeOut contextWriterFunc,
+) (passCandidate, int) {
+	margin := int64(estimateMarginBytes)
+	if capMargin := targetBytes / 20; capMargin < margin {
+		margin = capMargin
+	}
+	passes := passScheduleForTarget(targetBytes)
+	var best passCandidate
+	passesRun := 0
+
+	ctx, err := openCtx()
+	if err != nil {
+		return best, 0
+	}
+
+	jobs, totalImageRawBytes, totalDecodedBytes, hasDuplicateCandidates := collectImageJobs(ctx)
+	defer func() {
+		for i := range jobs {
+			jobs[i].decoded = nil
+		}
+	}()
+
+	nonImageOverhead := srcSize - totalImageRawBytes
+	if nonImageOverhead < 0 {
+		nonImageOverhead = 0
+	}
+	cacheLimit := decodedCacheLimit()
+	useDecodedCache := totalDecodedBytes <= cacheLimit
+	ctxDirty := false
+	writePass := func(name string, spec passSpec, results []encodedImageResult) (passCandidate, bool) {
+		if ctxDirty {
+			ctx, err = openCtx()
+			if err != nil {
+				return passCandidate{}, false
+			}
+		}
+		ctxDirty = true // Optimization mutates the context even if the write fails.
+		if err := applyEncodedResultsToContext(ctx, jobs, results); err != nil {
+			return passCandidate{}, false
+		}
+		size, pages, path, data, err := writeOut(name, ctx)
+		if err != nil {
+			return passCandidate{}, false
+		}
+		nonImageOverhead = max(0, size-effectiveImageBytes(jobs, results))
+		return passCandidate{hasResult: true, path: path, data: data, size: size, pages: pages, spec: spec}, true
+	}
+
+	if len(jobs) == 0 {
+		passesRun = 1
+		reportProgress(onProgress, 65, "PDF 구조 경량 최적화 중...")
+		best, _ = writePass("pass_1.pdf", passes[0], nil)
+		return best, passesRun
+	}
+
+	fitIdx := -1
+	for idx, spec := range passes {
+		passesRun = idx + 1
+		pct := 18 + int(float64(idx+1)/float64(len(passes))*68)
+		if spec.DPI == 0 {
+			reportProgress(onProgress, pct, fmt.Sprintf("최적화 %d/%d단계 진행 중 (원본 해상도 보존 · 고화질 압축)...", idx+1, len(passes)))
+		} else {
+			reportProgress(onProgress, pct, fmt.Sprintf("최적화 %d/%d단계 진행 중 (해상도 %d DPI · 품질 %d)...", idx+1, len(passes), spec.DPI, spec.Quality))
+		}
+
+		results, totalImgBytes := encodePassParallel(jobs, spec, useDecodedCache)
+		estimatedSize := nonImageOverhead + totalImgBytes
+		isFinalPass := idx == len(passes)-1
+		measureFirst := idx == 0 && (totalImgBytes <= targetBytes || nonImageOverhead > targetBytes/2 ||
+			hasDuplicateCandidates || hasDuplicateEncodedResults(jobs, results))
+
+		if estimatedSize-targetBytes > margin && !isFinalPass && !measureFirst {
+			continue
+		}
+
+		measured, ok := writePass(fmt.Sprintf("pass_%d.pdf", idx+1), spec, results)
+		if !ok {
+			continue
+		}
+		if !best.hasResult || measured.size < best.size {
+			best = measured
+		}
+		if best.size <= targetBytes {
+			fitIdx = idx
+			break
+		}
+	}
+	if fitIdx > 0 && useDecodedCache && best.hasResult && best.size < targetBytes*95/100 {
+		reportProgress(onProgress, 87, "목표 용량에 맞춰 이미지 품질 조정 중...")
+		refine := func(dpi, lo, hi int, measureAll bool, seedQ int, seedSize int64) bool {
+			found := false
+			hasObs1 := seedSize > 0
+			obs1Q, obs1Size := seedQ, seedSize
+			hasObs2 := false
+			var obs2Q int
+			var obs2Size int64
+			tried := make(map[int]bool, 4)
+			recordObs := func(q int, sz int64) {
+				if sz <= 0 {
+					return
+				}
+				if !hasObs1 {
+					hasObs1, obs1Q, obs1Size = true, q, sz
+				} else if q != obs1Q {
+					hasObs2, obs2Q, obs2Size = true, q, sz
+				}
+			}
+			for step := 0; step < 4 && lo <= hi; step++ {
+				mid := (lo + hi) / 2
+				if hasObs1 && hasObs2 {
+					if pred, ok := predictQualityForBudget(obs1Q, obs1Size, obs2Q, obs2Size, targetBytes, lo, hi); ok && !tried[pred] {
+						mid = pred
+					}
+				}
+				for tried[mid] && mid < hi {
+					mid++
+				}
+				if tried[mid] {
+					mid = (lo + hi) / 2
+					if tried[mid] {
+						break
+					}
+				}
+				tried[mid] = true
+				spec := passSpec{DPI: dpi, Quality: mid}
+				results, imgBytes := encodePassParallel(jobs, spec, true)
+				estimate := nonImageOverhead + imgBytes
+				if measureAll || estimate-targetBytes <= margin || hasDuplicateCandidates || hasDuplicateEncodedResults(jobs, results) {
+					passesRun++
+					name := fmt.Sprintf("pass_refine_%d_%d.pdf", dpi, mid)
+					if measured, ok := writePass(name, spec, results); ok {
+						recordObs(mid, measured.size)
+						if measured.size <= targetBytes {
+							best = measured
+							found = true
+							lo = mid + 1
+							continue
+						}
+					}
+				} else {
+					recordObs(mid, estimate)
+				}
+				hi = mid - 1
+			}
+			return found
+		}
+		prev, fit := passes[fitIdx-1], passes[fitIdx]
+		if !refine(prev.DPI, minQualityForDPI(prev.DPI), prev.Quality-1, false, 0, 0) && best.size < targetBytes*88/100 {
+			refine(fit.DPI, fit.Quality+1, min(85, prev.Quality), true, fit.Quality, best.size)
+		}
+	}
+	return best, passesRun
 }
 
 func readPDFContext(srcPath string) (*model.Context, error) {
@@ -532,6 +622,10 @@ func readPDFContext(srcPath string) (*model.Context, error) {
 	defer f.Close()
 
 	return api.ReadAndValidate(context.Background(), f, newRelaxedConfig())
+}
+
+func readPDFContextBytes(data []byte) (*model.Context, error) {
+	return api.ReadAndValidate(context.Background(), bytes.NewReader(data), newRelaxedConfig())
 }
 
 func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64, bool) {
@@ -807,11 +901,17 @@ func encodeOneJob(job *imageJob, spec passSpec, useDecodedCache bool) encodedIma
 		return encodedImageResult{}
 	}
 
+	if !job.contentAnalyzed {
+		job.qualityOffset = classifyImageQualityOffset(img, isGray)
+		job.contentAnalyzed = true
+	}
+
 	resized := resizeIfNeeded(img, job.targetLongEdge(spec.DPI), isGray, job.isStrip)
 	bounds := resized.Bounds()
 	newW, newH := bounds.Dx(), bounds.Dy()
 
-	jpegBytes, err := encodeJPEG(resized, spec.Quality)
+	jpegQ := effectiveJobQuality(spec.Quality, job.qualityOffset)
+	jpegBytes, err := encodeJPEG(resized, jpegQ)
 	if err != nil {
 		return encodedImageResult{}
 	}
@@ -850,15 +950,33 @@ func encodeOneJob(job *imageJob, spec passSpec, useDecodedCache bool) encodedIma
 	}
 }
 
-func encodePassParallel(jobs []imageJob, spec passSpec, useDecodedCache bool) ([]encodedImageResult, int64) {
-	results := make([]encodedImageResult, len(jobs))
+func decodedCacheLimit() int64 {
+	if runtime.GOOS == "js" {
+		return 64 << 20
+	}
+	return maxDecodedCacheBytes
+}
+
+func effectiveParallelWorkers(jobCount int) int {
+	if jobCount <= 0 {
+		return 0
+	}
 	workers := runtime.GOMAXPROCS(0)
+	if runtime.GOOS == "js" && hasExternalJPEGEncoder() {
+		workers = 4
+	}
 	if workers > maxParallelWorkers {
 		workers = maxParallelWorkers
 	}
-	if workers > len(jobs) {
-		workers = len(jobs)
+	if workers > jobCount {
+		workers = jobCount
 	}
+	return workers
+}
+
+func encodePassParallel(jobs []imageJob, spec passSpec, useDecodedCache bool) ([]encodedImageResult, int64) {
+	results := make([]encodedImageResult, len(jobs))
+	workers := effectiveParallelWorkers(len(jobs))
 
 	if workers <= 1 {
 		for i := range jobs {
@@ -866,7 +984,8 @@ func encodePassParallel(jobs []imageJob, spec passSpec, useDecodedCache bool) ([
 		}
 	} else {
 		// A job larger than the budget runs alone.
-		available := int64(maxDecodedCacheBytes)
+		limit := decodedCacheLimit()
+		available := limit
 		budget := sync.NewCond(&sync.Mutex{})
 		var nextIdx atomic.Int64
 		var wg sync.WaitGroup
@@ -879,7 +998,7 @@ func encodePassParallel(jobs []imageJob, spec passSpec, useDecodedCache bool) ([
 					if idx >= len(jobs) {
 						return
 					}
-					weight := min(jobs[idx].parallelWorkBytes(spec.DPI), int64(maxDecodedCacheBytes))
+					weight := min(jobs[idx].parallelWorkBytes(spec.DPI), limit)
 					budget.L.Lock()
 					for weight > available {
 						budget.Wait()
@@ -1012,9 +1131,11 @@ func applyG4(sd types.StreamDict, r *encodedImageResult) types.StreamDict {
 	return sd
 }
 
-func applyEncodedResultsAndWrite(ctx *model.Context, jobs []imageJob, results []encodedImageResult, outPath string) (int64, int, error) {
+func applyEncodedResultsToContext(ctx *model.Context, jobs []imageJob, results []encodedImageResult) error {
+	skipStreamObjs := make(map[int]bool, len(jobs))
 	layers := make(map[mrcLayerKey]mrcLayerRefs)
 	for i := range jobs {
+		skipStreamObjs[jobs[i].objNr] = true
 		r := &results[i]
 		if !r.changed {
 			continue
@@ -1035,23 +1156,33 @@ func applyEncodedResultsAndWrite(ctx *model.Context, jobs []imageJob, results []
 		case kindMRC:
 			dup, err := applyMRC(ctx, jobs[i].objNr, r, layers)
 			if err != nil {
-				return 0, 0, err
+				return err
 			}
 			jobs[i].duplicate = dup
 		}
 	}
 
+	pruneAndNormalizePDF(ctx, skipStreamObjs)
+	subsetEmbeddedFonts(ctx)
+
 	c := context.Background()
 	if err := api.OptimizeContext(c, ctx); err != nil {
-		return 0, 0, err
+		return err
 	}
 	for i := range jobs {
 		if results[i].kind != kindMRC {
 			jobs[i].duplicate = ctx.Optimize != nil && ctx.Optimize.DuplicateImages[jobs[i].objNr] != nil
 		}
 	}
+	return nil
+}
 
-	if err := api.WriteContextFile(c, ctx, outPath); err != nil {
+func applyEncodedResultsAndWrite(ctx *model.Context, jobs []imageJob, results []encodedImageResult, outPath string) (int64, int, error) {
+	if err := applyEncodedResultsToContext(ctx, jobs, results); err != nil {
+		return 0, 0, err
+	}
+
+	if err := api.WriteContextFile(context.Background(), ctx, outPath); err != nil {
 		return 0, 0, err
 	}
 
@@ -1547,6 +1678,24 @@ func BuildPDFFromJPEGs(jpegBase64Pages []string, outputPath string, originalSize
 	return BuildPDFFromJPEGsWithOptions(jpegBase64Pages, nil, outputPath, originalSize, TargetEdufineBytes)
 }
 
+func buildJPEGPagesFromBytes(rawPages [][]byte, pageDims []PageDim) ([]jpegPDFPage, error) {
+	pages := make([]jpegPDFPage, 0, len(rawPages))
+	for i, imgBytes := range rawPages {
+		page, err := newJPEGPDFPage(imgBytes)
+		if err != nil {
+			return nil, fmt.Errorf("페이지 %d JPEG 확인 실패: %w", i+1, err)
+		}
+		if i < len(pageDims) {
+			d := pageDims[i]
+			if d.WidthPt > 0 && d.HeightPt > 0 && !math.IsInf(d.WidthPt, 0) && !math.IsInf(d.HeightPt, 0) {
+				page.dim = types.Dim{Width: d.WidthPt, Height: d.HeightPt}
+			}
+		}
+		pages = append(pages, page)
+	}
+	return pages, nil
+}
+
 // BuildPDFFromJPEGsWithOptions preserves page sizes in points and measures the assembled PDF.
 func BuildPDFFromJPEGsWithOptions(jpegBase64Pages []string, pageDims []PageDim, outputPath string, originalSize, targetBytes int64) (*CompressResult, error) {
 	targetBytes = ResolveTargetBytes(targetBytes)
@@ -1563,23 +1712,17 @@ func BuildPDFFromJPEGsWithOptions(jpegBase64Pages []string, pageDims []PageDim, 
 	}
 	defer os.RemoveAll(workDir)
 
-	pages := make([]jpegPDFPage, 0, len(jpegBase64Pages))
+	rawPages := make([][]byte, 0, len(jpegBase64Pages))
 	for i, raw := range jpegBase64Pages {
 		imgBytes, err := DecodeBase64JPEG(i, raw)
 		if err != nil {
 			return nil, err
 		}
-		page, err := newJPEGPDFPage(imgBytes)
-		if err != nil {
-			return nil, fmt.Errorf("페이지 %d JPEG 확인 실패: %w", i+1, err)
-		}
-		if i < len(pageDims) {
-			d := pageDims[i]
-			if d.WidthPt > 0 && d.HeightPt > 0 && !math.IsInf(d.WidthPt, 0) && !math.IsInf(d.HeightPt, 0) {
-				page.dim = types.Dim{Width: d.WidthPt, Height: d.HeightPt}
-			}
-		}
-		pages = append(pages, page)
+		rawPages = append(rawPages, imgBytes)
+	}
+	pages, err := buildJPEGPagesFromBytes(rawPages, pageDims)
+	if err != nil {
+		return nil, err
 	}
 	tempOut := filepath.Join(workDir, "rasterized.pdf")
 	if err := importJPEGPagesToPDF(pages, tempOut, 1); err != nil {

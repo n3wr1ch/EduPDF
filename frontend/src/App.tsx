@@ -6,6 +6,7 @@ import {
   ArrowUp,
   ArrowDown,
   FolderOpen,
+  Download,
   CheckCircle2,
   AlertCircle,
   Loader2,
@@ -37,37 +38,12 @@ import {
   UpdateStatus,
 } from "./UpdateDialog";
 import { rasterizePdfToJpegs, rasterizeSelectedPages } from "@/lib/rasterFallback";
-
 import {
-  SelectPDFFilesWithWarnings,
-  SelectSavePath,
-  InspectFilesWithWarnings,
-  CompressAndMerge,
-  CreatePreview,
-  CreatePreviewFromSaved,
-  PlanRasterPages,
-  PrepareMergedForRaster,
-  SaveRasterizedPDF,
-  SaveSelectiveRasterPDF,
-  DiscardGoCandidate,
-  CleanupPreview,
-  OpenOutputFolder,
-  GetAppVersion,
-  CheckForUpdate,
-  ApplyUpdate,
-} from "../wailsjs/go/main/App";
-import {
-  EventsOn,
-  OnFileDrop,
-  OnFileDropOff,
-  BrowserOpenURL,
-  WindowGetSize,
-  WindowSetSize,
-  WindowIsMaximised,
-  WindowIsFullscreen,
-  ScreenGetAll,
-} from "../wailsjs/runtime/runtime";
-import { pdfcomp, main, updater } from "../wailsjs/go/models";
+  getBackend,
+  getSyncDesktopBackendIfAvailable,
+  type EduPDFBackend,
+} from "./lib/backend";
+import type { main, pdfcomp, updater } from "../wailsjs/go/models";
 
 interface PDFFileItem {
   id: string;
@@ -174,13 +150,6 @@ const TARGET_PRESETS: Record<TargetMode, TargetPreset> = {
   },
 };
 
-const BASE_WINDOW_HEIGHT = 700;
-const MIN_WINDOW_HEIGHT = 620;
-const MAX_AUTO_WINDOW_HEIGHT = 850;
-const QUEUE_FIXED_CHROME_HEIGHT = 448;
-const FILE_ROW_HEIGHT = 72;
-const QUEUE_BOTTOM_BUFFER = 20;
-
 export default function App() {
   const [files, setFiles] = useState<PDFFileItem[]>([]);
   const [targetMode, setTargetMode] = useState<TargetMode>("general");
@@ -213,6 +182,8 @@ export default function App() {
   const [isUpdateBannerDismissed, setIsUpdateBannerDismissed] = useState(false);
 
   const [lastResultInputPaths, setLastResultInputPaths] = useState<string[]>([]);
+  const backendRef = useRef<EduPDFBackend | null>(getSyncDesktopBackendIfAvailable());
+  const [isDesktop, setIsDesktop] = useState(() => backendRef.current?.isDesktop ?? false);
   const isCompressingRef = useRef(false);
   const saveDialogOpenRef = useRef(false);
   const pendingInspectionsRef = useRef<PendingInspection[]>([]);
@@ -222,7 +193,14 @@ export default function App() {
   const previewVisibleRef = useRef(false);
   const dragCounterRef = useRef(0);
   const lastResultRef = useRef<pdfcomp.CompressResult | null>(null);
-  const lastAutoHeightRef = useRef<number | null>(null);
+
+  const ensureBackend = async (): Promise<EduPDFBackend> => {
+    if (backendRef.current) return backendRef.current;
+    const b = await getBackend();
+    backendRef.current = b;
+    setIsDesktop(b.isDesktop);
+    return b;
+  };
 
   const activePreset = TARGET_PRESETS[targetMode];
   const resultPreset = TARGET_PRESETS[lastResultMode];
@@ -236,10 +214,13 @@ export default function App() {
     setPreviewData(null);
     previewBusyRef.current = true;
     setIsPreviewLoading(true);
-    void CleanupPreview().catch((err) => setErrorMsg(String(err))).finally(() => {
-      previewBusyRef.current = false;
-      setIsPreviewLoading(false);
-    });
+    void ensureBackend()
+      .then((b) => b.cleanupPreview())
+      .catch((err) => setErrorMsg(String(err)))
+      .finally(() => {
+        previewBusyRef.current = false;
+        setIsPreviewLoading(false);
+      });
   };
 
   const appendInspection = (inspection: main.FileInspection) => {
@@ -319,57 +300,80 @@ export default function App() {
   };
 
   useEffect(() => {
-    // Register Wails native Windows WebView2 file drop across the entire window.
-    OnFileDrop((_x, _y, paths) => {
-      dragCounterRef.current = 0;
-      setIsDragging(false);
-      if (!Array.isArray(paths) || paths.length === 0) return;
-      return runInspection(() => InspectFilesWithWarnings(paths));
-    }, false);
+    let disposed = false;
+    let offNativeDrop = () => {};
+    let offProg = () => {};
+    let offUpdateProg = () => {};
+    let startupCheckTimer: number | undefined;
 
-    const offProg = EventsOn("compress-progress", (ev: ProgressState) => {
-      if (ev && typeof ev.percent === "number") {
-        setProgress({ percent: ev.percent, message: ev.message || "" });
-      }
-    });
+    const setupBackend = (backend: EduPDFBackend) => {
+      offNativeDrop = backend.registerNativeFileDrop((paths) => {
+        dragCounterRef.current = 0;
+        setIsDragging(false);
+        if (!Array.isArray(paths) || paths.length === 0) return;
+        return runInspection(() => backend.inspectFilePaths(paths));
+      });
 
-    const offUpdateProg = EventsOn("update-progress", (ev: UpdateProgressState) => {
-      if (ev && typeof ev.percent === "number") {
-        setUpdateProgress({
-          stage: ev.stage || "",
-          percent: ev.percent,
-          downloaded: ev.downloaded || 0,
-          total: ev.total || 0,
-          speedBps: ev.speedBps || 0,
-          message: ev.message || "",
-        });
-      }
-    });
-
-    GetAppVersion()
-      .then((ver) => {
-        if (ver) setAppVersion(ver);
-      })
-      .catch(() => {});
-
-    const startupCheckTimer = window.setTimeout(async () => {
-      try {
-        const info = await CheckForUpdate();
-        if (info) {
-          setUpdateInfo(info);
-          if (info.available) {
-            setUpdateStatus("available");
-          }
+      offProg = backend.subscribeProgress((ev) => {
+        if (ev && typeof ev.percent === "number") {
+          setProgress({ percent: ev.percent, message: ev.message || "" });
         }
-      } catch {
-        // Silent background check: keep offline or firewalled startups uninterrupted.
+      });
+
+      offUpdateProg = backend.subscribeUpdateProgress((ev) => {
+        if (ev && typeof ev.percent === "number") {
+          setUpdateProgress({
+            stage: ev.stage || "",
+            percent: ev.percent,
+            downloaded: ev.downloaded || 0,
+            total: ev.total || 0,
+            speedBps: ev.speedBps || 0,
+            message: ev.message || "",
+          });
+        }
+      });
+
+      backend
+        .getAppVersion()
+        .then((ver) => {
+          if (ver) setAppVersion(ver);
+        })
+        .catch(() => {});
+
+      if (backend.isDesktop) {
+        startupCheckTimer = window.setTimeout(async () => {
+          try {
+            const info = await backend.checkForUpdate();
+            if (info) {
+              setUpdateInfo(info);
+              if (info.available) {
+                setUpdateStatus("available");
+              }
+            }
+          } catch {
+            // Silent background check: keep offline or firewalled startups uninterrupted.
+          }
+        }, 1500);
       }
-    }, 1500);
+    };
+
+    if (backendRef.current) {
+      setupBackend(backendRef.current);
+    } else {
+      void ensureBackend().then((backend) => {
+        if (!disposed) setupBackend(backend);
+      });
+    }
 
     const handleDragEnter = (e: DragEvent) => {
       if (e.dataTransfer?.types?.includes("Files")) {
         dragCounterRef.current += 1;
         setIsDragging(true);
+      }
+    };
+    const handleDragOver = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes("Files")) {
+        e.preventDefault();
       }
     };
     const handleDragLeave = (e: DragEvent) => {
@@ -380,102 +384,49 @@ export default function App() {
         }
       }
     };
-    const handleDropVisual = () => {
+    const handleDropVisual = (e: DragEvent) => {
       dragCounterRef.current = 0;
       setIsDragging(false);
+      const dropped = e.dataTransfer?.files;
+      if (!backendRef.current?.isDesktop && dropped && dropped.length > 0) {
+        e.preventDefault();
+        const fileList = Array.from(dropped);
+        void runInspection(async () => {
+          const b = await ensureBackend();
+          if (!b.inspectBrowserFiles) return null;
+          return b.inspectBrowserFiles(fileList);
+        });
+      }
     };
 
     window.addEventListener("dragenter", handleDragEnter);
+    window.addEventListener("dragover", handleDragOver);
     window.addEventListener("dragleave", handleDragLeave);
     window.addEventListener("drop", handleDropVisual);
 
     return () => {
-      OnFileDropOff();
+      disposed = true;
+      offNativeDrop();
       offProg();
       offUpdateProg();
-      window.clearTimeout(startupCheckTimer);
+      if (startupCheckTimer !== undefined) {
+        window.clearTimeout(startupCheckTimer);
+      }
       window.removeEventListener("dragenter", handleDragEnter);
+      window.removeEventListener("dragover", handleDragOver);
       window.removeEventListener("dragleave", handleDragLeave);
       window.removeEventListener("drop", handleDropVisual);
     };
   }, []);
 
   useEffect(() => {
-    if (
-      typeof WindowGetSize !== "function" ||
-      typeof WindowSetSize !== "function" ||
-      typeof WindowIsMaximised !== "function" ||
-      typeof WindowIsFullscreen !== "function"
-    ) {
-      return;
-    }
-
-    let cancelled = false;
-
-    void (async () => {
-      try {
-        const [maximised, fullscreen] = await Promise.all([
-          WindowIsMaximised(),
-          WindowIsFullscreen(),
-        ]);
-        if (cancelled || maximised || fullscreen) return;
-
-        const size = await WindowGetSize();
-        if (cancelled || !size) return;
-
-        let usableHeight =
-          typeof window.screen?.availHeight === "number" && window.screen.availHeight > 300
-            ? window.screen.availHeight
-            : 0;
-
-        if (typeof ScreenGetAll === "function") {
-          const screens = await ScreenGetAll();
-          if (cancelled) return;
-          const current =
-            screens.find((s) => s.isCurrent) ??
-            screens.find((s) => s.isPrimary) ??
-            screens[0];
-          const logicalHeight = (current as { size?: { height?: number } } | undefined)?.size?.height;
-          if (typeof logicalHeight === "number" && logicalHeight > 300) {
-            const screenUsable = logicalHeight - 48;
-            usableHeight = usableHeight > 0 ? Math.min(usableHeight, screenUsable) : screenUsable;
-          }
-        }
-
-        if (usableHeight <= 0) usableHeight = 1032;
-
-        const margin = usableHeight >= 900 ? 120 : usableHeight >= 800 ? 76 : 24;
-        const safeMaxHeight = Math.min(
-          MAX_AUTO_WINDOW_HEIGHT,
-          Math.max(MIN_WINDOW_HEIGHT, Math.floor(usableHeight - margin)),
-        );
-
-        const desiredHeight =
-          !isCompressing && !lastResult && files.length > 0
-            ? Math.max(
-                BASE_WINDOW_HEIGHT,
-                QUEUE_FIXED_CHROME_HEIGHT + files.length * FILE_ROW_HEIGHT + QUEUE_BOTTOM_BUFFER,
-              )
-            : BASE_WINDOW_HEIGHT;
-        const targetH = Math.round(Math.min(desiredHeight, safeMaxHeight));
-
-        const expectedH = lastAutoHeightRef.current ?? BASE_WINDOW_HEIGHT;
-        if (Math.abs(size.h - expectedH) > 24) return;
-
-        if (Math.abs(size.h - targetH) >= 8) {
-          WindowSetSize(Math.round(size.w), targetH);
-          lastAutoHeightRef.current = targetH;
-        } else if (lastAutoHeightRef.current === null) {
-          lastAutoHeightRef.current = size.h;
-        }
-      } catch {
-        // Ignore transient window runtime errors.
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
+    const backend = backendRef.current;
+    if (!backend?.isDesktop) return;
+    void backend.autoResizeWindow({
+      fileCount: files.length,
+      isCompressing,
+      hasResult: lastResult !== null,
+    });
   }, [files.length, isCompressing, lastResult]);
 
   const totalOriginalSize = useMemo(
@@ -487,17 +438,29 @@ export default function App() {
     [files],
   );
 
-  const handleSelectFiles = () => runInspection(SelectPDFFilesWithWarnings, "파일을 불러오지 못했습니다: ");
+  const handleSelectFiles = () =>
+    runInspection(
+      () =>
+        backendRef.current
+          ? backendRef.current.selectFilesWithWarnings()
+          : ensureBackend().then((b) => b.selectFilesWithWarnings()),
+      "파일을 불러오지 못했습니다: ",
+    );
 
   const removeFile = (id: string) => {
     invalidatePreview();
-    setFiles((prev) => prev.filter((f) => f.id !== id));
+    setFiles((prev) => {
+      const removed = prev.find((f) => f.id === id);
+      if (removed) backendRef.current?.disposeInputs?.([removed.path]);
+      return prev.filter((f) => f.id !== id);
+    });
     setLastResult(null);
   };
 
   const clearFiles = () => {
     invalidatePreview();
     invalidatePendingInspections();
+    backendRef.current?.disposeInputs?.(files.map((f) => f.path));
     lastResultRef.current = null;
     setLastResultInputPaths([]);
     setFiles([]);
@@ -534,9 +497,13 @@ export default function App() {
 
   const startCompression = async () => {
     if (!files.length || saveDialogOpenRef.current || isCompressingRef.current || previewBusyRef.current || previewVisibleRef.current) return;
+    const backend = backendRef.current ?? (await ensureBackend());
     saveDialogOpenRef.current = true;
     setIsCompressing(true);
-    setProgress({ percent: 0, message: "저장 위치 선택 중..." });
+    setProgress({
+      percent: 0,
+      message: backend.isDesktop ? "저장 위치 선택 중..." : "로컬 PDF 엔진 준비 중...",
+    });
     setErrorMsg(null);
     const preset = activePreset;
     const inputPaths = files.map((f) => f.path);
@@ -549,7 +516,7 @@ export default function App() {
 
       let savePath = "";
       try {
-        savePath = await SelectSavePath(baseName);
+        savePath = await backend.selectSavePath(baseName);
       } finally {
         saveDialogOpenRef.current = false;
         if (!savePath) flushPendingInspections();
@@ -563,43 +530,44 @@ export default function App() {
         message: `${preset.label}(${preset.badgeLabel}) 최적화 준비 중...`,
       });
 
-      let result = await CompressAndMerge(inputPaths, savePath, preset.safeBytes);
+      let result = await backend.compressAndMerge(inputPaths, savePath, preset.safeBytes);
 
       if (result.needsRasterFallback) {
         const onProgress = (percent: number, message: string) => setProgress({ percent, message });
+        const rasterOpts = backend.getRasterOptions?.();
         try {
-          const plan = await PlanRasterPages(savePath).catch(() => null);
+          const plan = await backend.planRasterPages(savePath, preset.safeBytes).catch(() => null);
           let savedSelectively = false;
           if (plan?.mode === "selective" && plan.pages.length > 0) {
             onProgress(12, `무거운 ${plan.pages.length}쪽만 선별 변환 중...`);
             try {
-              const srcUrl = await PrepareMergedForRaster(inputPaths);
+              const srcUrl = await backend.prepareMergedForRaster(inputPaths);
               const raster = await rasterizeSelectedPages(
-                srcUrl, plan.pages, plan.pageCount, plan.pageBudgetBytes, onProgress, preset.limitLabel,
+                srcUrl, plan.pages, plan.pageCount, plan.pageBudgetBytes, onProgress, preset.limitLabel, rasterOpts,
               );
-              const saved = await SaveSelectiveRasterPDF(
-                raster.pageNumbers, raster.pages, raster.pageDims, savePath, preset.safeBytes,
+              const saved = await backend.saveSelectiveRasterPDF(
+                raster, savePath, preset.safeBytes,
               );
               if (saved.saved && saved.result) {
                 result = saved.result;
                 savedSelectively = true;
               }
             } catch {
-              // Go retains the candidate and its original snapshot for the full fallback.
+              // Retain the candidate and its original snapshot for the full fallback.
             }
           }
           if (!savedSelectively) {
             onProgress(12, `${preset.limitLabel} 목표에 맞춰 고강도 정밀 변환 중...`);
-            const srcUrl = await PrepareMergedForRaster(inputPaths);
+            const srcUrl = await backend.prepareMergedForRaster(inputPaths);
             const raster = await rasterizePdfToJpegs(
-              srcUrl, preset.rasterTargetBytes, onProgress, preset.limitLabel,
+              srcUrl, preset.rasterTargetBytes, onProgress, preset.limitLabel, rasterOpts,
             );
-            result = await SaveRasterizedPDF(
-              raster.pages, raster.pageDims, savePath, result.originalSize, preset.safeBytes,
+            result = await backend.saveRasterizedPDF(
+              raster, savePath, result.originalSize, preset.safeBytes,
             );
           }
         } catch (err) {
-          await DiscardGoCandidate(savePath);
+          await backend.discardCandidate(savePath);
           throw err;
         }
       }
@@ -619,16 +587,17 @@ export default function App() {
 
   const handlePreview = async () => {
     if (!files.length || saveDialogOpenRef.current || isCompressingRef.current || previewBusyRef.current || previewVisibleRef.current) return;
+    const backend = backendRef.current ?? (await ensureBackend());
     const request = ++previewReqIdRef.current;
     previewBusyRef.current = true;
     setIsPreviewLoading(true);
     setErrorMsg(null);
     try {
       const resp = lastResult
-        ? await CreatePreviewFromSaved(lastResultInputPaths, lastResult.outputPath, resultPreset.safeBytes)
-        : await CreatePreview(files.map((f) => f.path), activePreset.safeBytes);
+        ? await backend.createPreviewFromSaved(lastResultInputPaths, lastResult.outputPath, resultPreset.safeBytes)
+        : await backend.createPreview(files.map((f) => f.path), activePreset.safeBytes);
       if (request !== previewReqIdRef.current) {
-        await CleanupPreview();
+        await backend.cleanupPreview();
         return;
       }
       setPreviewMode(lastResult ? lastResultMode : targetMode);
@@ -644,17 +613,21 @@ export default function App() {
   };
 
   const handleOpenReleasePage = (url: string) => {
-    BrowserOpenURL(url || "https://github.com/n3wr1ch/EduPDF/releases/latest");
+    void ensureBackend().then((b) =>
+      b.openExternalUrl(url || "https://github.com/n3wr1ch/EduPDF/releases/latest"),
+    );
   };
 
   const runUpdateCheck = async (openModal: boolean) => {
+    const backend = backendRef.current ?? (await ensureBackend());
+    if (!backend.isDesktop) return;
     setUpdateError(null);
     setUpdateStatus("checking");
     if (openModal) {
       setIsUpdateDialogOpen(true);
     }
     try {
-      const info = await CheckForUpdate();
+      const info = await backend.checkForUpdate();
       setUpdateInfo(info);
       if (info?.available) {
         setIsUpdateBannerDismissed(false);
@@ -669,7 +642,8 @@ export default function App() {
   };
 
   const handleStartUpdate = async () => {
-    if (isCompressing) return;
+    const backend = backendRef.current ?? (await ensureBackend());
+    if (!backend.isDesktop || isCompressing) return;
     setUpdateError(null);
     setUpdateStatus("updating");
     setUpdateProgress({
@@ -681,7 +655,7 @@ export default function App() {
       message: "업데이트 서버에 연결하는 중...",
     });
     try {
-      await ApplyUpdate();
+      await backend.applyUpdate();
     } catch (err) {
       setUpdateError(String(err));
       setUpdateStatus("error");
@@ -692,11 +666,32 @@ export default function App() {
   const isOverSafeTarget = totalOriginalSize > activePreset.safeBytes;
   const isOverHardLimit = totalOriginalSize >= activePreset.limitBytes;
   const isFileQueueView = !isCompressing && !lastResult && files.length > 0;
+  const isEmbed = useMemo(
+    () =>
+      !isDesktop &&
+      typeof window !== "undefined" &&
+      typeof window.location?.search === "string" &&
+      new URLSearchParams(window.location.search).get("embed") === "1",
+    [isDesktop],
+  );
+  useEffect(() => {
+    if (!isEmbed || typeof window === "undefined" || window.parent === window) return;
+    window.parent.postMessage(
+      { type: "edupdf-embed-preview", open: isPreviewOpen },
+      window.location.origin,
+    );
+  }, [isEmbed, isPreviewOpen]);
   const warningMessage = useMemo(() => formatInspectionWarnings(inspectWarnings), [inspectWarnings]);
   const alertMessage = [errorMsg, warningMessage].filter(Boolean).join("\n");
 
   return (
-    <div className="relative h-screen w-full overflow-hidden flex flex-col justify-between px-6 py-4">
+    <div
+      className={
+        isEmbed
+          ? "relative h-screen w-full overflow-hidden flex flex-col bg-white p-0"
+          : "relative h-screen w-full overflow-hidden flex flex-col justify-between px-6 py-4"
+      }
+    >
       {/* Full-Window Frosted Drop Overlay */}
       {isDragging && !isCompressing && (
         <div className="fixed inset-0 z-50 bg-indigo-950/25 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-none">
@@ -713,10 +708,11 @@ export default function App() {
       )}
 
       {/* Header */}
+      {!isEmbed && (
       <header className="w-full max-w-[720px] mx-auto flex items-center justify-between shrink-0">
         <div className="flex items-center gap-3">
           <img
-            src="/appicon.png"
+            src="appicon.png"
             alt="에듀PDF"
             className="w-10 h-10 rounded-xl shadow-md shadow-indigo-500/20"
             draggable={false}
@@ -727,6 +723,11 @@ export default function App() {
               <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70">
                 에듀파인 10MB · 품의 5MB
               </span>
+              {!isDesktop && (
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/80">
+                  웹 로컬 변환
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
               화질은 선명하게, 용량은 일반 10MB · 품의 5MB 미만으로 자동 최적화
@@ -774,11 +775,18 @@ export default function App() {
           )}
         </div>
       </header>
+      )}
 
       {/* Main Content Studio */}
-      <main className="w-full max-w-[720px] mx-auto flex-1 min-h-0 flex flex-col justify-center py-3">
+      <main
+        className={
+          isEmbed
+            ? "w-full flex-1 min-h-0 flex flex-col justify-center p-0"
+            : "w-full max-w-[720px] mx-auto flex-1 min-h-0 flex flex-col justify-center py-3"
+        }
+      >
         {alertMessage && (
-          <div className="mb-3 px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 flex items-center justify-between text-xs shrink-0">
+          <div className={`${isEmbed ? "mx-4 mt-3 mb-0" : "mb-3"} px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 flex items-center justify-between text-xs shrink-0`}>
             <div className="flex items-center gap-2 min-w-0">
               <AlertCircle className="w-4 h-4 shrink-0" />
               <span role="alert" className="max-h-24 overflow-y-auto whitespace-pre-line break-words">{alertMessage}</span>
@@ -795,7 +803,13 @@ export default function App() {
           </div>
         )}
 
-        <div className={`bg-white/95 backdrop-blur-xl rounded-3xl border border-slate-200/80 shadow-[0_20px_50px_-15px_rgba(79,70,229,0.12)] p-5 flex flex-col max-h-full ${isFileQueueView ? "overflow-hidden" : "overflow-y-auto custom-scrollbar"}`}>
+        <div
+          className={`${
+            isEmbed
+              ? "bg-white p-4 flex flex-col flex-1 min-h-0 max-h-full"
+              : "bg-white/95 backdrop-blur-xl rounded-3xl border border-slate-200/80 shadow-[0_20px_50px_-15px_rgba(79,70,229,0.12)] p-5 flex flex-col max-h-full"
+          } ${isFileQueueView ? "overflow-hidden" : "overflow-y-auto custom-scrollbar"}`}
+        >
           {/* STATE 1: Processing */}
           {isCompressing ? (
             <div className="py-12 px-4 flex flex-col items-center text-center">
@@ -879,16 +893,22 @@ export default function App() {
               </div>
 
               <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/60 text-xs text-slate-500 mb-5 flex items-center justify-between gap-2">
-                <span className="truncate">저장 위치: {lastResult.outputPath}</span>
+                <span className="truncate">{isDesktop ? "저장 위치: " : "파일명: "}{lastResult.outputPath}</span>
               </div>
 
               <div className="flex items-center gap-2.5">
                 <Button
                   className="flex-1 h-11 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white shadow-lg shadow-indigo-500/25 gap-2 font-semibold"
-                  onClick={() => OpenOutputFolder(lastResult.outputPath).catch((err) => setErrorMsg(`폴더를 열지 못했습니다: ${String(err)}`))}
+                  onClick={() =>
+                    ensureBackend()
+                      .then((b) => b.openOrSaveOutput(lastResult.outputPath))
+                      .catch((err) =>
+                        setErrorMsg(`${isDesktop ? "폴더를 열지" : "파일을 저장하지"} 못했습니다: ${String(err)}`),
+                      )
+                  }
                 >
-                  <FolderOpen className="w-4 h-4" />
-                  폴더에서 파일 보기
+                  {isDesktop ? <FolderOpen className="w-4 h-4" /> : <Download className="w-4 h-4" />}
+                  {isDesktop ? "폴더에서 파일 보기" : "PDF 파일 저장 (다운로드)"}
                 </Button>
                 <Button
                   variant="outline"
@@ -968,7 +988,9 @@ export default function App() {
             /* STATE 3: Empty Dropzone */
             <div
               onClick={handleSelectFiles}
-              className="rounded-2xl border-2 border-dashed border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/25 transition-all duration-200 py-6 px-6 flex flex-col items-center justify-center text-center cursor-pointer group"
+              className={`rounded-2xl border-2 border-dashed border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/25 transition-all duration-200 ${
+                isEmbed ? "py-5 px-4 flex-1" : "py-6 px-6"
+              } flex flex-col items-center justify-center text-center cursor-pointer group`}
             >
               <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-indigo-50 to-violet-50 border border-indigo-100 text-indigo-600 flex items-center justify-center mb-3.5 group-hover:scale-105 group-hover:shadow-md group-hover:shadow-indigo-500/10 transition-all">
                 <FileUp className="w-8 h-8" />
@@ -1125,6 +1147,12 @@ export default function App() {
                 </span>
               </div>
 
+              {!isDesktop && totalOriginalSize > 100_000_000 && (
+                <div className="mt-2.5 px-3 py-2 rounded-xl bg-amber-50/80 border border-amber-200/70 text-[11px] text-amber-800 shrink-0">
+                  100MB 이상 대용량 문서는 브라우저 메모리 한계로 느릴 수 있습니다. 대용량·다중 작업은 Windows 앱을 권장합니다.
+                </div>
+              )}
+
               {/* Action Buttons */}
               <div className="mt-4 flex gap-3 shrink-0">
                 <Button
@@ -1162,55 +1190,79 @@ export default function App() {
       </main>
 
       {/* Footer */}
+      {!isEmbed && (
       <footer className="w-full max-w-[720px] mx-auto flex items-center justify-between text-[11px] text-slate-400 shrink-0 pt-1">
         <span className="inline-flex items-center gap-1.5">
           <ShieldCheck className="w-3.5 h-3.5 text-slate-400" />
-          100% 오프라인 로컬 처리 · 문서 외부 전송 없음
+          {isDesktop ? "100% 오프라인 로컬 처리 · 문서 외부 전송 없음" : "100% 브라우저 로컬 처리 · 문서 외부 전송 없음"}
         </span>
-        <span className="flex items-center gap-3">
-          {updateInfo?.available ? (
+        {isDesktop ? (
+          <span className="flex items-center gap-3">
+            {updateInfo?.available ? (
+              <button
+                type="button"
+                onClick={() => {
+                  if (updateStatus !== "updating") {
+                    setUpdateStatus("available");
+                  }
+                  setIsUpdateDialogOpen(true);
+                }}
+                className="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:text-indigo-700 hover:underline transition tabular-nums"
+              >
+                <ArrowUpCircle className="w-3 h-3" />
+                v{appVersion || "1.0.0"} · v{updateInfo.latestVersion} 업데이트
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => runUpdateCheck(true)}
+                className="inline-flex items-center gap-1 font-medium text-slate-500 hover:text-slate-800 hover:underline transition tabular-nums"
+              >
+                v{appVersion || "1.0.0"} · 업데이트 확인
+              </button>
+            )}
+            <span className="text-slate-300">·</span>
             <button
               type="button"
-              onClick={() => {
-                if (updateStatus !== "updating") {
-                  setUpdateStatus("available");
-                }
-                setIsUpdateDialogOpen(true);
-              }}
-              className="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:text-indigo-700 hover:underline transition tabular-nums"
+              onClick={() => void ensureBackend().then((b) => b.openExternalUrl("https://n3wr1ch.github.io/EduPDF/"))}
+              className="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:text-indigo-700 hover:underline transition"
             >
-              <ArrowUpCircle className="w-3 h-3" />
-              v{appVersion || "1.0.0"} · v{updateInfo.latestVersion} 업데이트
+              <Globe className="w-3 h-3" />
+              홈페이지
             </button>
-          ) : (
+            <span className="text-slate-300">·</span>
             <button
               type="button"
-              onClick={() => runUpdateCheck(true)}
-              className="inline-flex items-center gap-1 font-medium text-slate-500 hover:text-slate-800 hover:underline transition tabular-nums"
+              onClick={() => void ensureBackend().then((b) => b.openExternalUrl("https://github.com/n3wr1ch/EduPDF"))}
+              className="inline-flex items-center gap-1 font-semibold text-slate-600 hover:text-slate-900 hover:underline transition"
             >
-              v{appVersion || "1.0.0"} · 업데이트 확인
+              GitHub
+              <ExternalLink className="w-3 h-3" />
             </button>
-          )}
-          <span className="text-slate-300">·</span>
-          <button
-            type="button"
-            onClick={() => BrowserOpenURL("https://n3wr1ch.github.io/EduPDF/")}
-            className="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:text-indigo-700 hover:underline transition"
-          >
-            <Globe className="w-3 h-3" />
-            홈페이지
-          </button>
-          <span className="text-slate-300">·</span>
-          <button
-            type="button"
-            onClick={() => BrowserOpenURL("https://github.com/n3wr1ch/EduPDF")}
-            className="inline-flex items-center gap-1 font-semibold text-slate-600 hover:text-slate-900 hover:underline transition"
-          >
-            GitHub
-            <ExternalLink className="w-3 h-3" />
-          </button>
-        </span>
+          </span>
+        ) : (
+          <span className="flex items-center gap-3">
+            <a
+              href="../"
+              className="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:text-indigo-700 hover:underline transition"
+            >
+              <Globe className="w-3 h-3" />
+              홈페이지 · Windows 앱 다운로드
+            </a>
+            <span className="text-slate-300">·</span>
+            <a
+              href="https://github.com/n3wr1ch/EduPDF"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 font-semibold text-slate-600 hover:text-slate-900 hover:underline transition"
+            >
+              GitHub
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          </span>
+        )}
       </footer>
+      )}
 
       <UpdateDialog
         open={isUpdateDialogOpen}

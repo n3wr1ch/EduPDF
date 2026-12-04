@@ -1,7 +1,7 @@
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "path";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 
 function pdfjsAssets(): Plugin {
@@ -50,11 +50,66 @@ function pdfjsAssets(): Plugin {
   };
 }
 
-export default defineConfig({
-  plugins: [react(), pdfjsAssets()],
-  resolve: {
-    alias: {
-      "@": path.resolve(__dirname, "./src"),
+function wasmAssets(emitToBundle: boolean): Plugin {
+  const wasmDir = path.resolve(__dirname, "../build/wasm");
+  const files = [
+    { name: "edupdf.wasm.gz", type: "application/gzip" },
+    { name: "jpegli.wasm.gz", type: "application/gzip" },
+    { name: "wasm_exec.js", type: "text/javascript; charset=utf-8" },
+    { name: "LICENSE_JPEGLI.txt", type: "text/plain; charset=utf-8" },
+  ];
+
+  return {
+    name: "edupdf-wasm-assets",
+    async generateBundle() {
+      if (!emitToBundle) return;
+      for (const { name } of files) {
+        const fullPath = path.join(wasmDir, name);
+        if (!existsSync(fullPath)) {
+          throw new Error(`Missing web WASM artifact: ${fullPath}. Run scripts/build-web.ps1 first.`);
+        }
+        this.emitFile({
+          type: "asset",
+          fileName: `wasm/${name}`,
+          source: await readFile(fullPath),
+        });
+      }
     },
-  },
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        const reqPath = req.url?.split("?")[0] ?? "";
+        if (!reqPath.startsWith("/wasm/")) return next();
+        const fileName = reqPath.slice("/wasm/".length);
+        const entry = files.find((f) => f.name === fileName);
+        if (!entry) return next();
+        const fullPath = path.join(wasmDir, entry.name);
+        if (!existsSync(fullPath)) return next();
+        try {
+          res.setHeader("Content-Type", entry.type);
+          res.end(await readFile(fullPath));
+        } catch (err) {
+          next(err);
+        }
+      });
+    },
+  };
+}
+
+export default defineConfig(({ mode }) => {
+  const isWeb = mode === "web";
+  return {
+    base: isWeb ? "./" : "/",
+    plugins: [react(), pdfjsAssets(), wasmAssets(isWeb)],
+    resolve: {
+      alias: {
+        "@": path.resolve(__dirname, "./src"),
+      },
+    },
+    build: isWeb
+      ? {
+          outDir: path.resolve(__dirname, "../docs/app"),
+          emptyOutDir: true,
+        }
+      : undefined,
+  };
 });

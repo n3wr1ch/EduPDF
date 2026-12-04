@@ -2258,10 +2258,11 @@ func TestCompressMRCDuplicatePages(t *testing.T) {
 			}
 		}
 	}
-	if count != 2 {
-		t.Fatalf("output contains %d images, want one background and one mask", count)
+	wantImages := 2 + len(results[0].sealPatches)
+	if count != wantImages {
+		t.Fatalf("output contains %d images, want %d (1 background + 1 mask + %d seal patches)", count, wantImages, len(results[0].sealPatches))
 	}
-	t.Logf("3 image jobs share 2 image objects, effective payload %d bytes", effectiveImageBytes(jobs, results))
+	t.Logf("3 image jobs share %d image objects, effective payload %d bytes", wantImages, effectiveImageBytes(jobs, results))
 }
 
 func TestCompressOutputRecompressIdempotent(t *testing.T) {

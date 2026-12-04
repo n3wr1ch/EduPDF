@@ -2,9 +2,12 @@ package pdfcomp
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
 	"image"
 	"image/color"
 	"math"
+	"sort"
 
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
@@ -24,12 +27,21 @@ func (s mrcStats) protectedColor(x, y int, chroma, luma uint8) bool {
 		chroma > mildChromaThreshold && luma < mrcPaperLuma && s.mildInkTiles[tileKey(x>>4, y>>4)]
 }
 
+type mrcSealPatch struct {
+	x, y, w, h         int
+	srcW, srcH         int
+	patchW, patchH     int
+	jpeg               []byte
+}
+
 type mrcCache struct {
 	tried, ok            bool
 	stats                mrcStats
 	factor, maskW, maskH int
 	maskG4               []byte
 	bg                   *image.RGBA
+	sealROIs             []image.Rectangle
+	sealCrops            []*image.RGBA
 }
 
 // Track the context of each reference. The same indirect dictionary can be
@@ -471,6 +483,189 @@ func acceptMRC(payload int64, jpegLen, origRawLen int) bool {
 	return payload*4 <= int64(jpegLen)*3 && payload+1024 < int64(origRawLen)
 }
 
+const (
+	sealMaxPatches      = 6
+	sealMaxPatchLongEdge = 480
+	sealMinChroma       = 45
+	sealMinTilePixels   = 4
+	sealPadPixels       = 4
+	sealMergeGapPixels  = 16
+	sealMinSidePixels   = 16
+)
+
+func detectSealROIs(img image.Image, stats mrcStats) []image.Rectangle {
+	bounds := img.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w < sealMinSidePixels || h < sealMinSidePixels {
+		return nil
+	}
+	txCount := (w + 15) >> 4
+	tyCount := (h + 15) >> 4
+	nTiles := txCount * tyCount
+	counts := make([]int, nTiles)
+	minX := make([]int, nTiles)
+	minY := make([]int, nTiles)
+	maxX := make([]int, nTiles)
+	maxY := make([]int, nTiles)
+	for i := range nTiles {
+		minX[i], minY[i] = w, h
+		maxX[i], maxY[i] = -1, -1
+	}
+
+	rgb := grayscaleRGBReader(img)
+	for y := range h {
+		ty := y >> 4
+		for x := range w {
+			r, g, b := rgb(x+bounds.Min.X, y+bounds.Min.Y)
+			chroma := max(r, g, b) - min(r, g, b)
+			if chroma < sealMinChroma {
+				continue
+			}
+			luma := mrcLuminance(r, g, b)
+			if !stats.protectedColor(x, y, chroma, luma) {
+				continue
+			}
+			ti := ty*txCount + (x >> 4)
+			counts[ti]++
+			if x < minX[ti] {
+				minX[ti] = x
+			}
+			if x+1 > maxX[ti] {
+				maxX[ti] = x + 1
+			}
+			if y < minY[ti] {
+				minY[ti] = y
+			}
+			if y+1 > maxY[ti] {
+				maxY[ti] = y + 1
+			}
+		}
+	}
+
+	active := make([]bool, nTiles)
+	for i, c := range counts {
+		if c >= sealMinTilePixels {
+			active[i] = true
+		}
+	}
+
+	visited := make([]bool, nTiles)
+	var boxes []image.Rectangle
+	queue := make([]int, 0, 16)
+	for start := range nTiles {
+		if !active[start] || visited[start] {
+			continue
+		}
+		visited[start] = true
+		queue = append(queue[:0], start)
+		box := image.Rectangle{}
+		hasBox := false
+		for head := 0; head < len(queue); head++ {
+			cur := queue[head]
+			tileRect := image.Rect(minX[cur], minY[cur], maxX[cur], maxY[cur])
+			if !hasBox {
+				box = tileRect
+				hasBox = true
+			} else {
+				box = box.Union(tileRect)
+			}
+			cx, cy := cur%txCount, cur/txCount
+			for dy := -1; dy <= 1; dy++ {
+				ny := cy + dy
+				if ny < 0 || ny >= tyCount {
+					continue
+				}
+				for dx := -1; dx <= 1; dx++ {
+					nx := cx + dx
+					if nx < 0 || nx >= txCount {
+						continue
+					}
+					ni := ny*txCount + nx
+					if active[ni] && !visited[ni] {
+						visited[ni] = true
+						queue = append(queue, ni)
+					}
+				}
+			}
+		}
+		if hasBox {
+			padded := image.Rect(
+				max(0, box.Min.X-sealPadPixels),
+				max(0, box.Min.Y-sealPadPixels),
+				min(w, box.Max.X+sealPadPixels),
+				min(h, box.Max.Y+sealPadPixels),
+			)
+			if !padded.Empty() {
+				boxes = append(boxes, padded)
+			}
+		}
+	}
+
+	// Merge overlapping or nearby boxes until convergence.
+	for merged := true; merged; {
+		merged = false
+		for i := 0; i < len(boxes); i++ {
+			for j := i + 1; j < len(boxes); j++ {
+				if boxes[i].Inset(-sealMergeGapPixels).Overlaps(boxes[j]) {
+					boxes[i] = boxes[i].Union(boxes[j])
+					boxes = append(boxes[:j], boxes[j+1:]...)
+					merged = true
+					break
+				}
+			}
+		}
+	}
+
+	pageArea := int64(w) * int64(h)
+	candidates := make([]image.Rectangle, 0, len(boxes))
+	for _, r := range boxes {
+		rw, rh := r.Dx(), r.Dy()
+		if rw < sealMinSidePixels || rh < sealMinSidePixels {
+			continue
+		}
+		area := int64(rw) * int64(rh)
+		if area*1000 > pageArea*25 {
+			continue
+		}
+		candidates = append(candidates, r)
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].Min.Y != candidates[j].Min.Y {
+			return candidates[i].Min.Y < candidates[j].Min.Y
+		}
+		return candidates[i].Min.X < candidates[j].Min.X
+	})
+
+	kept := make([]image.Rectangle, 0, min(sealMaxPatches, len(candidates)))
+	var totalArea int64
+	for _, r := range candidates {
+		area := int64(r.Dx()) * int64(r.Dy())
+		if len(kept) >= sealMaxPatches || (totalArea+area)*100 > pageArea*4 {
+			continue
+		}
+		kept = append(kept, r)
+		totalArea += area
+	}
+	return kept
+}
+
+func cropSealRGBA(img image.Image, roi image.Rectangle, maxLongEdge int) *image.RGBA {
+	rw, rh := roi.Dx(), roi.Dy()
+	cropped := image.NewRGBA(image.Rect(0, 0, rw, rh))
+	srcPt := roi.Min.Add(img.Bounds().Min)
+	xdraw.Draw(cropped, cropped.Rect, img, srcPt, xdraw.Src)
+	longEdge := max(rw, rh)
+	if maxLongEdge > 0 && longEdge > maxLongEdge {
+		scale := float64(maxLongEdge) / float64(longEdge)
+		sw := max(1, int(math.Round(float64(rw)*scale)))
+		sh := max(1, int(math.Round(float64(rh)*scale)))
+		scaled := image.NewRGBA(image.Rect(0, 0, sw, sh))
+		xdraw.CatmullRom.Scale(scaled, scaled.Rect, cropped, cropped.Rect, xdraw.Src, nil)
+		return scaled
+	}
+	return cropped
+}
+
 func (job *imageJob) encodeMRC(img image.Image, srcDPI float64, quality, jpegLen int, useDecodedCache bool) encodedImageResult {
 	cache := &job.mrc
 	if cache.tried && !cache.ok {
@@ -496,6 +691,13 @@ func (job *imageJob) encodeMRC(img image.Image, srcDPI float64, quality, jpegLen
 			cache.factor = mrcFactor(job.w, job.h, srcDPI, bgDPI)
 			if cache.factor < 2 {
 				return encodedImageResult{}
+			}
+			cache.sealROIs = detectSealROIs(img, stats)
+			if useDecodedCache && len(cache.sealROIs) > 0 {
+				cache.sealCrops = make([]*image.RGBA, len(cache.sealROIs))
+				for i, roi := range cache.sealROIs {
+					cache.sealCrops[i] = cropSealRGBA(img, roi, sealMaxPatchLongEdge)
+				}
 			}
 		}
 		mw, mh, dpi := scanMaskDimensions(job.w, job.h, srcDPI)
@@ -533,30 +735,94 @@ func (job *imageJob) encodeMRC(img image.Image, srcDPI float64, quality, jpegLen
 	if err != nil {
 		return encodedImageResult{}
 	}
+
+	var sealPatches []mrcSealPatch
+	if len(cache.sealROIs) > 0 {
+		patchQ := max(82, min(92, quality+8))
+		sealPatches = make([]mrcSealPatch, 0, len(cache.sealROIs))
+		for i, roi := range cache.sealROIs {
+			var crop *image.RGBA
+			if i < len(cache.sealCrops) && cache.sealCrops[i] != nil {
+				crop = cache.sealCrops[i]
+			} else if img != nil {
+				crop = cropSealRGBA(img, roi, sealMaxPatchLongEdge)
+			}
+			if crop == nil {
+				continue
+			}
+			patchJPEG, err := encodeJPEG444(crop, patchQ)
+			if err != nil {
+				continue
+			}
+			sealPatches = append(sealPatches, mrcSealPatch{
+				x:      roi.Min.X,
+				y:      roi.Min.Y,
+				w:      roi.Dx(),
+				h:      roi.Dy(),
+				srcW:   job.w,
+				srcH:   job.h,
+				patchW: crop.Rect.Dx(),
+				patchH: crop.Rect.Dy(),
+				jpeg:   patchJPEG,
+			})
+		}
+	}
+
 	res := encodedImageResult{
 		kind: kindMRC, changed: true,
 		jpegBytes: jpeg, newW: bg.Rect.Dx(), newH: bg.Rect.Dy(),
 		maskG4: cache.maskG4, maskW: cache.maskW, maskH: cache.maskH,
+		sealPatches: sealPatches,
 	}
 	if !acceptMRC(res.payloadBytes(), jpegLen, job.origRawLen) {
+		if len(res.sealPatches) > 0 {
+			res.sealPatches = nil
+			if acceptMRC(res.payloadBytes(), jpegLen, job.origRawLen) {
+				return res
+			}
+		}
 		return encodedImageResult{}
 	}
 	return res
 }
 
 type mrcLayerKey struct {
-	bg, mask     [sha256.Size]byte
-	w, h, mw, mh int
+	bg, mask, seals [sha256.Size]byte
+	w, h, mw, mh    int
 }
 
 func (r *encodedImageResult) mrcLayerKey() mrcLayerKey {
+	var sealsHash [sha256.Size]byte
+	if len(r.sealPatches) > 0 {
+		h := sha256.New()
+		var buf [36]byte
+		binary.BigEndian.PutUint32(buf[0:4], uint32(len(r.sealPatches)))
+		_, _ = h.Write(buf[:4])
+		for _, p := range r.sealPatches {
+			binary.BigEndian.PutUint32(buf[0:4], uint32(p.x))
+			binary.BigEndian.PutUint32(buf[4:8], uint32(p.y))
+			binary.BigEndian.PutUint32(buf[8:12], uint32(p.w))
+			binary.BigEndian.PutUint32(buf[12:16], uint32(p.h))
+			binary.BigEndian.PutUint32(buf[16:20], uint32(p.srcW))
+			binary.BigEndian.PutUint32(buf[20:24], uint32(p.srcH))
+			binary.BigEndian.PutUint32(buf[24:28], uint32(p.patchW))
+			binary.BigEndian.PutUint32(buf[28:32], uint32(p.patchH))
+			binary.BigEndian.PutUint32(buf[32:36], uint32(len(p.jpeg)))
+			_, _ = h.Write(buf[:36])
+			_, _ = h.Write(p.jpeg)
+		}
+		copy(sealsHash[:], h.Sum(nil))
+	}
 	return mrcLayerKey{
-		bg: sha256.Sum256(r.jpegBytes), mask: sha256.Sum256(r.maskG4),
+		bg: sha256.Sum256(r.jpegBytes), mask: sha256.Sum256(r.maskG4), seals: sealsHash,
 		w: r.newW, h: r.newH, mw: r.maskW, mh: r.maskH,
 	}
 }
 
-type mrcLayerRefs struct{ bg, mask types.IndirectRef }
+type mrcLayerRefs struct {
+	bg, mask types.IndirectRef
+	seals    []types.IndirectRef
+}
 
 func applyMRC(ctx *model.Context, objNr int, res *encodedImageResult, layers map[mrcLayerKey]mrcLayerRefs) (bool, error) {
 	entry := ctx.Table[objNr]
@@ -590,16 +856,48 @@ func applyMRC(ctx *model.Context, objNr int, res *encodedImageResult, layers map
 		if err != nil {
 			return false, err
 		}
-		refs = mrcLayerRefs{*bgRef, *maskRef}
+		var sealRefs []types.IndirectRef
+		if len(res.sealPatches) > 0 {
+			sealRefs = make([]types.IndirectRef, 0, len(res.sealPatches))
+			for _, p := range res.sealPatches {
+				sealSD := types.StreamDict{Dict: types.Dict{
+					"Type": types.Name("XObject"), "Subtype": types.Name("Image"),
+					"Width": types.Integer(p.patchW), "Height": types.Integer(p.patchH),
+					"ColorSpace": types.Name("DeviceRGB"), "BitsPerComponent": types.Integer(8),
+					"Interpolate": types.Boolean(true),
+				}}
+				setEncodedStream(&sealSD, p.jpeg, "DCTDecode", nil)
+				sRef, err := ctx.IndRefForNewObject(sealSD)
+				if err != nil {
+					return false, err
+				}
+				sealRefs = append(sealRefs, *sRef)
+			}
+		}
+		refs = mrcLayerRefs{bg: *bgRef, mask: *maskRef, seals: sealRefs}
 		layers[key] = refs
 	}
-	content := []byte("q 1 0 0 1 0 0 cm /B Do Q 0 g /M Do")
+	content := []byte("q 1 0 0 1 0 0 cm /B Do Q")
+	xobjects := types.Dict{"B": refs.bg, "M": refs.mask}
+	for i, p := range res.sealPatches {
+		if i >= len(refs.seals) || p.srcW <= 0 || p.srcH <= 0 {
+			continue
+		}
+		name := fmt.Sprintf("S%d", i)
+		xobjects[name] = refs.seals[i]
+		sx := float64(p.w) / float64(p.srcW)
+		sy := float64(p.h) / float64(p.srcH)
+		tx := float64(p.x) / float64(p.srcW)
+		ty := float64(p.srcH-p.y-p.h) / float64(p.srcH)
+		content = fmt.Appendf(content, " q %.6f 0 0 %.6f %.6f %.6f cm /%s Do Q", sx, sy, tx, ty, name)
+	}
+	content = append(content, " 0 g /M Do"...)
 	size := int64(len(content))
 	entry.Object = types.StreamDict{Dict: types.Dict{
 		"Type": types.Name("XObject"), "Subtype": types.Name("Form"), "FormType": types.Integer(1),
 		"BBox": types.NewIntegerArray(0, 0, 1, 1), "Matrix": types.NewIntegerArray(1, 0, 0, 1, 0, 0),
-		"Resources": types.Dict{"XObject": types.Dict{"B": refs.bg, "M": refs.mask}},
-		// Composite the background and ink before applying the caller's opacity
+		"Resources": types.Dict{"XObject": xobjects},
+		// Composite the background, seal patches, and ink before applying the caller's opacity
 		// or blend mode, as for the single image this form replaces.
 		"Group":  types.Dict{"S": types.Name("Transparency"), "I": types.Boolean(true), "CS": types.Name("DeviceRGB")},
 		"Length": types.Integer(size),

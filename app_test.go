@@ -894,8 +894,24 @@ func pendingVectorPages(t *testing.T, target int64, heavyBytes int) (*App, strin
 	object("<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 144 144] /Resources << >> >>")
 	object("<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>")
 	object("<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>")
-	line := "1 1 20 20 re f\n"
-	vector := strings.Repeat(line, heavyBytes/len(line))
+	// Generate high-entropy printable ASCII PDF comment lines so Flate compression stays > heavyBytes.
+	var vecBuf strings.Builder
+	vecBuf.Grow(heavyBytes*3/2 + 64)
+	var state uint64 = 0x9e3779b97f4a7c15
+	lineBuf := make([]byte, 128)
+	lineBuf[0] = '%'
+	lineBuf[127] = '\n'
+	for vecBuf.Len() < heavyBytes*3/2 {
+		for i := 1; i < 127; i++ {
+			state ^= state << 13
+			state ^= state >> 7
+			state ^= state << 17
+			lineBuf[i] = byte(0x20 + state%95)
+		}
+		vecBuf.Write(lineBuf)
+	}
+	vecBuf.WriteString("1 1 20 20 re f\n")
+	vector := vecBuf.String()
 	object(fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(vector), vector))
 	object("<< /Length 4 >>\nstream\nq Q\nendstream")
 	xref := b.Len()

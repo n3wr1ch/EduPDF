@@ -1,6 +1,7 @@
 package pdfcomp
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"maps"
@@ -28,50 +29,11 @@ func ReplacePagesWithJPEGs(srcPDF, outPDF string, reps []PageReplacement, origin
 	if err != nil {
 		return nil, err
 	}
-	pageCount := ctx.PageCount
-	seen := make(types.IntSet)
-	images := make([]jpegPDFPage, 0, len(reps))
-	c := context.Background()
-	for _, rep := range reps {
-		n := rep.PageNr
-		if n < 1 || n > pageCount || seen[n] {
-			return nil, fmt.Errorf("교체 페이지 번호가 중복되었거나 범위를 벗어났습니다: %d", n)
-		}
-		seen[n] = true
-		w, h := rep.Dim.WidthPt, rep.Dim.HeightPt
-		if !(w > 0 && h > 0) || math.IsInf(w, 0) || math.IsInf(h, 0) {
-			return nil, fmt.Errorf("페이지 %d 크기가 올바르지 않습니다", n)
-		}
-		img, err := newJPEGPDFPage(rep.JPEG)
-		if err != nil {
-			return nil, fmt.Errorf("페이지 %d JPEG 확인 실패: %w", n, err)
-		}
-		img.dim = types.Dim{Width: w, Height: h}
-		images = append(images, img)
-	}
-	stale, exclusive, err := supersededPageResources(ctx, seen)
+	pageCount, err := replacePagesWithJPEGsContext(ctx, reps)
 	if err != nil {
 		return nil, err
 	}
-	refs := make(jpegImageRefs)
-	for i, img := range images {
-		n := reps[i].PageNr
-		if err := replacePageImage(c, ctx, n, img, refs); err != nil {
-			return nil, fmt.Errorf("페이지 %d 교체 실패: %w", n, err)
-		}
-	}
-	if len(stale) > 0 {
-		for _, ancestor := range stale {
-			ancestor.Delete("Resources")
-		}
-		if err := freeUnreachableExclusiveObjects(ctx, exclusive); err != nil {
-			return nil, err
-		}
-	}
-	if err := api.OptimizeContext(c, ctx); err != nil {
-		return nil, err
-	}
-	if err := api.WriteContextFile(c, ctx, outPDF); err != nil {
+	if err := api.WriteContextFile(context.Background(), ctx, outPDF); err != nil {
 		return nil, err
 	}
 	count, err := countPagesRelaxed(outPDF)
@@ -90,6 +52,86 @@ func ReplacePagesWithJPEGs(srcPDF, outPDF string, reps []PageReplacement, origin
 		OriginalSize: originalSize, CompressedSize: st.Size(), TargetBytes: targetBytes,
 		NeedsRasterFallback: st.Size() > targetBytes,
 	}, nil
+}
+
+// ReplacePagesWithJPEGsBytes rewrites selected pages in an in-memory PDF buffer.
+func ReplacePagesWithJPEGsBytes(srcPDF []byte, reps []PageReplacement, originalSize, targetBytes int64) ([]byte, *CompressResult, error) {
+	targetBytes = ResolveTargetBytes(targetBytes)
+	if len(reps) == 0 {
+		return nil, nil, fmt.Errorf("교체할 페이지가 없습니다")
+	}
+	ctx, err := readPDFContextBytes(srcPDF)
+	if err != nil {
+		return nil, nil, err
+	}
+	pageCount, err := replacePagesWithJPEGsContext(ctx, reps)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out bytes.Buffer
+	if err := api.WriteContext(context.Background(), ctx, &out); err != nil {
+		return nil, nil, err
+	}
+	outBytes := out.Bytes()
+	count, err := countPagesBytesRelaxed(outBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	if count != pageCount {
+		return nil, nil, fmt.Errorf("교체 후 페이지 수 불일치: %d → %d", pageCount, count)
+	}
+	return outBytes, &CompressResult{
+		Engine: "selective-raster", Passes: 1, PageCount: count,
+		OriginalSize: originalSize, CompressedSize: int64(len(outBytes)), TargetBytes: targetBytes,
+		NeedsRasterFallback: int64(len(outBytes)) > targetBytes,
+	}, nil
+}
+
+func replacePagesWithJPEGsContext(ctx *model.Context, reps []PageReplacement) (int, error) {
+	pageCount := ctx.PageCount
+	seen := make(types.IntSet)
+	images := make([]jpegPDFPage, 0, len(reps))
+	c := context.Background()
+	for _, rep := range reps {
+		n := rep.PageNr
+		if n < 1 || n > pageCount || seen[n] {
+			return 0, fmt.Errorf("교체 페이지 번호가 중복되었거나 범위를 벗어났습니다: %d", n)
+		}
+		seen[n] = true
+		w, h := rep.Dim.WidthPt, rep.Dim.HeightPt
+		if !(w > 0 && h > 0) || math.IsInf(w, 0) || math.IsInf(h, 0) {
+			return 0, fmt.Errorf("페이지 %d 크기가 올바르지 않습니다", n)
+		}
+		img, err := newJPEGPDFPage(rep.JPEG)
+		if err != nil {
+			return 0, fmt.Errorf("페이지 %d JPEG 확인 실패: %w", n, err)
+		}
+		img.dim = types.Dim{Width: w, Height: h}
+		images = append(images, img)
+	}
+	stale, exclusive, err := supersededPageResources(ctx, seen)
+	if err != nil {
+		return 0, err
+	}
+	refs := make(jpegImageRefs)
+	for i, img := range images {
+		n := reps[i].PageNr
+		if err := replacePageImage(c, ctx, n, img, refs); err != nil {
+			return 0, fmt.Errorf("페이지 %d 교체 실패: %w", n, err)
+		}
+	}
+	if len(stale) > 0 {
+		for _, ancestor := range stale {
+			ancestor.Delete("Resources")
+		}
+		if err := freeUnreachableExclusiveObjects(ctx, exclusive); err != nil {
+			return 0, err
+		}
+	}
+	if err := api.OptimizeContext(c, ctx); err != nil {
+		return 0, err
+	}
+	return pageCount, nil
 }
 
 func replacePageImage(c context.Context, ctx *model.Context, n int, img jpegPDFPage, refs jpegImageRefs) error {

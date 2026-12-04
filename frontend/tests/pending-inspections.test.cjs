@@ -6,10 +6,16 @@ const { compileFunction } = require("node:vm");
 const ts = require("typescript");
 
 // Exercise App's drop, picker, and save handlers without a WebView or native dialogs.
-const { outputText } = ts.transpileModule(readFileSync(join(__dirname, "../src/App.tsx"), "utf8"), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
-});
-const loadApp = compileFunction(outputText, ["require", "exports", "window"]);
+function compileTS(relPath) {
+  const source = readFileSync(join(__dirname, relPath), "utf8").replace(/import\.meta/g, "({})");
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+  });
+  return compileFunction(outputText, ["require", "exports", "window"]);
+}
+const loadApp = compileTS("../src/App.tsx");
+const loadBackend = compileTS("../src/lib/backend.ts");
+const loadBackendDesktop = compileTS("../src/lib/backendDesktop.ts");
 
 function deferred() {
   let resolve, reject;
@@ -61,15 +67,30 @@ function mount(ipcOverrides = {}, raster = {}) {
     ...ipcOverrides,
   };
   const jsx = (type, props) => ({ type, props });
+  const winStub = { setTimeout() {}, addEventListener() {} };
+  const runtimeStub = { OnFileDrop(fn) { drop = fn; }, EventsOn() {} };
+  const backendDesktopExports = {};
+  loadBackendDesktop(id => {
+    if (id.endsWith("/go/main/App")) return ipc;
+    if (id.endsWith("/runtime/runtime")) return runtimeStub;
+    return {};
+  }, backendDesktopExports, winStub);
+  const backendExports = {};
+  loadBackend(id => {
+    if (id === "./backendDesktop") return backendDesktopExports;
+    return {};
+  }, backendExports, winStub);
+
   const app = {};
   loadApp(id => {
     if (id === "react") return hooksReact;
     if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
+    if (id === "./lib/backend" || id.endsWith("/lib/backend")) return backendExports;
     if (id.endsWith("/go/main/App")) return ipc;
     if (id.endsWith("/lib/rasterFallback")) return raster;
-    if (id.endsWith("/runtime/runtime")) return { OnFileDrop(fn) { drop = fn; }, EventsOn() {} };
+    if (id.endsWith("/runtime/runtime")) return runtimeStub;
     return {};
-  }, app, { setTimeout() {}, addEventListener() {} });
+  }, app, winStub);
 
   function render() {
     cursor = 0;

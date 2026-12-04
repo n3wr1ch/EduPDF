@@ -7,16 +7,22 @@ pdfjs.GlobalWorkerOptions.workerSrc = new URL(
 ).toString();
 
 export const pdfDocumentOptions = {
-  cMapUrl: new URL('/pdfjs-cmaps/', document.baseURI).href,
+  cMapUrl: new URL('pdfjs-cmaps/', document.baseURI).href,
   cMapPacked: true,
-  wasmUrl: new URL('/pdfjs-wasm/', document.baseURI).href,
+  wasmUrl: new URL('pdfjs-wasm/', document.baseURI).href,
   useWorkerFetch: true, // PDF.js initializes its ICC decoder only in worker-fetch mode.
   isEvalSupported: false,
 };
 export type RasterProgressCallback = (percent: number, message: string) => void;
+export type RasterRGBAEncoder = (rgba: Uint8Array, width: number, height: number, quality: number) => Promise<Uint8Array>;
+
+export interface RasterOptions {
+  encodeRGBA?: RasterRGBAEncoder;
+}
 
 export interface RasterizeResult {
   pages: string[];
+  rawPages?: Uint8Array[];
   pageDims: pdfcomp.PageDim[];
   estimatedBytes: number;
   overTarget: boolean;
@@ -34,6 +40,15 @@ function estimateBase64Bytes(dataUrl: string): number {
 
 type RasterDocument = Awaited<ReturnType<typeof pdfjs.getDocument>['promise']>;
 
+function bytesToJpegDataUrl(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return 'data:image/jpeg;base64,' + btoa(binary);
+}
+
 async function renderPages(
   pdfDoc: RasterDocument,
   pageNumbers: number[],
@@ -45,8 +60,10 @@ async function renderPages(
   progressBase: number,
   progressSpan: number,
   selective: boolean,
+  options?: RasterOptions,
 ) {
   const pages: string[] = [];
+  const rawPages: Uint8Array[] | undefined = options?.encodeRGBA ? [] : undefined;
   const pageDims: pdfcomp.PageDim[] = [];
   let estimatedBytes = 0;
 
@@ -71,18 +88,41 @@ async function renderPages(
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       await page.render({ canvasContext: ctx, viewport, canvas }).promise;
-      const dataUrl = canvas.toDataURL('image/jpeg', quality);
-      if (!dataUrl || dataUrl.length < 32 || !dataUrl.startsWith('data:image/jpeg;base64,')) {
-        throw new Error(`${pageNumber}페이지를 JPEG로 변환하지 못했습니다.`);
+
+      let encodedBytes: Uint8Array | null = null;
+      if (options?.encodeRGBA) {
+        try {
+          const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const q = Math.max(1, Math.min(100, Math.round(quality * 100)));
+          encodedBytes = await options.encodeRGBA(
+            new Uint8Array(imageData.data.buffer, imageData.data.byteOffset, imageData.data.byteLength),
+            canvas.width,
+            canvas.height,
+            q,
+          );
+        } catch {
+          encodedBytes = null;
+        }
       }
-      estimatedBytes += estimateBase64Bytes(dataUrl);
-      pages.push(dataUrl);
+
+      if (encodedBytes && encodedBytes.byteLength > 0) {
+        estimatedBytes += encodedBytes.byteLength;
+        rawPages!.push(encodedBytes);
+        pages.push(bytesToJpegDataUrl(encodedBytes));
+      } else {
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        if (!dataUrl || dataUrl.length < 32 || !dataUrl.startsWith('data:image/jpeg;base64,')) {
+          throw new Error(`${pageNumber}페이지를 JPEG로 변환하지 못했습니다.`);
+        }
+        estimatedBytes += estimateBase64Bytes(dataUrl);
+        pages.push(dataUrl);
+      }
     } finally {
       canvas.width = canvas.height = 0;
       page.cleanup();
     }
   }
-  return { pages, pageDims, estimatedBytes };
+  return { pages, rawPages, pageDims, estimatedBytes };
 }
 
 async function renderToBudget(
@@ -92,13 +132,14 @@ async function renderToBudget(
   targetLabel: string,
   onProgress: RasterProgressCallback | undefined,
   selective: boolean,
+  options?: RasterOptions,
 ): Promise<RasterizeResult> {
   let dpi = selective ? 150 : 120;
   let quality = selective ? 0.72 : 0.68;
   const maxPasses = selective ? 3 : 4;
   for (let pass = 1; ; pass++) {
     const result = await renderPages(pdfDoc, pageNumbers, dpi, quality, pass, targetLabel,
-      onProgress, 15 + (pass - 1) * 18, 18, selective);
+      onProgress, 15 + (pass - 1) * 18, 18, selective, options);
     const overTarget = result.estimatedBytes > targetBytes;
     if (!overTarget || pass === maxPasses) return { ...result, overTarget };
     const ratio = Math.sqrt(targetBytes / result.estimatedBytes) * 0.92;
@@ -106,6 +147,7 @@ async function renderToBudget(
     const nextQuality = Math.max(selective ? 0.4 : 0.25, quality * Math.max(0.65, ratio));
     if (nextDpi === dpi && nextQuality === quality) return { ...result, overTarget: true };
     result.pages.length = 0;
+    if (result.rawPages) result.rawPages.length = 0;
     dpi = nextDpi;
     quality = nextQuality;
   }
@@ -116,13 +158,14 @@ export async function rasterizePdfToJpegs(
   targetBytes: number = 9_200_000,
   onProgress?: RasterProgressCallback,
   targetLabel: string = '10MB',
+  options?: RasterOptions,
 ): Promise<RasterizeResult> {
   onProgress?.(10, '고강도 압축을 위해 PDF 페이지 분석 중...');
   const task = pdfjs.getDocument({ url: pdfUrl, ...pdfDocumentOptions });
   try {
     const pdfDoc = await task.promise;
     const pageNumbers = Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1);
-    return await renderToBudget(pdfDoc, pageNumbers, targetBytes, targetLabel, onProgress, false);
+    return await renderToBudget(pdfDoc, pageNumbers, targetBytes, targetLabel, onProgress, false, options);
   } finally {
     await task.destroy();
   }
@@ -135,6 +178,7 @@ export async function rasterizeSelectedPages(
   budgetBytes: number,
   onProgress?: RasterProgressCallback,
   targetLabel = '10MB',
+  options?: RasterOptions,
 ): Promise<SelectiveRasterizeResult> {
   const task = pdfjs.getDocument({ url: pdfUrl, ...pdfDocumentOptions });
   try {
@@ -144,7 +188,7 @@ export async function rasterizeSelectedPages(
       !Number.isInteger(nr) || nr < 1 || nr > expectedPageCount || (i > 0 && nr <= pageNumbers[i - 1]))) {
       throw new Error('선별 페이지 번호를 확인할 수 없습니다.');
     }
-    const result = await renderToBudget(pdfDoc, pageNumbers, budgetBytes * 0.92, targetLabel, onProgress, true);
+    const result = await renderToBudget(pdfDoc, pageNumbers, budgetBytes * 0.92, targetLabel, onProgress, true, options);
     return { ...result, pageNumbers };
   } finally {
     await task.destroy();

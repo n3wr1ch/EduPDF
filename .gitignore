@@ -15,6 +15,7 @@ dist-ssr/
 
 # Go / Wails build binaries & temp outputs
 build/bin/
+build/wasm/
 *.exe
 *.msi
 *.syso

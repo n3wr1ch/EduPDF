@@ -7,11 +7,12 @@ import (
 	"image"
 	"image/jpeg"
 	"sync"
-	"sync/atomic"
 
-	"github.com/gen2brain/jpegli"
 	xdraw "golang.org/x/image/draw"
 )
+
+// ExternalJPEGEncodeFunc encodes a packed 4-byte-per-pixel RGBA image into baseline JPEG bytes.
+type ExternalJPEGEncodeFunc func(rgba []byte, width, height, quality int) ([]byte, error)
 
 type jpegBackend int
 
@@ -20,20 +21,51 @@ const (
 	jpegBackendJpegli
 )
 
-const jpegliPanicLimit = 3
-
 var (
-	jpegliInitOnce sync.Once
-	jpegliDisabled atomic.Bool
-	jpegliPanics   atomic.Int32
-
-	jpegliInitFunc   = jpegli.Init
-	jpegliEncodeFunc = jpegli.Encode
-	jpegliMaxPixels  = 40_000_000
+	externalJPEGMu         sync.RWMutex
+	externalJPEGEncoder    ExternalJPEGEncodeFunc
+	externalJPEG444Encoder ExternalJPEGEncodeFunc
 )
+
+// SetExternalJPEGEncoder registers an external JPEG encoder (used by js/wasm to call browser jpegli.wasm).
+func SetExternalJPEGEncoder(fn ExternalJPEGEncodeFunc) {
+	externalJPEGMu.Lock()
+	externalJPEGEncoder = fn
+	externalJPEGMu.Unlock()
+}
+
+// SetExternalJPEG444Encoder registers an external 4:4:4 JPEG encoder for high-chroma seal/stamp ROIs.
+func SetExternalJPEG444Encoder(fn ExternalJPEGEncodeFunc) {
+	externalJPEGMu.Lock()
+	externalJPEG444Encoder = fn
+	externalJPEGMu.Unlock()
+}
+
+func getExternalJPEGEncoder() ExternalJPEGEncodeFunc {
+	externalJPEGMu.RLock()
+	fn := externalJPEGEncoder
+	externalJPEGMu.RUnlock()
+	return fn
+}
+
+func getExternalJPEG444Encoder() ExternalJPEGEncodeFunc {
+	externalJPEGMu.RLock()
+	fn := externalJPEG444Encoder
+	externalJPEGMu.RUnlock()
+	return fn
+}
+
+func hasExternalJPEGEncoder() bool {
+	return getExternalJPEGEncoder() != nil
+}
 
 func encodeJPEG(img image.Image, quality int) ([]byte, error) {
 	data, _, err := encodeJPEGWithBackend(img, quality)
+	return data, err
+}
+
+func encodeJPEG444(img image.Image, quality int) ([]byte, error) {
+	data, _, err := encodeJPEG444WithBackend(img, quality)
 	return data, err
 }
 
@@ -42,25 +74,9 @@ func encodeJPEGWithBackend(img image.Image, quality int) ([]byte, jpegBackend, e
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	_, isGray := img.(*image.Gray)
-	// SOF0 uses 16-bit dimensions. Reject impossible sizes before allocating
-	// normalization buffers, and compare the pixel budget without multiplying.
-	if !isGray && !jpegliDisabled.Load() && w > 0 && h > 0 && w < 1<<16 && h < 1<<16 && w <= jpegliMaxPixels/h {
-		jpegliInitOnce.Do(initJpegli)
-		if !jpegliDisabled.Load() {
-			src, components := normalizeForJpegli(img)
-			data, err := safeJpegliEncode(src, &jpegli.EncodingOptions{
-				Quality:              q,
-				ChromaSubsampling:    image.YCbCrSubsampleRatio420,
-				ProgressiveLevel:     0,
-				OptimizeCoding:       true,
-				AdaptiveQuantization: true,
-				StandardQuantTables:  false,
-				FancyDownsampling:    false,
-				DCTMethod:            jpegli.DCTISlow,
-			})
-			if err == nil && validateBaselineJPEG(data, components, w, h) == nil {
-				return data, jpegBackendJpegli, nil
-			}
+	if !isGray {
+		if data, ok := encodeWithPlatformJPEG(img, q, w, h); ok {
+			return data, jpegBackendJpegli, nil
 		}
 	}
 
@@ -71,30 +87,65 @@ func encodeJPEGWithBackend(img image.Image, quality int) ([]byte, jpegBackend, e
 	return out.Bytes(), jpegBackendStdlib, nil
 }
 
-func initJpegli() {
-	defer func() {
-		if recover() != nil {
-			jpegliDisabled.Store(true)
+func encodeJPEG444WithBackend(img image.Image, quality int) ([]byte, jpegBackend, error) {
+	q := max(1, min(100, quality))
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if _, isGray := img.(*image.Gray); isGray {
+		var out bytes.Buffer
+		if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: q}); err != nil {
+			return nil, jpegBackendStdlib, err
 		}
-	}()
-	jpegliInitFunc()
+		return out.Bytes(), jpegBackendStdlib, nil
+	}
+	if data, ok := encodeWithPlatformJPEG444(img, q, w, h); ok {
+		return data, jpegBackendJpegli, nil
+	}
+	// Stdlib fallback: image/jpeg writes 4:4:4 baseline when given *image.YCbCr(444).
+	ycbcr := convertImageToYCbCr444(img)
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, ycbcr, &jpeg.Options{Quality: q}); err != nil {
+		return nil, jpegBackendStdlib, err
+	}
+	return out.Bytes(), jpegBackendStdlib, nil
 }
 
-func safeJpegliEncode(img image.Image, opts *jpegli.EncodingOptions) (data []byte, err error) {
-	defer func() {
-		if recover() != nil {
-			if jpegliPanics.Add(1) >= jpegliPanicLimit {
-				jpegliDisabled.Store(true)
+func convertImageToYCbCr444(img image.Image) *image.YCbCr {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewYCbCr(image.Rect(0, 0, w, h), image.YCbCrSubsampleRatio444)
+	for y := range h {
+		for x := range w {
+			r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			var r8, g8, b8 uint8
+			if a == 0 {
+				r8, g8, b8 = 255, 255, 255
+			} else if a < 0xffff {
+				// Composite over white like normalizeForJpegli.
+				inv := uint32(0xffff - a)
+				r8 = uint8((r*255/0xffff + inv*255/0xffff))
+				g8 = uint8((g*255/0xffff + inv*255/0xffff))
+				b8 = uint8((bl*255/0xffff + inv*255/0xffff))
+			} else {
+				r8, g8, b8 = uint8(r>>8), uint8(g>>8), uint8(bl>>8)
 			}
-			err = errors.New("jpegli encoder panicked")
+			yy, cb, cr := colorRGBToYCbCr(r8, g8, b8)
+			off := y*dst.YStride + x
+			dst.Y[off] = yy
+			dst.Cb[off] = cb
+			dst.Cr[off] = cr
 		}
-	}()
-
-	var out bytes.Buffer
-	if err := jpegliEncodeFunc(&out, img, opts); err != nil {
-		return nil, err
 	}
-	return out.Bytes(), nil
+	return dst
+}
+
+func colorRGBToYCbCr(r, g, b uint8) (uint8, uint8, uint8) {
+	// ITU-R BT.601 full-range JPEG conversion matching image/color.RGBToYCbCr.
+	r1, g1, b1 := int32(r), int32(g), int32(b)
+	yy := (19595*r1 + 38470*g1 + 7471*b1 + 1<<15) >> 16
+	cb := ((-11056*r1 - 21712*g1 + 32768*b1 + 1<<15) >> 16) + 128
+	cr := ((32768*r1 - 27440*g1 - 5328*b1 + 1<<15) >> 16) + 128
+	return uint8(max(0, min(255, yy))), uint8(max(0, min(255, cb))), uint8(max(0, min(255, cr)))
 }
 
 func normalizeForJpegli(img image.Image) (image.Image, int) {
@@ -209,6 +260,10 @@ func readBaselineDHT(payload []byte, defined *[2][2]bool) bool {
 }
 
 func validateBaselineJPEG(data []byte, wantComp, w, h int) error {
+	return validateBaselineJPEGWithSubsampling(data, wantComp, w, h, false)
+}
+
+func validateBaselineJPEGWithSubsampling(data []byte, wantComp, w, h int, chroma444 bool) error {
 	if len(data) < 4 || data[0] != 0xff || data[1] != 0xd8 ||
 		data[len(data)-2] != 0xff || data[len(data)-1] != 0xd9 {
 		return errors.New("missing JPEG start or end marker")
@@ -267,7 +322,11 @@ func validateBaselineJPEG(data []byte, wantComp, w, h int) error {
 			if payload[6] == 'R' && payload[9] == 'G' && payload[12] == 'B' {
 				return false
 			}
-			if payload[7] != 0x22 || payload[10] != 0x11 || payload[13] != 0x11 {
+			if chroma444 {
+				if payload[7] != 0x11 || payload[10] != 0x11 || payload[13] != 0x11 {
+					return false
+				}
+			} else if payload[7] != 0x22 || payload[10] != 0x11 || payload[13] != 0x11 {
 				return false
 			}
 		}

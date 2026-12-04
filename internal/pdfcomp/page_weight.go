@@ -233,7 +233,20 @@ func AnalyzePageWeights(pdfPath string) (*PageWeightReport, error) {
 	if err != nil {
 		return nil, err
 	}
-	report := PageWeightReport{FileSize: info.Size(), PageCount: ctx.PageCount, Pages: make([]PageWeight, ctx.PageCount), NonPageBytes: info.Size()}
+	return analyzePageWeightsContext(ctx, info.Size()), nil
+}
+
+// AnalyzePageWeightsBytes runs page-weight analysis on an in-memory PDF buffer.
+func AnalyzePageWeightsBytes(pdfBytes []byte) (*PageWeightReport, error) {
+	ctx, err := readPDFContextBytes(pdfBytes)
+	if err != nil {
+		return nil, err
+	}
+	return analyzePageWeightsContext(ctx, int64(len(pdfBytes))), nil
+}
+
+func analyzePageWeightsContext(ctx *model.Context, fileSize int64) *PageWeightReport {
+	report := PageWeightReport{FileSize: fileSize, PageCount: ctx.PageCount, Pages: make([]PageWeight, ctx.PageCount), NonPageBytes: fileSize}
 	sets := make([]types.IntSet, ctx.PageCount)
 	refPages := make(map[int]int)
 	sizes := make(map[int]int64)
@@ -269,7 +282,7 @@ func AnalyzePageWeights(pdfPath string) (*PageWeightReport, error) {
 		}
 		report.NonPageBytes -= weight.ExclusiveBytes + weight.SharedBytes
 	}
-	return &report, nil
+	return &report
 }
 
 // PlanRasterPages selects the smallest set of eligible pages by estimated gain.
