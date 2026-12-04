@@ -61,6 +61,11 @@ import {
   OnFileDrop,
   OnFileDropOff,
   BrowserOpenURL,
+  WindowGetSize,
+  WindowSetSize,
+  WindowIsMaximised,
+  WindowIsFullscreen,
+  ScreenGetAll,
 } from "../wailsjs/runtime/runtime";
 import { pdfcomp, main, updater } from "../wailsjs/go/models";
 
@@ -169,6 +174,13 @@ const TARGET_PRESETS: Record<TargetMode, TargetPreset> = {
   },
 };
 
+const BASE_WINDOW_HEIGHT = 700;
+const MIN_WINDOW_HEIGHT = 620;
+const MAX_AUTO_WINDOW_HEIGHT = 850;
+const QUEUE_FIXED_CHROME_HEIGHT = 448;
+const FILE_ROW_HEIGHT = 72;
+const QUEUE_BOTTOM_BUFFER = 20;
+
 export default function App() {
   const [files, setFiles] = useState<PDFFileItem[]>([]);
   const [targetMode, setTargetMode] = useState<TargetMode>("general");
@@ -178,7 +190,6 @@ export default function App() {
   const [isCompressing, setIsCompressing] = useState(false);
   const [progress, setProgress] = useState<ProgressState>({ percent: 0, message: "" });
   const [lastResult, setLastResult] = useState<pdfcomp.CompressResult | null>(null);
-  const [selectivePageCount, setSelectivePageCount] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [inspectWarnings, setInspectWarnings] = useState<InspectionWarning[]>([]);
 
@@ -211,6 +222,7 @@ export default function App() {
   const previewVisibleRef = useRef(false);
   const dragCounterRef = useRef(0);
   const lastResultRef = useRef<pdfcomp.CompressResult | null>(null);
+  const lastAutoHeightRef = useRef<number | null>(null);
 
   const activePreset = TARGET_PRESETS[targetMode];
   const resultPreset = TARGET_PRESETS[lastResultMode];
@@ -388,6 +400,84 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (
+      typeof WindowGetSize !== "function" ||
+      typeof WindowSetSize !== "function" ||
+      typeof WindowIsMaximised !== "function" ||
+      typeof WindowIsFullscreen !== "function"
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const [maximised, fullscreen] = await Promise.all([
+          WindowIsMaximised(),
+          WindowIsFullscreen(),
+        ]);
+        if (cancelled || maximised || fullscreen) return;
+
+        const size = await WindowGetSize();
+        if (cancelled || !size) return;
+
+        let usableHeight =
+          typeof window.screen?.availHeight === "number" && window.screen.availHeight > 300
+            ? window.screen.availHeight
+            : 0;
+
+        if (typeof ScreenGetAll === "function") {
+          const screens = await ScreenGetAll();
+          if (cancelled) return;
+          const current =
+            screens.find((s) => s.isCurrent) ??
+            screens.find((s) => s.isPrimary) ??
+            screens[0];
+          const logicalHeight = (current as { size?: { height?: number } } | undefined)?.size?.height;
+          if (typeof logicalHeight === "number" && logicalHeight > 300) {
+            const screenUsable = logicalHeight - 48;
+            usableHeight = usableHeight > 0 ? Math.min(usableHeight, screenUsable) : screenUsable;
+          }
+        }
+
+        if (usableHeight <= 0) usableHeight = 1032;
+
+        const margin = usableHeight >= 900 ? 120 : usableHeight >= 800 ? 76 : 24;
+        const safeMaxHeight = Math.min(
+          MAX_AUTO_WINDOW_HEIGHT,
+          Math.max(MIN_WINDOW_HEIGHT, Math.floor(usableHeight - margin)),
+        );
+
+        const desiredHeight =
+          !isCompressing && !lastResult && files.length > 0
+            ? Math.max(
+                BASE_WINDOW_HEIGHT,
+                QUEUE_FIXED_CHROME_HEIGHT + files.length * FILE_ROW_HEIGHT + QUEUE_BOTTOM_BUFFER,
+              )
+            : BASE_WINDOW_HEIGHT;
+        const targetH = Math.round(Math.min(desiredHeight, safeMaxHeight));
+
+        const expectedH = lastAutoHeightRef.current ?? BASE_WINDOW_HEIGHT;
+        if (Math.abs(size.h - expectedH) > 24) return;
+
+        if (Math.abs(size.h - targetH) >= 8) {
+          WindowSetSize(Math.round(size.w), targetH);
+          lastAutoHeightRef.current = targetH;
+        } else if (lastAutoHeightRef.current === null) {
+          lastAutoHeightRef.current = size.h;
+        }
+      } catch {
+        // Ignore transient window runtime errors.
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [files.length, isCompressing, lastResult]);
+
   const totalOriginalSize = useMemo(
     () => files.reduce((acc, f) => acc + f.size, 0),
     [files],
@@ -474,7 +564,6 @@ export default function App() {
       });
 
       let result = await CompressAndMerge(inputPaths, savePath, preset.safeBytes);
-      let selectedCount = 0;
 
       if (result.needsRasterFallback) {
         const onProgress = (percent: number, message: string) => setProgress({ percent, message });
@@ -491,7 +580,6 @@ export default function App() {
               const saved = await SaveSelectiveRasterPDF(
                 raster.pageNumbers, raster.pages, raster.pageDims, savePath, preset.safeBytes,
               );
-              selectedCount = plan.pages.length;
               if (saved.saved && saved.result) {
                 result = saved.result;
                 savedSelectively = true;
@@ -520,7 +608,6 @@ export default function App() {
       setInspectWarnings([]);
       setLastResultInputPaths(inputPaths);
       setLastResultMode(preset.mode);
-      setSelectivePageCount(selectedCount);
       setLastResult(result);
     } catch (err) {
       setErrorMsg(`변환 중 오류가 발생했습니다: ${String(err)}`);
@@ -604,11 +691,12 @@ export default function App() {
   const isPassed = lastResult !== null && lastResult.compressedSize <= resultPreset.safeBytes && !lastResult.needsRasterFallback;
   const isOverSafeTarget = totalOriginalSize > activePreset.safeBytes;
   const isOverHardLimit = totalOriginalSize >= activePreset.limitBytes;
+  const isFileQueueView = !isCompressing && !lastResult && files.length > 0;
   const warningMessage = useMemo(() => formatInspectionWarnings(inspectWarnings), [inspectWarnings]);
   const alertMessage = [errorMsg, warningMessage].filter(Boolean).join("\n");
 
   return (
-    <div className="relative h-screen w-full overflow-hidden flex flex-col justify-between px-6 py-5">
+    <div className="relative h-screen w-full overflow-hidden flex flex-col justify-between px-6 py-4">
       {/* Full-Window Frosted Drop Overlay */}
       {isDragging && !isCompressing && (
         <div className="fixed inset-0 z-50 bg-indigo-950/25 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-none">
@@ -688,7 +776,7 @@ export default function App() {
       </header>
 
       {/* Main Content Studio */}
-      <main className="w-full max-w-[720px] mx-auto flex-1 min-h-0 flex flex-col justify-center py-4">
+      <main className="w-full max-w-[720px] mx-auto flex-1 min-h-0 flex flex-col justify-center py-3">
         {alertMessage && (
           <div className="mb-3 px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 flex items-center justify-between text-xs shrink-0">
             <div className="flex items-center gap-2 min-w-0">
@@ -707,7 +795,7 @@ export default function App() {
           </div>
         )}
 
-        <div className="bg-white/95 backdrop-blur-xl rounded-3xl border border-slate-200/80 shadow-[0_20px_50px_-15px_rgba(79,70,229,0.12)] p-6 flex flex-col max-h-full overflow-y-auto custom-scrollbar">
+        <div className={`bg-white/95 backdrop-blur-xl rounded-3xl border border-slate-200/80 shadow-[0_20px_50px_-15px_rgba(79,70,229,0.12)] p-5 flex flex-col max-h-full ${isFileQueueView ? "overflow-hidden" : "overflow-y-auto custom-scrollbar"}`}>
           {/* STATE 1: Processing */}
           {isCompressing ? (
             <div className="py-12 px-4 flex flex-col items-center text-center">
@@ -743,12 +831,7 @@ export default function App() {
                       {isPassed ? `${resultPreset.label} 업로드 준비 완료` : "목표 용량 초과 (파일 분할 필요)"}
                     </h2>
                     <p className="text-xs text-slate-500">
-                      총 {lastResult.pageCount}페이지 ·{" "}
-                      {lastResult.engine === "selective-raster"
-                        ? `일부 페이지(${selectivePageCount}쪽)만 이미지로 변환`
-                        : lastResult.engine === "webview-raster"
-                        ? "고강도 정밀 래스터 변환"
-                        : "순수 Go 무손실 구조 + 고화질 이미지 엔진"}
+                      총 {lastResult.pageCount}페이지
                     </p>
                   </div>
                 </div>
@@ -836,7 +919,7 @@ export default function App() {
           ) : (
             <div className="flex flex-col min-h-0">
               {/* Target Limit Mode Selector (Option C: Borderless Inline Control Strip) */}
-              <div className="mb-4 pb-3.5 border-b border-slate-200/80 flex items-center justify-between gap-3 shrink-0">
+              <div className="mb-3.5 pb-3 border-b border-slate-200/80 flex items-center justify-between gap-3 shrink-0">
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-slate-900">압축 기준</div>
                   <div className="text-xs text-slate-500 mt-0.5 truncate">
@@ -885,16 +968,16 @@ export default function App() {
             /* STATE 3: Empty Dropzone */
             <div
               onClick={handleSelectFiles}
-              className="rounded-2xl border-2 border-dashed border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/25 transition-all duration-200 py-7 px-6 flex flex-col items-center justify-center text-center cursor-pointer group"
+              className="rounded-2xl border-2 border-dashed border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/25 transition-all duration-200 py-6 px-6 flex flex-col items-center justify-center text-center cursor-pointer group"
             >
-              <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-indigo-50 to-violet-50 border border-indigo-100 text-indigo-600 flex items-center justify-center mb-4 group-hover:scale-105 group-hover:shadow-md group-hover:shadow-indigo-500/10 transition-all">
+              <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-indigo-50 to-violet-50 border border-indigo-100 text-indigo-600 flex items-center justify-center mb-3.5 group-hover:scale-105 group-hover:shadow-md group-hover:shadow-indigo-500/10 transition-all">
                 <FileUp className="w-8 h-8" />
               </div>
 
               <h2 className="text-lg font-bold text-slate-900 mb-1.5">
                 PDF 또는 이미지를 끌어다 놓거나 선택하세요
               </h2>
-              <p className="text-xs text-slate-500 max-w-md leading-relaxed mb-5">
+              <p className="text-xs text-slate-500 max-w-md leading-relaxed mb-4">
                 여러 PDF와 이미지(JPG·PNG·WebP·BMP·TIFF·GIF)를 순서대로 하나의 PDF로 합친 뒤,
                 <br />
                 사진 가로줄이나 깨짐 없이 에듀파인 {activePreset.label} 기준(
@@ -909,7 +992,7 @@ export default function App() {
                 PDF · 이미지 선택하기
               </Button>
 
-              <div className="flex flex-wrap items-center justify-center gap-2 mt-5">
+              <div className="flex flex-wrap items-center justify-center gap-2 mt-4">
                 {[
                   `${activePreset.limitLabel} 미만 자동 맞춤`,
                   "사진 화질 최대 보존",
@@ -946,7 +1029,7 @@ export default function App() {
                 </button>
               </div>
 
-              <div className="space-y-2 max-h-[200px] overflow-y-auto pr-1 custom-scrollbar">
+              <div className="min-h-0 space-y-2 overflow-y-auto pr-1 custom-scrollbar">
                 {files.map((fileObj, idx) => (
                   <div
                     key={fileObj.id}

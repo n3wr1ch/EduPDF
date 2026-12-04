@@ -43,9 +43,9 @@ func main() {
 	err := wails.Run(&options.App{
 		Title:     "에듀PDF",
 		Width:     780,
-		Height:    680,
+		Height:    700,
 		MinWidth:  680,
-		MinHeight: 600,
+		MinHeight: 620,
 		AssetServer: &assetserver.Options{
 			Assets:  assets,
 			Handler: app.assetHandler(),
