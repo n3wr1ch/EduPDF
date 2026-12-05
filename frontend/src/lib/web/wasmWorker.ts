@@ -1,3 +1,4 @@
+import { fetchExecText, fetchWasmBytes, type EngineAssets } from "./engineAssets";
 import { CHROMA_420, CHROMA_444, JpegliRunner } from "./jpegliWasm";
 import { readOPFSBytesInWorker, removeOPFSFile, writeOPFSBytesInWorker } from "./opfsStorage";
 
@@ -36,7 +37,7 @@ interface InputRef {
   opfsKey?: string;
 }
 
-interface WorkerRequest {
+interface WorkerRequest extends Partial<EngineAssets> {
   type: "init" | "inspect" | "merge" | "compress" | "planRaster" | "replacePages" | "buildFromJpegs" | "opfsDelete";
   id: number;
   baseUrl?: string;
@@ -77,8 +78,11 @@ const workerGlobal = self as unknown as typeof globalThis & {
 
 let initPromise: Promise<EdupdfWasmAPI> | null = null;
 let cachedBaseUrl = "";
+let initAssets: Partial<EngineAssets> = {};
 let localJpegli: JpegliRunner | null = null;
 let jpegReqSeq = 1;
+const activeReqIds = new Set<number>();
+let pendingReadyReject: ((err: Error) => void) | null = null;
 const pendingJpegReqs = new Map<
   number,
   {
@@ -96,40 +100,9 @@ function postToMain(message: unknown, transfer?: Transferable[]): void {
   (self as unknown as Worker).postMessage(message, transfer ?? []);
 }
 
-async function fetchWasmBytes(baseUrl: string): Promise<ArrayBuffer> {
-  const gzUrl = new URL("wasm/edupdf.wasm.gz", baseUrl).href;
-  try {
-    const resp = await fetch(gzUrl);
-    if (resp.ok) {
-      if (typeof DecompressionStream !== "undefined" && resp.body) {
-        try {
-          const ds = new DecompressionStream("gzip");
-          return await new Response(resp.body.pipeThrough(ds)).arrayBuffer();
-        } catch {
-          // Server may already decompress transparent gzip.
-        }
-      }
-      const raw = await resp.arrayBuffer();
-      const head = new Uint8Array(raw, 0, Math.min(2, raw.byteLength));
-      if (!(head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b)) {
-        return raw;
-      }
-    }
-  } catch {
-    // Fall back to uncompressed edupdf.wasm (e.g. dev server).
-  }
-
-  const rawUrl = new URL("wasm/edupdf.wasm", baseUrl).href;
-  const fallback = await fetch(rawUrl);
-  if (!fallback.ok) {
-    throw new Error(`edupdf.wasm 로드 실패 (HTTP ${fallback.status})`);
-  }
-  return fallback.arrayBuffer();
-}
-
-function setupExternalJPEGHook(baseUrl: string): void {
-  if (!localJpegli) {
-    localJpegli = new JpegliRunner(baseUrl);
+function setupExternalJPEGHook(baseUrl: string, jpegliModule?: WebAssembly.Module): void {
+  if (!localJpegli && jpegliModule) {
+    localJpegli = new JpegliRunner(baseUrl, jpegliModule);
   }
   const enqueueJpegEncode = (
     rgba: Uint8Array,
@@ -153,18 +126,25 @@ function setupExternalJPEGHook(baseUrl: string): void {
         resolve,
         reject,
       });
-      postToMain(
-        {
-          type: "jpeg-encode-req",
-          reqId,
-          rgba: transferBuf.buffer,
-          width,
-          height,
-          quality,
-          chroma,
-        },
-        [transferBuf.buffer],
-      );
+      try {
+        postToMain(
+          {
+            type: "jpeg-encode-req",
+            reqId,
+            rgba: transferBuf.buffer,
+            width,
+            height,
+            quality,
+            chroma,
+          },
+          [transferBuf.buffer],
+        );
+      } catch (err) {
+        // The request never left this worker: release its fallback RGBA copy
+        // and callbacks now, since no reply will ever remove them.
+        pendingJpegReqs.delete(reqId);
+        throw err;
+      }
     });
   };
   workerGlobal.__edupdfEncodeJPEGAsync = (rgba, width, height, quality) =>
@@ -173,19 +153,14 @@ function setupExternalJPEGHook(baseUrl: string): void {
     enqueueJpegEncode(rgba, width, height, quality, CHROMA_444);
 }
 
-async function ensureWasmReady(baseUrl: string): Promise<EdupdfWasmAPI> {
+async function ensureWasmReady(baseUrl: string, assets: Partial<EngineAssets>): Promise<EdupdfWasmAPI> {
   if (initPromise) return initPromise;
   cachedBaseUrl = baseUrl;
   initPromise = (async () => {
-    setupExternalJPEGHook(baseUrl);
+    if (assets.jpegliModule) setupExternalJPEGHook(baseUrl, assets.jpegliModule);
 
     if (!workerGlobal.Go) {
-      const execUrl = new URL("wasm/wasm_exec.js", baseUrl).href;
-      const execResp = await fetch(execUrl);
-      if (!execResp.ok) {
-        throw new Error(`wasm_exec.js 로드 실패 (HTTP ${execResp.status})`);
-      }
-      const scriptText = await execResp.text();
+      const scriptText = assets.execText ?? await fetchExecText(baseUrl);
       (0, eval)(scriptText);
     }
 
@@ -194,20 +169,52 @@ async function ensureWasmReady(baseUrl: string): Promise<EdupdfWasmAPI> {
     }
 
     const go = new workerGlobal.Go();
-    const wasmBytes = await fetchWasmBytes(baseUrl);
+
 
     let readyResolve!: () => void;
-    const readyPromise = new Promise<void>((resolve) => {
+    let readyReject!: (err: Error) => void;
+    const readyPromise = new Promise<void>((resolve, reject) => {
       readyResolve = resolve;
+      readyReject = reject;
     });
+    pendingReadyReject = readyReject;
     workerGlobal.__edupdfWasmReady = () => {
+      pendingReadyReject = null;
       readyResolve();
     };
 
-    const { instance } = await WebAssembly.instantiate(wasmBytes, go.importObject);
-    void go.run(instance).catch((err) => {
-      console.error("edupdf.wasm exited unexpectedly:", err);
-    });
+    const instance = assets.wasmModule
+      ? await WebAssembly.instantiate(assets.wasmModule, go.importObject)
+      : (await WebAssembly.instantiate(await fetchWasmBytes(baseUrl), go.importObject)).instance;
+    void go
+      .run(instance)
+      .catch((err) => {
+        console.error("edupdf.wasm exited unexpectedly:", err);
+      })
+      .finally(() => {
+        initPromise = null;
+        workerGlobal.__edupdfWasm = undefined;
+        workerGlobal.__edupdfWasmReady = undefined;
+        const exitErr = new Error("로컬 PDF 엔진이 예기치 않게 종료되었습니다. 다시 시도해 주세요.");
+        if (pendingReadyReject) {
+          const rej = pendingReadyReject;
+          pendingReadyReject = null;
+          rej(exitErr);
+        }
+        for (const [jId, pending] of pendingJpegReqs.entries()) {
+          pendingJpegReqs.delete(jId);
+          pending.reject(exitErr);
+        }
+        for (const reqId of Array.from(activeReqIds)) {
+          activeReqIds.delete(reqId);
+          postToMain({
+            type: "response",
+            id: reqId,
+            ok: false,
+            error: exitErr.message,
+          });
+        }
+      });
 
     await readyPromise;
     if (!workerGlobal.__edupdfWasm) {
@@ -292,19 +299,30 @@ self.addEventListener("message", async (event: MessageEvent<IncomingMessage>) =>
   }
 
   const req = msg;
+  const replyOk = (data: unknown, transfer?: Transferable[]) => {
+    if (!activeReqIds.has(req.id)) return;
+    // Post first: if posting throws (e.g. DataCloneError), the id is still
+    // tracked, so the catch below sends exactly one failure reply for it.
+    postToMain({ type: "response", id: req.id, ok: true, data }, transfer);
+    activeReqIds.delete(req.id);
+  };
+  activeReqIds.add(req.id);
   try {
     if (req.type === "opfsDelete") {
       if (req.key) await removeOPFSFile(req.key);
-      postToMain({ type: "response", id: req.id, ok: true, data: null });
+      replyOk(null);
       return;
     }
 
     const baseUrl = req.baseUrl || cachedBaseUrl || self.location.href;
-    const api = await ensureWasmReady(baseUrl);
+    if (req.type === "init") {
+      initAssets = { execText: req.execText, wasmModule: req.wasmModule, jpegliModule: req.jpegliModule };
+    }
+    const api = await ensureWasmReady(baseUrl, initAssets);
 
     switch (req.type) {
       case "init": {
-        postToMain({ type: "response", id: req.id, ok: true, data: { heapSys: api.getHeapStats().sys } });
+        replyOk({ heapSys: api.getHeapStats().sys });
         return;
       }
       case "inspect": {
@@ -315,19 +333,14 @@ self.addEventListener("message", async (event: MessageEvent<IncomingMessage>) =>
         if (req.opfsKey) {
           storedOpfs = await writeOPFSBytesInWorker(req.opfsKey, bytes);
         }
-        postToMain({
-          type: "response",
-          id: req.id,
-          ok: true,
-          data: { info, storedOpfs, heapSys: api.getHeapStats().sys },
-        });
+        replyOk({ info, storedOpfs, heapSys: api.getHeapStats().sys });
         return;
       }
       case "merge": {
         const inputs = await Promise.all((req.inputs ?? []).map(resolveInputBytes));
         const pdfBytes = await api.mergeInputs(inputs);
         const { payload, transfer } = await packPdfOutput(pdfBytes, req.outOpfsKey, api);
-        postToMain({ type: "response", id: req.id, ok: true, data: payload }, transfer);
+        replyOk(payload, transfer);
         return;
       }
       case "compress": {
@@ -336,18 +349,13 @@ self.addEventListener("message", async (event: MessageEvent<IncomingMessage>) =>
           postToMain({ type: "progress", id: req.id, percent, message });
         });
         const { payload, transfer } = await packPdfOutput(pdfBytes, req.outOpfsKey, api, { result });
-        postToMain({ type: "response", id: req.id, ok: true, data: payload }, transfer);
+        replyOk(payload, transfer);
         return;
       }
       case "planRaster": {
         const pdfBytes = await resolvePdfBytes(req.pdfOpfsKey, req.pdfBytes);
         const plan = await api.planRasterPages(pdfBytes, req.targetBytes ?? 0);
-        postToMain({
-          type: "response",
-          id: req.id,
-          ok: true,
-          data: { plan, heapSys: api.getHeapStats().sys },
-        });
+        replyOk({ plan, heapSys: api.getHeapStats().sys });
         return;
       }
       case "replacePages": {
@@ -364,7 +372,7 @@ self.addEventListener("message", async (event: MessageEvent<IncomingMessage>) =>
           req.targetBytes ?? 0,
         );
         const { payload, transfer } = await packPdfOutput(pdfBytes, req.outOpfsKey, api, { result });
-        postToMain({ type: "response", id: req.id, ok: true, data: payload }, transfer);
+        replyOk(payload, transfer);
         return;
       }
       case "buildFromJpegs": {
@@ -376,11 +384,14 @@ self.addEventListener("message", async (event: MessageEvent<IncomingMessage>) =>
           req.targetBytes ?? 0,
         );
         const { payload, transfer } = await packPdfOutput(pdfBytes, req.outOpfsKey, api, { result });
-        postToMain({ type: "response", id: req.id, ok: true, data: payload }, transfer);
+        replyOk(payload, transfer);
         return;
       }
+      default:
+        activeReqIds.delete(req.id);
     }
   } catch (err) {
+    if (!activeReqIds.delete(req.id)) return;
     postToMain({
       type: "response",
       id: req.id,

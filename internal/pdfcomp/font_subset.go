@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -285,33 +286,7 @@ func subsetEmbeddedFonts(ctx *model.Context) {
 		return
 	}
 
-	protectedFonts := collectProtectedFormFonts(ctx)
-	usedByFont := make(map[int][][]byte)
-	unsafeFonts := make(map[int]bool)
-
-	c := context.Background()
-	visitedForms := make(map[int]bool)
-	for p := 1; p <= ctx.PageCount; p++ {
-		pageDict, _, _, err := ctx.PageDict(c, p, false)
-		if err != nil || pageDict == nil {
-			continue
-		}
-		pageRes := mergedPageResources(ctx, pageDict)
-		fontMap := resolveFontMap(ctx, pageRes)
-		xobjMap := resolveSubDictRefs(ctx, pageRes, "XObject")
-
-		contents := collectPageContentStreams(ctx, pageDict)
-		if len(contents) > 0 {
-			scanContentStreamsForFonts(ctx, contents, fontMap, xobjMap, usedByFont, unsafeFonts, visitedForms)
-		} else if pageDict.HasEntry("Contents") {
-			for _, nr := range fontMap {
-				unsafeFonts[nr] = true
-			}
-		}
-
-		scanPageAnnotationAppearances(ctx, pageDict, usedByFont, unsafeFonts, visitedForms)
-	}
-
+	// Materialize lazy object stream entries so all font dictionaries are inspectable.
 	objNrs := make([]int, 0, len(ctx.Table))
 	for nr, entry := range ctx.Table {
 		if entry != nil && !entry.Free {
@@ -319,41 +294,244 @@ func subsetEmbeddedFonts(ctx *model.Context) {
 		}
 	}
 	slices.Sort(objNrs)
-
 	for _, nr := range objNrs {
-		if protectedFonts[nr] || unsafeFonts[nr] {
+		entry := ctx.Table[nr]
+		if entry == nil || entry.Free {
 			continue
 		}
+		if _, lazy := entry.Object.(types.LazyObjectStreamObject); lazy {
+			gen := 0
+			if entry.Generation != nil {
+				gen = *entry.Generation
+			}
+			if obj, err := ctx.Dereference(*types.NewIndirectRef(nr, gen)); err == nil && obj != nil {
+				entry.Object = obj
+			}
+		}
+	}
+
+	protectedFonts := collectProtectedFormFonts(ctx)
+	usedByFont := make(map[int][][]byte)
+	unsafeFonts := make(map[int]bool)
+
+	c := context.Background()
+	callStack := make(map[int]bool)
+	visitedForms := make(map[string]bool)
+	scannedResSub := make(map[int]bool)
+	for p := 1; p <= ctx.PageCount; p++ {
+		pageDict, _, _, err := ctx.PageDict(c, p, false)
+		if err != nil || pageDict == nil {
+			continue
+		}
+		pageRes := mergedPageResources(ctx, pageDict)
+		scanResourceSubStreamsForFonts(ctx, pageRes, usedByFont, unsafeFonts, callStack, visitedForms, scannedResSub)
+
+		contents := collectPageContentStreams(ctx, pageDict)
+		if len(contents) > 0 {
+			scanContentStreamsForFonts(ctx, contents, pageRes, 0, usedByFont, unsafeFonts, callStack, visitedForms, scannedResSub)
+		} else if pageDict.HasEntry("Contents") {
+			markContextAndSubFormsUnsafe(ctx, pageRes, unsafeFonts)
+		}
+
+		scanPageAnnotationAppearances(ctx, pageDict, usedByFont, unsafeFonts, callStack, visitedForms, scannedResSub)
+	}
+
+	type type0Candidate struct {
+		type0Dict   types.Dict
+		cidFontDict types.Dict
+		fdDict      types.Dict
+		ff2Ref      types.IndirectRef
+		cidToGID    []byte
+		chunks      [][]byte
+	}
+
+	ff2Protected := make(map[int]bool)
+	ff2Candidates := make(map[int][]type0Candidate)
+	knownType0CIDChildren := make(map[int]bool)
+
+	extractFDAndFF2 := func(fontDict types.Dict) (types.Dict, types.IndirectRef, bool) {
+		fdObj, ok := fontDict["FontDescriptor"]
+		if !ok {
+			return nil, types.IndirectRef{}, false
+		}
+		fdDict, err := ctx.DereferenceDict(fdObj)
+		if err != nil || fdDict == nil {
+			return nil, types.IndirectRef{}, false
+		}
+		ff2Obj, ok := fdDict["FontFile2"]
+		if !ok {
+			return fdDict, types.IndirectRef{}, false
+		}
+		ff2Ref, ok := ff2Obj.(types.IndirectRef)
+		if !ok {
+			return fdDict, types.IndirectRef{}, false
+		}
+		return fdDict, ff2Ref, true
+	}
+
+	for _, nr := range objNrs {
 		entry := ctx.Table[nr]
 		if entry == nil || entry.Free {
 			continue
 		}
 		fontDict, ok := entry.Object.(types.Dict)
 		if !ok {
-			if _, isLazy := entry.Object.(types.LazyObjectStreamObject); isLazy {
-				gen := 0
-				if entry.Generation != nil {
-					gen = *entry.Generation
-				}
-				var err error
-				fontDict, err = ctx.DereferenceDict(*types.NewIndirectRef(nr, gen))
-				ok = err == nil && fontDict != nil
-			}
-		}
-		if !ok {
 			continue
 		}
 		if t := fontDict.Type(); t != nil && *t != "Font" {
 			continue
 		}
-		if sub := fontDict.Subtype(); sub == nil || *sub != "Type0" {
+		if sub, _ := resolveNameKind(ctx, fontDict, "Subtype"); sub != "Type0" {
+			continue
+		}
+
+		descArrObj, hasDesc := fontDict["DescendantFonts"]
+		if !hasDesc {
+			continue
+		}
+		descArr, err := ctx.DereferenceArray(descArrObj)
+		if err != nil || len(descArr) == 0 {
+			continue
+		}
+		var cidRefNr int
+		if r, isRef := descArr[0].(types.IndirectRef); isRef {
+			cidRefNr = r.ObjectNumber.Value()
+			knownType0CIDChildren[cidRefNr] = true
+		}
+		cidFontDict, err := ctx.DereferenceDict(descArr[0])
+		if err != nil || cidFontDict == nil {
+			continue
+		}
+		fdDict, ff2Ref, hasFF2 := extractFDAndFF2(cidFontDict)
+		if !hasFF2 {
+			continue
+		}
+		ff2Nr := ff2Ref.ObjectNumber.Value()
+
+		if protectedFonts[nr] || (cidRefNr > 0 && protectedFonts[cidRefNr]) || unsafeFonts[nr] || (cidRefNr > 0 && unsafeFonts[cidRefNr]) {
+			ff2Protected[ff2Nr] = true
+			continue
+		}
+		if len(descArr) != 1 || !isEligibleType0IdentityCID2(ctx, fontDict, cidFontDict) {
+			ff2Protected[ff2Nr] = true
+			continue
+		}
+		cidToGID, okMap := resolveCIDToGIDMap(ctx, cidFontDict)
+		if !okMap {
+			ff2Protected[ff2Nr] = true
 			continue
 		}
 		chunks, used := usedByFont[nr]
 		if !used || len(chunks) == 0 {
 			continue
 		}
-		trySubsetType0TrueTypeFont(ctx, fontDict, chunks)
+		if !validateType0Chunks(chunks, cidToGID) {
+			ff2Protected[ff2Nr] = true
+			continue
+		}
+		ff2Candidates[ff2Nr] = append(ff2Candidates[ff2Nr], type0Candidate{
+			type0Dict:   fontDict,
+			cidFontDict: cidFontDict,
+			fdDict:      fdDict,
+			ff2Ref:      ff2Ref,
+			cidToGID:    cidToGID,
+			chunks:      chunks,
+		})
+	}
+
+	// Any non-Type0 font (e.g., simple TrueType or standalone CIDFontType2) sharing a FontFile2 protects it.
+	for _, nr := range objNrs {
+		entry := ctx.Table[nr]
+		if entry == nil || entry.Free {
+			continue
+		}
+		fontDict, ok := entry.Object.(types.Dict)
+		if !ok {
+			continue
+		}
+		if t := fontDict.Type(); t != nil && *t != "Font" {
+			continue
+		}
+		// A font whose /Subtype is missing or cannot be resolved still draws
+		// with its FontFile2, so it protects the file like any other simple font.
+		sub, state := resolveNameKind(ctx, fontDict, "Subtype")
+		if state == kindEntryResolved && sub == "Type0" {
+			continue
+		}
+		if state == kindEntryResolved && sub == "CIDFontType2" && knownType0CIDChildren[nr] {
+			continue
+		}
+		if _, ff2Ref, hasFF2 := extractFDAndFF2(fontDict); hasFF2 {
+			ff2Protected[ff2Ref.ObjectNumber.Value()] = true
+		}
+	}
+
+	ff2Nrs := make([]int, 0, len(ff2Candidates))
+	for ff2Nr := range ff2Candidates {
+		ff2Nrs = append(ff2Nrs, ff2Nr)
+	}
+	slices.Sort(ff2Nrs)
+
+	for _, ff2Nr := range ff2Nrs {
+		if ff2Protected[ff2Nr] {
+			continue
+		}
+		cands := ff2Candidates[ff2Nr]
+		if len(cands) == 0 {
+			continue
+		}
+		ff2Ref := cands[0].ff2Ref
+		ff2SD, _, err := ctx.DereferenceStreamDict(ff2Ref)
+		if err != nil || ff2SD == nil || len(ff2SD.Raw) < 4096 {
+			continue
+		}
+		ttfBytes, err := decodeSingleFlateOrRaw(ff2SD)
+		if err != nil || len(ttfBytes) < minFontBytesToSubset {
+			continue
+		}
+
+		usedGIDs := make(map[uint16]bool)
+		for _, cand := range cands {
+			collectCandidateGIDs(cand.chunks, cand.cidToGID, usedGIDs)
+		}
+		if len(usedGIDs) == 0 {
+			continue
+		}
+
+		subsetTTF, err := subsetTrueTypeRetainGIDs(ttfBytes, usedGIDs)
+		if err != nil {
+			continue
+		}
+		var compBuf bytes.Buffer
+		zw, err := zlib.NewWriterLevel(&compBuf, zlib.BestCompression)
+		if err != nil {
+			continue
+		}
+		if _, err := zw.Write(subsetTTF); err != nil {
+			_ = zw.Close()
+			continue
+		}
+		if err := zw.Close(); err != nil {
+			continue
+		}
+		compBytes := compBuf.Bytes()
+		if len(compBytes)+2048 >= len(ff2SD.Raw) {
+			continue
+		}
+
+		setEncodedStream(ff2SD, compBytes, "FlateDecode", nil)
+		ff2SD.Update("Length1", types.Integer(len(subsetTTF)))
+		if entry := ctx.Table[ff2Nr]; entry != nil {
+			entry.Object = *ff2SD
+		}
+
+		tag := subsetFontTag(compBytes)
+		for _, cand := range cands {
+			cand.fdDict.Delete("CIDSet")
+			applySubsetTag(cand.type0Dict, "BaseFont", tag)
+			applySubsetTag(cand.cidFontDict, "BaseFont", tag)
+			applySubsetTag(cand.fdDict, "FontName", tag)
+		}
 	}
 }
 
@@ -377,7 +555,69 @@ func collectProtectedFormFonts(ctx *model.Context) map[int]bool {
 			}
 		}
 	}
-	for _, entry := range ctx.Table {
+	// Widgets and fields inherit /DR from their /Parent field chain (PDF.js
+	// searches parents when choosing the font for edited text), so every /DR on
+	// that chain protects its fonts. visited prevents loops in malformed trees.
+	visited := make(map[int]bool)
+	var markFieldChain func(obj types.Object)
+	markFieldChain = func(obj types.Object) {
+		// Like PDF.js, follow /Parent to the root; only indirect references
+		// can form a loop, and visited breaks those.
+		for obj != nil {
+			if ref, isRef := obj.(types.IndirectRef); isRef {
+				nr := ref.ObjectNumber.Value()
+				if visited[nr] {
+					return
+				}
+				visited[nr] = true
+			}
+			d, err := ctx.DereferenceDict(obj)
+			if err != nil || d == nil {
+				return
+			}
+			if dr, ok := d["DR"]; ok {
+				markFontsFromResources(dr)
+			}
+			obj = d["Parent"]
+		}
+	}
+	var walkFields func(obj types.Object, depth int)
+	walkFields = func(obj types.Object, depth int) {
+		if obj == nil || depth > 64 {
+			return
+		}
+		if ref, isRef := obj.(types.IndirectRef); isRef {
+			if visited[ref.ObjectNumber.Value()] {
+				return
+			}
+		}
+		d, err := ctx.DereferenceDict(obj)
+		if err != nil || d == nil {
+			return
+		}
+		markFieldChain(obj)
+		if kids, err := ctx.DereferenceArray(d["Kids"]); err == nil {
+			for _, kid := range kids {
+				walkFields(kid, depth+1)
+			}
+		}
+	}
+	needAppearances := false
+	if root, err := ctx.Catalog(); err == nil && root != nil {
+		if afDict, err := ctx.DereferenceDict(root["AcroForm"]); err == nil && afDict != nil {
+			if v, err := ctx.Dereference(afDict["NeedAppearances"]); err == nil {
+				if b, ok := v.(types.Boolean); ok && bool(b) {
+					needAppearances = true
+				}
+			}
+			if fields, err := ctx.DereferenceArray(afDict["Fields"]); err == nil {
+				for _, f := range fields {
+					walkFields(f, 0)
+				}
+			}
+		}
+	}
+	for nr, entry := range ctx.Table {
 		if entry == nil || entry.Free {
 			continue
 		}
@@ -385,13 +625,124 @@ func collectProtectedFormFonts(ctx *model.Context) map[int]bool {
 		if !ok {
 			continue
 		}
-		if sub := d.Subtype(); sub != nil && *sub == "Widget" {
+		// /Subtype may be an indirect reference to the Name /Widget; PDF.js
+		// dereferences it, so classify the annotation the same way.
+		if isWidgetAnnotation(ctx, d) {
 			if dr, ok := d["DR"]; ok {
 				markFontsFromResources(dr)
+			}
+			// PDF.js also merges the normal appearance stream's /Resources when it
+			// picks the font for newly typed text, so an editable widget's /AP/N
+			// fonts (direct stream or per-state sub-dictionary) must stay whole.
+			// With /NeedAppearances true it also rebuilds ReadOnly text/choice
+			// appearances from /V with those resources.
+			if isEditableWidget(ctx, d, needAppearances) {
+				markNormalAppearanceFonts(ctx, d, markFontsFromResources)
+			}
+			if !visited[nr] {
+				visited[nr] = true
+				markFieldChain(d["Parent"])
 			}
 		}
 	}
 	return protected
+}
+
+// isWidgetAnnotation reports whether d's /Subtype, direct or through an
+// indirect reference, is the Name /Widget.
+func isWidgetAnnotation(ctx *model.Context, d types.Dict) bool {
+	obj, ok := d["Subtype"]
+	if !ok || obj == nil {
+		return false
+	}
+	v, err := ctx.Dereference(obj)
+	if err != nil {
+		return false
+	}
+	name, ok := v.(types.Name)
+	return ok && name == "Widget"
+}
+
+// inheritedFieldEntry returns key from the widget or the nearest /Parent field
+// that defines it. Like PDF.js it follows the chain to the root with no depth
+// limit; seen indirect references break loops.
+func inheritedFieldEntry(ctx *model.Context, widget types.Dict, key string) types.Object {
+	seen := make(map[int]bool)
+	var obj types.Object = widget
+	for obj != nil {
+		if ref, isRef := obj.(types.IndirectRef); isRef {
+			if seen[ref.ObjectNumber.Value()] {
+				return nil
+			}
+			seen[ref.ObjectNumber.Value()] = true
+		}
+		d, err := ctx.DereferenceDict(obj)
+		if err != nil || d == nil {
+			return nil
+		}
+		if v, ok := d[key]; ok && v != nil {
+			return v
+		}
+		obj = d["Parent"]
+	}
+	return nil
+}
+
+// isEditableWidget reports whether a widget belongs to a text or choice field
+// whose appearance a viewer regenerates: one without the ReadOnly flag, or any
+// such field when the form sets /NeedAppearances true.
+func isEditableWidget(ctx *model.Context, widget types.Dict, needAppearances bool) bool {
+	ftObj, err := ctx.Dereference(inheritedFieldEntry(ctx, widget, "FT"))
+	if err != nil {
+		return false
+	}
+	ft, ok := ftObj.(types.Name)
+	if !ok || (ft != "Tx" && ft != "Ch") {
+		return false
+	}
+	if needAppearances {
+		return true
+	}
+	if ffObj := inheritedFieldEntry(ctx, widget, "Ff"); ffObj != nil {
+		if v, err := ctx.Dereference(ffObj); err == nil {
+			// PDF.js treats a negative /Ff as 0 (no flags), so only a
+			// non-negative value can carry the ReadOnly bit.
+			if ff, ok := v.(types.Integer); ok && int(ff) >= 0 && int(ff)&1 != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// markNormalAppearanceFonts marks the /Resources/Font entries of a widget's
+// normal appearance: either a single Form stream or a dictionary of states.
+func markNormalAppearanceFonts(ctx *model.Context, widget types.Dict, mark func(types.Object)) {
+	apDict, err := ctx.DereferenceDict(widget["AP"])
+	if err != nil || apDict == nil {
+		return
+	}
+	markStream := func(obj types.Object) bool {
+		sd, _, err := ctx.DereferenceStreamDict(obj)
+		if err != nil || sd == nil {
+			return false
+		}
+		if res, ok := sd.Dict["Resources"]; ok {
+			mark(res)
+		}
+		return true
+	}
+	normal := apDict["N"]
+	if normal == nil || markStream(normal) {
+		return
+	}
+	states, err := ctx.DereferenceDict(normal)
+	if err != nil || states == nil {
+		return
+	}
+	for _, state := range states {
+		markStream(state)
+	}
 }
 
 func mergedPageResources(ctx *model.Context, pageDict types.Dict) types.Dict {
@@ -492,7 +843,9 @@ func scanPageAnnotationAppearances(
 	pageDict types.Dict,
 	usedByFont map[int][][]byte,
 	unsafeFonts map[int]bool,
-	visitedForms map[int]bool,
+	callStack map[int]bool,
+	visitedForms map[string]bool,
+	scannedResSub map[int]bool,
 ) {
 	annotsObj, ok := pageDict["Annots"]
 	if !ok || annotsObj == nil {
@@ -507,7 +860,7 @@ func scanPageAnnotationAppearances(
 		if ref, isRef := obj.(types.IndirectRef); isRef {
 			nr := ref.ObjectNumber.Value()
 			if sd, _, err := ctx.DereferenceStreamDict(ref); err == nil && sd != nil {
-				scanFormStreamForFonts(ctx, nr, sd, nil, nil, usedByFont, unsafeFonts, visitedForms)
+				scanFormStreamForFonts(ctx, nr, sd, nil, 0, usedByFont, unsafeFonts, callStack, visitedForms, scannedResSub)
 				return
 			}
 		}
@@ -528,56 +881,349 @@ func scanPageAnnotationAppearances(
 	}
 }
 
+func refMapSignature(refs map[string]int) string {
+	if len(refs) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(refs))
+	for k := range refs {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		fmt.Fprintf(&b, "%q=%d;", k, refs[k])
+	}
+	return b.String()
+}
+
+func scanResourceSubStreamsForFonts(
+	ctx *model.Context,
+	resDict types.Dict,
+	usedByFont map[int][][]byte,
+	unsafeFonts map[int]bool,
+	callStack map[int]bool,
+	visitedForms map[string]bool,
+	scannedResSub map[int]bool,
+) {
+	if resDict == nil {
+		return
+	}
+
+	// Scan tiling patterns (/PatternType 1).
+	for _, nr := range resolveSubDictRefs(ctx, resDict, "Pattern") {
+		if scannedResSub[nr] {
+			continue
+		}
+		ref := *types.NewIndirectRef(nr, 0)
+		sd, _, err := ctx.DereferenceStreamDict(ref)
+		if err != nil || sd == nil {
+			continue
+		}
+		pt, state := resolvePatternType(ctx, sd.Dict)
+		if state == kindEntryUnresolved {
+			// The pattern may be a tiling pattern drawing text; without its kind
+			// the glyphs it shows are unknown, so keep every font it can reach.
+			markContextAndSubFormsUnsafe(ctx, resDict, unsafeFonts)
+			continue
+		}
+		if state != kindEntryResolved || pt != 1 {
+			continue
+		}
+		if sd.Dict["Resources"] != nil {
+			scannedResSub[nr] = true
+		}
+		scanFormStreamForFonts(ctx, nr, sd, resDict, 0, usedByFont, unsafeFonts, callStack, visitedForms, scannedResSub)
+	}
+
+	// Scan ExtGState /SMask /G transparency group streams.
+	states, _ := ctx.DereferenceDict(resDict["ExtGState"])
+	for _, gsObj := range states {
+		gsDict, err := ctx.DereferenceDict(gsObj)
+		if err != nil || gsDict == nil {
+			continue
+		}
+		smObj, ok := gsDict["SMask"]
+		if !ok || smObj == nil {
+			continue
+		}
+		smDict, err := ctx.DereferenceDict(smObj)
+		if err != nil || smDict == nil {
+			continue
+		}
+		gObj, ok := smDict["G"]
+		if !ok || gObj == nil {
+			continue
+		}
+		gRef, isRef := gObj.(types.IndirectRef)
+		if !isRef {
+			continue
+		}
+		gNr := gRef.ObjectNumber.Value()
+		if gSD, _, err := ctx.DereferenceStreamDict(gRef); err == nil && gSD != nil {
+			// A mask group without resources may borrow different maps at each use.
+			if ref, ok := gsObj.(types.IndirectRef); ok && gSD.Dict["Resources"] != nil {
+				nr := ref.ObjectNumber.Value()
+				if scannedResSub[nr] {
+					continue
+				}
+				scannedResSub[nr] = true
+			}
+			scanFormStreamForFonts(ctx, gNr, gSD, resDict, 0, usedByFont, unsafeFonts, callStack, visitedForms, scannedResSub)
+		}
+	}
+
+	// Scan Type3 font CharProcs streams (or mark their referenced Type0 fonts unsafe if unreadable).
+	for _, fNr := range resolveType3EntryFonts(ctx, resDict) {
+		if scannedResSub[fNr] {
+			continue
+		}
+		fDict, err := ctx.DereferenceDict(*types.NewIndirectRef(fNr, 0))
+		if err != nil || fDict == nil {
+			continue
+		}
+		sub, state := resolveNameKind(ctx, fDict, "Subtype")
+		if state == kindEntryUnresolved {
+			// An unreadable kind may hide a Type3 font whose CharProcs draw text.
+			markContextAndSubFormsUnsafe(ctx, resDict, unsafeFonts, fNr)
+			continue
+		}
+		if state != kindEntryResolved || sub != "Type3" {
+			continue
+		}
+		procResources := resDict
+		if t3ResObj, hasRes := fDict["Resources"]; hasRes {
+			if t3Res, err := ctx.DereferenceDict(t3ResObj); err == nil && t3Res != nil {
+				scannedResSub[fNr] = true
+				procResources = t3Res
+				scanResourceSubStreamsForFonts(ctx, t3Res, usedByFont, unsafeFonts, callStack, visitedForms, scannedResSub)
+			}
+		}
+		cpObj, hasCP := fDict["CharProcs"]
+		if !hasCP {
+			continue
+		}
+		cpDict, err := ctx.DereferenceDict(cpObj)
+		if err != nil || cpDict == nil {
+			markContextAndSubFormsUnsafe(ctx, procResources, unsafeFonts)
+			continue
+		}
+		for _, procObj := range cpDict {
+			sd, _, err := ctx.DereferenceStreamDict(procObj)
+			if err != nil || sd == nil {
+				markContextAndSubFormsUnsafe(ctx, procResources, unsafeFonts)
+				continue
+			}
+			raw, err := decodeSingleFlateOrRaw(sd)
+			if err != nil || raw == nil {
+				markContextAndSubFormsUnsafe(ctx, procResources, unsafeFonts)
+				continue
+			}
+			scanContentStreamsForFonts(ctx, [][]byte{raw}, procResources, 0, usedByFont, unsafeFonts, callStack, visitedForms, scannedResSub)
+		}
+	}
+}
+
+// resolveType3EntryFonts lists the fonts a content stream using resDict can
+// select: the /Font map and the fonts named by ExtGState /Font entries. A Type3
+// font selected through "gs" draws its CharProcs just like one selected by Tf.
+func resolveType3EntryFonts(ctx *model.Context, resDict types.Dict) []int {
+	seen := make(map[int]bool)
+	var nrs []int
+	add := func(nr int) {
+		if nr > 0 && !seen[nr] {
+			seen[nr] = true
+			nrs = append(nrs, nr)
+		}
+	}
+	for _, nr := range resolveFontMap(ctx, resDict) {
+		add(nr)
+	}
+	states, _ := ctx.DereferenceDict(resDict["ExtGState"])
+	for _, gsObj := range states {
+		gsDict, err := ctx.DereferenceDict(gsObj)
+		if err != nil || gsDict == nil {
+			continue
+		}
+		arr, err := ctx.DereferenceArray(gsDict["Font"])
+		if err != nil || len(arr) == 0 {
+			continue
+		}
+		if ref, ok := arr[0].(types.IndirectRef); ok {
+			add(ref.ObjectNumber.Value())
+		}
+	}
+	slices.Sort(nrs)
+	return nrs
+}
+
 func scanFormStreamForFonts(
 	ctx *model.Context,
 	objNr int,
 	sd *types.StreamDict,
-	parentFonts map[string]int,
-	parentXObjs map[string]int,
+	resources types.Dict,
+	initialFont int,
 	usedByFont map[int][][]byte,
 	unsafeFonts map[int]bool,
-	visitedForms map[int]bool,
+	callStack map[int]bool,
+	visitedForms map[string]bool,
+	scannedResSub map[int]bool,
 ) {
 	if objNr > 0 {
-		if visitedForms[objNr] {
+		if callStack[objNr] {
 			return
 		}
-		visitedForms[objNr] = true
+		callStack[objNr] = true
+		defer delete(callStack, objNr)
 	}
-	fontMap := parentFonts
-	xobjMap := parentXObjs
+
+	hasOwnRes := false
 	if resObj, ok := sd.Dict["Resources"]; ok {
 		if resDict, err := ctx.DereferenceDict(resObj); err == nil && resDict != nil {
-			fontMap = resolveFontMap(ctx, resDict)
-			xobjMap = resolveSubDictRefs(ctx, resDict, "XObject")
+			resources = resDict
+			hasOwnRes = true
+			scanResourceSubStreamsForFonts(ctx, resDict, usedByFont, unsafeFonts, callStack, visitedForms, scannedResSub)
 		}
 	}
+
+	if objNr > 0 {
+		var visitKey string
+		if hasOwnRes {
+			visitKey = fmt.Sprintf("%d:own:%d", objNr, initialFont)
+		} else {
+			// ExtGState is the original immutable resource dictionary. Its identity
+			// distinguishes even direct state values without an object number.
+			fontMap := resolveFontMap(ctx, resources)
+			xobjMap := resolveSubDictRefs(ctx, resources, "XObject")
+			extGStates, _ := ctx.DereferenceDict(resources["ExtGState"])
+			visitKey = fmt.Sprintf("%d:inh:%d:%q:%q:%p", objNr, initialFont, refMapSignature(fontMap), refMapSignature(xobjMap), extGStates)
+		}
+		if visitedForms[visitKey] {
+			return
+		}
+		visitedForms[visitKey] = true
+	}
+
 	raw, err := decodeSingleFlateOrRaw(sd)
 	if err != nil || raw == nil {
-		for _, nr := range fontMap {
-			unsafeFonts[nr] = true
-		}
+		markContextAndSubFormsUnsafe(ctx, resources, unsafeFonts, initialFont)
 		return
 	}
-	scanContentStreamsForFonts(ctx, [][]byte{raw}, fontMap, xobjMap, usedByFont, unsafeFonts, visitedForms)
+	scanContentStreamsForFonts(ctx, [][]byte{raw}, resources, initialFont, usedByFont, unsafeFonts, callStack, visitedForms, scannedResSub)
+}
+
+// Once a content stream is unreadable, a later Do may use any reachable
+// resource. Walk resource dictionaries without decoding the child streams.
+func markContextAndSubFormsUnsafe(ctx *model.Context, resources types.Dict, unsafe map[int]bool, selected ...int) {
+	for _, nr := range selected {
+		if nr > 0 {
+			unsafe[nr] = true
+		}
+	}
+	visited := make(map[int]bool)
+	var walk func(types.Dict)
+	visit := func(obj types.Object) {
+		ref, ok := obj.(types.IndirectRef)
+		if !ok || visited[ref.ObjectNumber.Value()] {
+			return
+		}
+		visited[ref.ObjectNumber.Value()] = true
+		obj, _ = ctx.Dereference(ref)
+		var nested types.Object
+		switch d := obj.(type) {
+		case types.StreamDict: // Form, tiling pattern, or soft-mask group
+			nested = d.Dict["Resources"]
+		case types.Dict: // Type3 font
+			nested = d["Resources"]
+		}
+		if child, _ := ctx.DereferenceDict(nested); child != nil {
+			walk(child)
+		}
+		// Streams borrowing resources are covered by their caller's walk.
+	}
+	markFont := func(obj types.Object) {
+		if ref, ok := obj.(types.IndirectRef); ok {
+			unsafe[ref.ObjectNumber.Value()] = true
+			visit(ref)
+		}
+	}
+	walk = func(res types.Dict) {
+		fonts, _ := ctx.DereferenceDict(res["Font"])
+		for _, font := range fonts {
+			markFont(font)
+		}
+		states, _ := ctx.DereferenceDict(res["ExtGState"])
+		for _, gs := range states {
+			d, _ := ctx.DereferenceDict(gs)
+			arr, _ := ctx.DereferenceArray(d["Font"])
+			if len(arr) > 0 {
+				markFont(arr[0])
+			}
+			mask, _ := ctx.DereferenceDict(d["SMask"])
+			visit(mask["G"])
+		}
+		for _, key := range []string{"XObject", "Pattern"} {
+			children, _ := ctx.DereferenceDict(res[key])
+			for _, obj := range children {
+				visit(obj)
+			}
+		}
+	}
+	walk(resources)
 }
 
 func scanContentStreamsForFonts(
 	ctx *model.Context,
 	streams [][]byte,
-	fontMap map[string]int,
-	xobjMap map[string]int,
+	resources types.Dict,
+	initialFont int,
 	usedByFont map[int][][]byte,
 	unsafeFonts map[int]bool,
-	visitedForms map[int]bool,
+	callStack map[int]bool,
+	visitedForms map[string]bool,
+	scannedResSub map[int]bool,
 ) {
 	if len(streams) == 0 {
 		return
 	}
-	combined := bytes.Join(streams, []byte{' '})
-	activeFont := 0
+	// Readers disagree on whether adjacent /Contents streams join tokens
+	// (PDF.js concatenates the bytes as-is). Scan both readings so glyphs shown
+	// by an operator split across a stream boundary stay in the used set.
+	readings := [][]byte{bytes.Join(streams, []byte{' '})}
+	if len(streams) > 1 {
+		readings = append(readings, bytes.Join(streams, nil))
+	}
+	for _, combined := range readings {
+		scanContentBytesForFonts(ctx, combined, resources, initialFont, usedByFont, unsafeFonts, callStack, visitedForms, scannedResSub)
+	}
+}
+
+func scanContentBytesForFonts(
+	ctx *model.Context,
+	combined []byte,
+	resources types.Dict,
+	initialFont int,
+	usedByFont map[int][][]byte,
+	unsafeFonts map[int]bool,
+	callStack map[int]bool,
+	visitedForms map[string]bool,
+	scannedResSub map[int]bool,
+) {
+	fontMap := resolveFontMap(ctx, resources)
+	xobjMap := resolveSubDictRefs(ctx, resources, "XObject")
+	extGStates, _ := ctx.DereferenceDict(resources["ExtGState"])
+	activeFont := initialFont
+	var fontStack []int
 	var lastName string
 	var lastStrings [][]byte
+
+	contextMarked := false
+	markContextUnsafe := func() {
+		if !contextMarked {
+			markContextAndSubFormsUnsafe(ctx, resources, unsafeFonts, initialFont, activeFont)
+			contextMarked = true
+		}
+	}
 
 	i := 0
 	n := len(combined)
@@ -596,9 +1242,7 @@ func scanContentStreamsForFonts(
 		if b == '(' {
 			s, next, ok := readPDFLiteralString(combined, i)
 			if !ok {
-				for _, nr := range fontMap {
-					unsafeFonts[nr] = true
-				}
+				markContextUnsafe()
 				return
 			}
 			lastStrings = append(lastStrings[:0], s)
@@ -612,9 +1256,7 @@ func scanContentStreamsForFonts(
 			}
 			s, next, ok := readPDFHexString(combined, i)
 			if !ok {
-				for _, nr := range fontMap {
-					unsafeFonts[nr] = true
-				}
+				markContextUnsafe()
 				return
 			}
 			lastStrings = append(lastStrings[:0], s)
@@ -628,9 +1270,7 @@ func scanContentStreamsForFonts(
 		if b == '[' {
 			strs, next, ok := readPDFTJArray(combined, i)
 			if !ok {
-				for _, nr := range fontMap {
-					unsafeFonts[nr] = true
-				}
+				markContextUnsafe()
 				return
 			}
 			lastStrings = strs
@@ -639,13 +1279,22 @@ func scanContentStreamsForFonts(
 		}
 		if b == '/' {
 			name, next := readPDFName(combined, i+1)
-			lastName = name
+			decoded, err := types.DecodeName(name)
+			if err != nil {
+				markContextUnsafe()
+				return
+			}
+			lastName = decoded
 			i = next
 			continue
 		}
 		if b == '\'' || b == '"' {
-			if activeFont > 0 && len(lastStrings) > 0 {
-				usedByFont[activeFont] = append(usedByFont[activeFont], lastStrings...)
+			if len(lastStrings) > 0 {
+				if activeFont > 0 {
+					usedByFont[activeFont] = append(usedByFont[activeFont], lastStrings...)
+				} else {
+					markContextUnsafe()
+				}
 			}
 			lastStrings = nil
 			i++
@@ -661,6 +1310,66 @@ func scanContentStreamsForFonts(
 		}
 		tok := string(combined[tokStart:i])
 		switch tok {
+		case "BI":
+			lexer := contentLexer{data: combined, pos: i}
+			if !lexer.skipInlineImage() {
+				markContextUnsafe()
+				return
+			}
+			i = lexer.pos
+			lastName, lastStrings = "", nil
+		case "gs":
+			d, err := ctx.DereferenceDict(extGStates[lastName])
+			if err != nil || d == nil {
+				markContextUnsafe()
+				return
+			}
+			callerFont := activeFont
+			if obj, ok := d["Font"]; ok {
+				arr, err := ctx.DereferenceArray(obj)
+				if err != nil || len(arr) != 2 {
+					markContextUnsafe()
+					return
+				}
+				size, err := ctx.Dereference(arr[1])
+				if _, ok := pdfNumberFloat(size); err != nil || !ok {
+					markContextUnsafe()
+					return
+				}
+				ref, ok := arr[0].(types.IndirectRef)
+				if !ok {
+					markContextUnsafe()
+					return
+				}
+				font, err := ctx.DereferenceDict(ref)
+				if err != nil || font == nil {
+					markContextUnsafe()
+					return
+				}
+				activeFont = ref.ObjectNumber.Value()
+			}
+			// A soft-mask group is drawn with a clone of the caller's graphics
+			// state, so text in it may use the caller's selected font. Viewers
+			// apply ExtGState keys in dictionary order, so both the font before
+			// and after this state's own /Font entry are possible callers.
+			if smObj, ok := d["SMask"]; ok && smObj != nil {
+				if !scanSoftMaskGroupWithCallerFonts(ctx, smObj, resources, []int{callerFont, activeFont}, usedByFont, unsafeFonts, callStack, visitedForms, scannedResSub) {
+					markContextUnsafe()
+				}
+			}
+			lastStrings = nil
+		case "q":
+			fontStack = append(fontStack, activeFont)
+			lastStrings = nil
+		case "Q":
+			if len(fontStack) > 0 {
+				activeFont = fontStack[len(fontStack)-1]
+				fontStack = fontStack[:len(fontStack)-1]
+			} else {
+				activeFont = 0
+				markContextUnsafe()
+			}
+			lastStrings = nil
 		case "Tf":
 			if nr, ok := fontMap[lastName]; ok {
 				activeFont = nr
@@ -669,16 +1378,24 @@ func scanContentStreamsForFonts(
 			}
 			lastStrings = nil
 		case "Tj", "TJ":
-			if activeFont > 0 && len(lastStrings) > 0 {
-				usedByFont[activeFont] = append(usedByFont[activeFont], lastStrings...)
+			if len(lastStrings) > 0 {
+				if activeFont > 0 {
+					usedByFont[activeFont] = append(usedByFont[activeFont], lastStrings...)
+				} else {
+					markContextUnsafe()
+				}
 			}
 			lastStrings = nil
 		case "Do":
 			if objNr, ok := xobjMap[lastName]; ok {
 				ref := *types.NewIndirectRef(objNr, 0)
 				if sd, _, err := ctx.DereferenceStreamDict(ref); err == nil && sd != nil {
-					if sub := sd.Subtype(); sub != nil && *sub == "Form" {
-						scanFormStreamForFonts(ctx, objNr, sd, fontMap, xobjMap, usedByFont, unsafeFonts, visitedForms)
+					switch sub, state := resolveNameKind(ctx, sd.Dict, "Subtype"); {
+					case state == kindEntryUnresolved:
+						// Possibly a Form drawing with the caller's fonts.
+						markContextUnsafe()
+					case state == kindEntryResolved && sub == "Form":
+						scanFormStreamForFonts(ctx, objNr, sd, resources, activeFont, usedByFont, unsafeFonts, callStack, visitedForms, scannedResSub)
 					}
 				}
 			}
@@ -687,6 +1404,103 @@ func scanContentStreamsForFonts(
 			lastStrings = nil
 		}
 	}
+}
+
+// scanSoftMaskGroupWithCallerFonts scans an ExtGState /SMask /G group once per
+// caller font. It reports false when the mask cannot be resolved, so the caller
+// protects its fonts instead of guessing which glyphs the group draws.
+func scanSoftMaskGroupWithCallerFonts(
+	ctx *model.Context,
+	smObj types.Object,
+	resources types.Dict,
+	callerFonts []int,
+	usedByFont map[int][][]byte,
+	unsafeFonts map[int]bool,
+	callStack map[int]bool,
+	visitedForms map[string]bool,
+	scannedResSub map[int]bool,
+) bool {
+	smDeref, err := ctx.Dereference(smObj)
+	if err != nil || smDeref == nil {
+		return false
+	}
+	if name, ok := smDeref.(types.Name); ok {
+		return name == "None"
+	}
+	smDict, ok := smDeref.(types.Dict)
+	if !ok {
+		return false
+	}
+	gRef, ok := smDict["G"].(types.IndirectRef)
+	if !ok {
+		return false
+	}
+	gSD, _, err := ctx.DereferenceStreamDict(gRef)
+	if err != nil || gSD == nil {
+		return false
+	}
+	gNr := gRef.ObjectNumber.Value()
+	for i, font := range callerFonts {
+		if slices.Contains(callerFonts[:i], font) {
+			continue
+		}
+		// The visit key includes the caller font, so the same group is
+		// rescanned for each distinct font that can reach it.
+		scanFormStreamForFonts(ctx, gNr, gSD, resources, font, usedByFont, unsafeFonts, callStack, visitedForms, scannedResSub)
+	}
+	return true
+}
+
+// kindEntryState reports how a kind-selecting entry such as /Subtype or
+// /PatternType was read.
+type kindEntryState int
+
+const (
+	kindEntryMissing kindEntryState = iota
+	kindEntryResolved
+	kindEntryUnresolved
+)
+
+// resolveKindEntry reads d[key], following an indirect reference. Viewers
+// resolve references when they look up these entries, so "/Subtype 12 0 R"
+// selects the same kind as a direct value. An entry that is present but cannot
+// be resolved reports kindEntryUnresolved so callers can protect its fonts.
+func resolveKindEntry(ctx *model.Context, d types.Dict, key string) (types.Object, kindEntryState) {
+	raw, ok := d[key]
+	if !ok || raw == nil {
+		return nil, kindEntryMissing
+	}
+	v, err := ctx.Dereference(raw)
+	if err != nil || v == nil {
+		return nil, kindEntryUnresolved
+	}
+	return v, kindEntryResolved
+}
+
+// resolveNameKind resolves a Name-valued kind entry such as /Subtype.
+func resolveNameKind(ctx *model.Context, d types.Dict, key string) (string, kindEntryState) {
+	v, state := resolveKindEntry(ctx, d, key)
+	if state != kindEntryResolved {
+		return "", state
+	}
+	name, ok := v.(types.Name)
+	if !ok {
+		return "", kindEntryUnresolved
+	}
+	return string(name), kindEntryResolved
+}
+
+// resolvePatternType resolves /PatternType, accepting any integral number.
+func resolvePatternType(ctx *model.Context, d types.Dict) (int, kindEntryState) {
+	v, state := resolveKindEntry(ctx, d, "PatternType")
+	if state != kindEntryResolved {
+		return 0, state
+	}
+	f, ok := pdfNumberFloat(v)
+	if !ok || f != math.Trunc(f) {
+		return 0, kindEntryUnresolved
+	}
+	return int(f), kindEntryResolved
 }
 
 func isPDFWhitespace(b byte) bool {
@@ -836,6 +1650,13 @@ func readPDFTJArray(src []byte, pos int) ([][]byte, int, bool) {
 			pos++
 			continue
 		}
+		if ch == '%' {
+			// Comments run to the end of the line, as in the outer scanner.
+			for pos < len(src) && src[pos] != '\n' && src[pos] != '\r' {
+				pos++
+			}
+			continue
+		}
 		if ch == '(' {
 			s, next, ok := readPDFLiteralString(src, pos)
 			if !ok {
@@ -859,139 +1680,77 @@ func readPDFTJArray(src []byte, pos int) ([][]byte, int, bool) {
 	return nil, pos, false
 }
 
-func trySubsetType0TrueTypeFont(ctx *model.Context, type0Dict types.Dict, chunks [][]byte) {
+func isEligibleType0IdentityCID2(ctx *model.Context, type0Dict, cidFontDict types.Dict) bool {
 	encObj, ok := type0Dict["Encoding"]
 	if !ok {
-		return
+		return false
 	}
 	encDeref, err := ctx.Dereference(encObj)
 	if err != nil {
-		return
+		return false
 	}
 	encName, ok := encDeref.(types.Name)
 	if !ok || (encName != "Identity-H" && encName != "Identity-V") {
-		return
+		return false
 	}
+	if sub, _ := resolveNameKind(ctx, cidFontDict, "Subtype"); sub != "CIDFontType2" {
+		return false
+	}
+	return true
+}
 
-	descArrObj, ok := type0Dict["DescendantFonts"]
-	if !ok {
-		return
+func resolveCIDToGIDMap(ctx *model.Context, cidFontDict types.Dict) ([]byte, bool) {
+	mapObj, hasMap := cidFontDict["CIDToGIDMap"]
+	if !hasMap || mapObj == nil {
+		return nil, true
 	}
-	descArr, err := ctx.DereferenceArray(descArrObj)
-	if err != nil || len(descArr) != 1 {
-		return
+	deref, err := ctx.Dereference(mapObj)
+	if err != nil {
+		return nil, false
 	}
-	cidFontDict, err := ctx.DereferenceDict(descArr[0])
-	if err != nil || cidFontDict == nil {
-		return
-	}
-	if sub := cidFontDict.Subtype(); sub == nil || *sub != "CIDFontType2" {
-		return
-	}
-
-	var cidToGID []byte
-	if mapObj, hasMap := cidFontDict["CIDToGIDMap"]; hasMap && mapObj != nil {
-		deref, err := ctx.Dereference(mapObj)
-		if err != nil {
-			return
+	switch m := deref.(type) {
+	case types.Name:
+		return nil, m == "Identity"
+	case types.StreamDict:
+		decoded, err := decodeSingleFlateOrRaw(&m)
+		if err != nil || len(decoded) == 0 {
+			return nil, false
 		}
-		switch m := deref.(type) {
-		case types.Name:
-			if m != "Identity" {
-				return
-			}
-		case types.StreamDict:
-			decoded, err := decodeSingleFlateOrRaw(&m)
-			if err != nil || len(decoded) == 0 {
-				return
-			}
-			cidToGID = decoded
-		default:
-			return
-		}
+		return decoded, true
+	default:
+		return nil, false
 	}
+}
 
-	fdObj, ok := cidFontDict["FontDescriptor"]
-	if !ok {
-		return
-	}
-	fdDict, err := ctx.DereferenceDict(fdObj)
-	if err != nil || fdDict == nil {
-		return
-	}
-	ff2Obj, ok := fdDict["FontFile2"]
-	if !ok {
-		return
-	}
-	ff2Ref, ok := ff2Obj.(types.IndirectRef)
-	if !ok {
-		return
-	}
-	ff2SD, _, err := ctx.DereferenceStreamDict(ff2Ref)
-	if err != nil || ff2SD == nil || len(ff2SD.Raw) < 4096 {
-		return
-	}
-
-	ttfBytes, err := decodeSingleFlateOrRaw(ff2SD)
-	if err != nil || len(ttfBytes) < minFontBytesToSubset {
-		return
-	}
-
-	usedGIDs := make(map[uint16]bool)
+func validateType0Chunks(chunks [][]byte, cidToGID []byte) bool {
 	for _, chunk := range chunks {
 		if len(chunk)%2 != 0 {
-			return
+			return false
 		}
+		if cidToGID != nil {
+			for j := 0; j < len(chunk); j += 2 {
+				cid := binary.BigEndian.Uint16(chunk[j : j+2])
+				if int(cid)*2+2 > len(cidToGID) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func collectCandidateGIDs(chunks [][]byte, cidToGID []byte, usedGIDs map[uint16]bool) {
+	for _, chunk := range chunks {
 		for j := 0; j < len(chunk); j += 2 {
 			cid := binary.BigEndian.Uint16(chunk[j : j+2])
 			gid := cid
 			if cidToGID != nil {
 				idx := int(cid) * 2
-				if idx+2 > len(cidToGID) {
-					return
-				}
 				gid = binary.BigEndian.Uint16(cidToGID[idx : idx+2])
 			}
 			usedGIDs[gid] = true
 		}
 	}
-	if len(usedGIDs) == 0 {
-		return
-	}
-
-	subsetTTF, err := subsetTrueTypeRetainGIDs(ttfBytes, usedGIDs)
-	if err != nil {
-		return
-	}
-
-	var compBuf bytes.Buffer
-	zw, err := zlib.NewWriterLevel(&compBuf, zlib.BestCompression)
-	if err != nil {
-		return
-	}
-	if _, err := zw.Write(subsetTTF); err != nil {
-		_ = zw.Close()
-		return
-	}
-	if err := zw.Close(); err != nil {
-		return
-	}
-	compBytes := compBuf.Bytes()
-	if len(compBytes)+2048 >= len(ff2SD.Raw) {
-		return
-	}
-
-	setEncodedStream(ff2SD, compBytes, "FlateDecode", nil)
-	ff2SD.Update("Length1", types.Integer(len(subsetTTF)))
-	if entry := ctx.Table[ff2Ref.ObjectNumber.Value()]; entry != nil {
-		entry.Object = *ff2SD
-	}
-
-	fdDict.Delete("CIDSet")
-	tag := subsetFontTag(compBytes)
-	applySubsetTag(type0Dict, "BaseFont", tag)
-	applySubsetTag(cidFontDict, "BaseFont", tag)
-	applySubsetTag(fdDict, "FontName", tag)
 }
 
 func subsetFontTag(data []byte) string {

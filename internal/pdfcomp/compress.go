@@ -975,12 +975,16 @@ func effectiveParallelWorkers(jobCount int) int {
 }
 
 func encodePassParallel(jobs []imageJob, spec passSpec, useDecodedCache bool) ([]encodedImageResult, int64) {
+	return encodePassParallelWithEncoder(jobs, spec, useDecodedCache, encodeOneJob)
+}
+
+func encodePassParallelWithEncoder(jobs []imageJob, spec passSpec, useDecodedCache bool, encode func(*imageJob, passSpec, bool) encodedImageResult) ([]encodedImageResult, int64) {
 	results := make([]encodedImageResult, len(jobs))
 	workers := effectiveParallelWorkers(len(jobs))
 
 	if workers <= 1 {
 		for i := range jobs {
-			results[i] = encodeOneJob(&jobs[i], spec, useDecodedCache)
+			results[i] = encode(&jobs[i], spec, useDecodedCache)
 		}
 	} else {
 		// A job larger than the budget runs alone.
@@ -1005,11 +1009,16 @@ func encodePassParallel(jobs []imageJob, spec passSpec, useDecodedCache bool) ([
 					}
 					available -= weight
 					budget.L.Unlock()
-					results[idx] = encodeOneJob(&jobs[idx], spec, useDecodedCache)
-					budget.L.Lock()
-					available += weight
-					budget.Broadcast()
-					budget.L.Unlock()
+					func() {
+						defer func() {
+							_ = recover()
+							budget.L.Lock()
+							available += weight
+							budget.Broadcast()
+							budget.L.Unlock()
+						}()
+						results[idx] = encode(&jobs[idx], spec, useDecodedCache)
+					}()
 				}
 			}()
 		}

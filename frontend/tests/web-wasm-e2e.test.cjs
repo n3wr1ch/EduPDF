@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
+const { existsSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const test = require("node:test");
 const { Worker } = require("node:worker_threads");
@@ -134,11 +134,14 @@ test("GoWasmEndToEndInspectMergeCompressWithJpegliHook", async () => {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   });
 
+  const buildDir = join(__dirname, "../../build/wasm");
+  const docsDir = join(__dirname, "../../docs/app/wasm");
+  const wasmDir = existsSync(join(buildDir, "edupdf.wasm.gz")) ? buildDir : docsDir;
   const outcome = await new Promise((resolve, reject) => {
     const worker = new Worker(workerScript, {
       eval: true,
       workerData: {
-        buildDir: join(__dirname, "../../build/wasm"),
+        buildDir: wasmDir,
         jpegliCode,
         png1,
         png2,

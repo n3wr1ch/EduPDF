@@ -4,6 +4,7 @@ interface EncodeRequest {
   type: "encode";
   id: number;
   baseUrl: string;
+  module?: WebAssembly.Module;
   rgba: ArrayBuffer;
   width: number;
   height: number;
@@ -23,7 +24,7 @@ self.addEventListener("message", async (event: MessageEvent<WorkerMessage>) => {
   try {
     if (!runner || runnerBaseUrl !== msg.baseUrl) {
       runnerBaseUrl = msg.baseUrl;
-      runner = new JpegliRunner(msg.baseUrl);
+      runner = new JpegliRunner(msg.baseUrl, msg.module);
     }
     const jpeg = await runner.encodeRGBA(
       new Uint8Array(msg.rgba),

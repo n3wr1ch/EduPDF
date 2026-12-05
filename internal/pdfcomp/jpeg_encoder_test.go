@@ -1,3 +1,5 @@
+//go:build !js || !wasm
+
 package pdfcomp
 
 import (
@@ -11,24 +13,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gen2brain/jpegli"
 )
-
-func jpegTestYCbCr(w, h int, ratio image.YCbCrSubsampleRatio) *image.YCbCr {
-	img := image.NewYCbCr(image.Rect(0, 0, w, h), ratio)
-	copy(img.Y, jpegScanGray(w, h).Pix)
-	for y := range h {
-		for x := range w {
-			i := img.COffset(x, y)
-			img.Cb[i] = uint8(115 + x*23/w)
-			img.Cr[i] = uint8(136 - y*19/h)
-		}
-	}
-	return img
-}
 
 // region coordinates in jpegPSNR are relative to the origin of each image.
 func checkJPEGPixels(src image.Image, b []byte, edges bool) error {
@@ -213,15 +205,6 @@ func isolateJpegliHooks(t *testing.T) {
 		jpegliInitFunc, jpegliEncodeFunc, jpegliMaxPixels = initFunc, encodeFunc, maxPixels
 		resetJpegliStateForTest()
 	})
-}
-
-func stdJPEGBytes(t *testing.T, img image.Image, quality int) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
 }
 
 func requireStdFallback(t *testing.T, img image.Image, quality int) {
@@ -718,5 +701,60 @@ func TestEncodeOneJobGrayNotLargerThanStdlibAtLowQuality(t *testing.T) {
 				t.Fatalf("Q%d gray job differs from stdlib: got %d bytes, stdlib %d", tc.quality, len(r.jpegBytes), len(standard))
 			}
 		})
+	}
+}
+
+func TestMRCSealPatchSkipsWhen444Unavailable(t *testing.T) {
+	isolateJpegliHooks(t)
+	jpegliDisabled.Store(true)
+
+	img := buildSealScanPageRGBA(1200, 1600, true)
+	w, h := img.Rect.Dx(), img.Rect.Dy()
+	job := imageJob{w: w, h: h, origRawLen: w * h * 3}
+	encoded := job.encodeMRC(img, 300, 85, w*h/2, true)
+	if !encoded.changed || encoded.kind != kindMRC {
+		t.Fatalf("expected MRC encoding even when 4:4:4 patch encoder is unavailable, got changed=%v kind=%v", encoded.changed, encoded.kind)
+	}
+	if len(encoded.sealPatches) != 0 {
+		t.Fatalf("expected 0 seal patches when true 4:4:4 JPEG encoding is unavailable, got %d", len(encoded.sealPatches))
+	}
+	if _, _, err := encodeJPEG444WithBackend(img.SubImage(image.Rect(0, 0, 64, 64)), 85); err == nil {
+		t.Fatal("expected encodeJPEG444WithBackend to return error instead of falling back to 4:2:0")
+	}
+}
+
+func TestEncodePassParallelReleasesBudgetAfterEncoderPanic(t *testing.T) {
+	old := runtime.GOMAXPROCS(2)
+	t.Cleanup(func() { runtime.GOMAXPROCS(old) })
+	// Each job claims the entire budget without allocating its simulated pixels.
+	jobs := make([]imageJob, 4)
+	for i := range jobs {
+		jobs[i] = imageJob{objNr: i + 1, w: 32000, h: 32000, origRawLen: 100}
+	}
+	var calls atomic.Int32
+	encoder := func(job *imageJob, _ passSpec, _ bool) encodedImageResult {
+		calls.Add(1)
+		if job.objNr != len(jobs) {
+			panic("injected encoder failure")
+		}
+		return encodedImageResult{changed: true, jpegBytes: []byte{1}}
+	}
+	done := make(chan []encodedImageResult, 1)
+	go func() {
+		results, _ := encodePassParallelWithEncoder(jobs, passSpec{}, false, encoder)
+		done <- results
+	}()
+	select {
+	case results := <-done:
+		if calls.Load() != int32(len(jobs)) {
+			t.Fatal("some jobs never acquired the budget")
+		}
+		for i, r := range results {
+			if r.changed != (i == len(jobs)-1) {
+				t.Errorf("job %d: changed=%v", i, r.changed)
+			}
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("memory budget remained locked after panic")
 	}
 }

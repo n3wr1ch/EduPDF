@@ -7,14 +7,14 @@ const ts = require("typescript");
 
 const src = readFileSync(join(__dirname, "../src/lib/rasterFallback.ts"), "utf8");
 // The production worker URL is module-relative. Supply a module origin in this CommonJS fixture.
-const { outputText } = ts.transpileModule(src.replace("import.meta.url", '"https://local.test/raster.js"'), {
+const { outputText } = ts.transpileModule(src.replace(/import\.meta\.url/g, '"https://local.test/raster.js"'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 });
 const loadRaster = compileFunction(outputText, ["require", "exports", "document"]);
 
 function documentFixture(jpegSize = () => 25, failPage = 0) {
   const requested = [], cleaned = [], qualities = [], dpi = [], canvases = [];
-  let destroyed = 0;
+  let taskDestroyed = 0, docDestroyed = 0;
   const document = {
     baseURI: "https://local.test/",
     createElement() {
@@ -43,20 +43,34 @@ function documentFixture(jpegSize = () => 25, failPage = 0) {
         cleanup() { cleaned.push(n); },
       };
     },
+    // rasterFallback destroys an opened document and then its loading task.
+    async destroy() { docDestroyed++; },
   };
   const pdfjs = {
     GlobalWorkerOptions: {},
-    getDocument: () => ({ promise: Promise.resolve(pdfDoc), async destroy() { destroyed++; } }),
+    getDocument: () => ({ promise: Promise.resolve(pdfDoc), async destroy() { taskDestroyed++; } }),
   };
   const raster = {};
   loadRaster(() => ({ pdfjs }), raster, document);
   function verifyCleanup() {
-    assert.equal(destroyed, 1);
+    assert.equal(docDestroyed, 1);
+    assert.equal(taskDestroyed, 1);
     assert.deepEqual(cleaned, requested);
     assert.ok(canvases.every(canvas => canvas.width === 0 && canvas.height === 0));
   }
   return { raster, requested, dpi, qualities, verifyCleanup };
 }
+
+test("RasterFallbackModuleLoadsInCommonJsHarness", () => {
+  const raster = {};
+  const pdfjs = { GlobalWorkerOptions: {} };
+  assert.doesNotThrow(() => loadRaster(() => ({ pdfjs }), raster, { baseURI: "https://local.test/" }));
+  // assetBase follows document.baseURI; the worker stays module-relative.
+  assert.equal(raster.pdfDocumentOptions.cMapUrl, "https://local.test/pdfjs-cmaps/");
+  assert.equal(raster.pdfDocumentOptions.standardFontDataUrl, "https://local.test/pdfjs-standard-fonts/");
+  assert.equal(raster.pdfDocumentOptions.wasmUrl, "https://local.test/pdfjs-wasm/");
+  assert.equal(pdfjs.GlobalWorkerOptions.workerSrc, "https://local.test/pdfjs-dist/build/pdf.worker.min.mjs");
+});
 
 test("SelectedPagesUseOriginalNumbersAndPointDimensions", async () => {
   const { raster, requested, dpi, qualities, verifyCleanup } = documentFixture();

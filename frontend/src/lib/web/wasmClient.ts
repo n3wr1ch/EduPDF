@@ -1,5 +1,13 @@
+import EngineWorker from "./wasmWorker?worker&inline";
+import {
+  clearEngineAssetRevalidation,
+  loadEngineAssets,
+  markEngineAssetsForRevalidation,
+  type EngineAssets,
+} from "./engineAssets";
 import { CHROMA_420 } from "./jpegliWasm";
 import { getSharedJpegliPool } from "./jpegliPool";
+import { removeOPFSFile } from "./opfsStorage";
 
 export interface WasmInputRef {
   name: string;
@@ -42,11 +50,27 @@ interface WorkerJpegReqMsg {
 type WorkerOutMsg = WorkerResponseMsg | WorkerProgressMsg | WorkerJpegReqMsg;
 
 const HIGH_WATER_HEAP_BYTES = 256 * 1024 * 1024;
+/**
+ * How long a worker may take to answer "init" once the assets are downloaded
+ * and compiled. Downloads have their own idle watchdog (engineAssets.ts); a
+ * worker that never answers would otherwise keep preload() and every
+ * inspection waiting on it with no way to retry.
+ */
+export const WORKER_INIT_TIMEOUT_MS = 60_000;
 const HEAVY_JOB_INPUT_BYTES = 30 * 1024 * 1024;
 
 export class WasmWorkerClient {
   private readonly baseUrl: string;
   private worker: Worker | null = null;
+  private assets: Promise<EngineAssets> | null = null;
+  private loadingAssets: AbortController | null = null;
+  /** True once a worker initialized successfully with the cached assets. */
+  private assetsVerified = false;
+  private jpegliAvailable = false;
+  get hasJpegliModule(): boolean { return this.jpegliAvailable; }
+
+  private ready: Promise<void> | null = null;
+  private rejectInit?: (err: Error) => void;
   private nextId = 1;
   private dirtyForRecycle = false;
   private lastHeapSys = 0;
@@ -64,13 +88,11 @@ export class WasmWorkerClient {
   }
 
   private ensureWorker(): Worker {
-    if (this.worker && this.dirtyForRecycle && this.pending.size === 0) {
-      this.terminateWorker();
-    }
     if (this.worker) return this.worker;
 
-    const worker = new Worker(new URL("./wasmWorker.ts", import.meta.url), { type: "module" });
+    const worker = new EngineWorker();
     worker.addEventListener("message", (event: MessageEvent<WorkerOutMsg>) => {
+      if (this.worker !== worker) return;
       const msg = event.data;
       if (!msg) return;
 
@@ -120,12 +142,13 @@ export class WasmWorkerClient {
     });
 
     worker.addEventListener("error", (err) => {
+      if (this.worker !== worker) return;
       const failure = new Error(err.message || "PDF WASM 워커 오류");
       for (const entry of this.pending.values()) {
         entry.reject(failure);
       }
       this.pending.clear();
-      this.terminateWorker();
+      this.terminateWorker(failure);
     });
 
     this.worker = worker;
@@ -133,12 +156,12 @@ export class WasmWorkerClient {
     return worker;
   }
 
-  private call<T>(
+  private post<T>(
+    worker: Worker,
     payload: Record<string, unknown>,
     transfer: Transferable[] = [],
     onProgress?: (percent: number, message: string) => void,
   ): Promise<T> {
-    const worker = this.ensureWorker();
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, {
@@ -146,12 +169,98 @@ export class WasmWorkerClient {
         reject,
         onProgress,
       });
-      worker.postMessage({ ...payload, id, baseUrl: this.baseUrl }, transfer);
+      try {
+        worker.postMessage({ ...payload, id, baseUrl: this.baseUrl }, transfer);
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
-  async preload(): Promise<void> {
-    await this.call({ type: "init" });
+  private loadAssets(): Promise<EngineAssets> {
+    if (this.assets) return this.assets;
+    const controller = new AbortController();
+    this.loadingAssets = controller;
+    this.assetsVerified = false;
+    this.assets = loadEngineAssets(this.baseUrl, controller).then(assets => {
+      if (this.loadingAssets === controller) {
+        this.loadingAssets = null;
+        this.jpegliAvailable = !!assets.jpegliModule;
+      }
+      return assets;
+    }, err => {
+      if (this.loadingAssets === controller) {
+        this.loadingAssets = null;
+        this.assets = null;
+      }
+      throw err;
+    });
+    return this.assets;
+  }
+
+  preload(): Promise<void> {
+    if (this.ready) return this.ready;
+    const worker = this.ensureWorker();
+    let used: Promise<EngineAssets> | null = null;
+    this.ready = new Promise<void>((resolve, reject) => {
+      this.rejectInit = reject;
+      const assets = this.loadAssets();
+      used = assets;
+      assets.then(loaded => {
+        if (this.worker !== worker) return;
+        return this.postInit(worker, loaded).then(() => {
+          if (this.assets === assets) {
+            this.assetsVerified = true;
+            clearEngineAssetRevalidation(this.baseUrl, !!loaded.jpegliModule);
+          }
+          resolve();
+        });
+      }).catch(reject);
+    }).catch(err => {
+      // A 200 response can still carry a broken runtime. Keep downloaded assets
+      // for offline restarts only after a worker has initialized with them.
+      if (used && this.assets === used && !this.assetsVerified) {
+        this.assets = null;
+        this.jpegliAvailable = false;
+        // The rejected bytes may still be fresh in the HTTP cache: the next
+        // load revalidates every engine URL with the server.
+        markEngineAssetsForRevalidation(this.baseUrl);
+      }
+      if (this.worker === worker) this.terminateWorker(err);
+      throw err;
+    });
+    return this.ready;
+  }
+
+  /**
+   * Sends "init" and fails it after WORKER_INIT_TIMEOUT_MS without an answer.
+   * The rejection reaches preload()'s catch, which terminates the worker,
+   * releases every waiting preload/inspection and, for assets no worker has
+   * initialized with yet, marks the engine URLs for revalidation so the next
+   * attempt starts a fresh worker with revalidated assets.
+   */
+  private postInit(worker: Worker, loaded: EngineAssets): Promise<unknown> {
+    const init = this.post(worker, { type: "init", ...loaded });
+    const timer = setTimeout(() => {
+      if (this.worker !== worker) return;
+      const failure = new Error("PDF 엔진이 초기화 요청에 응답하지 않습니다. 다시 시도해 주세요.");
+      failure.name = "TimeoutError";
+      for (const entry of this.pending.values()) entry.reject(failure);
+      this.pending.clear();
+    }, WORKER_INIT_TIMEOUT_MS);
+    return init.finally(() => clearTimeout(timer));
+  }
+
+  private async call<T>(
+    payload: Record<string, unknown>,
+    transfer: Transferable[] = [],
+    onProgress?: (percent: number, message: string) => void,
+  ): Promise<T> {
+    const worker = this.ensureWorker();
+    await this.preload();
+    if (this.worker !== worker) throw new DOMException("변환이 취소되었습니다.", "AbortError");
+    return this.post(worker, payload, transfer, onProgress);
   }
 
   async inspectFile(name: string, data: Uint8Array, opfsKey?: string): Promise<{ info: unknown; storedOpfs: boolean }> {
@@ -163,9 +272,9 @@ export class WasmWorkerClient {
     );
   }
 
-  async deleteOpfsFile(key: string): Promise<void> {
-    if (!this.worker) return;
-    await this.call({ type: "opfsDelete", key });
+  /** Resolves false when the entry still exists (for example, a handle is still locked). */
+  deleteOpfsFile(key: string): Promise<boolean> {
+    return removeOPFSFile(key);
   }
 
   async mergeInputs(inputs: WasmInputRef[], outOpfsKey?: string): Promise<WasmPdfOutput> {
@@ -288,13 +397,33 @@ export class WasmWorkerClient {
     };
   }
 
-  recycleIfNeeded(): void {
+  recycleIfNeeded(): boolean {
     if ((this.dirtyForRecycle || this.lastHeapSys > HIGH_WATER_HEAP_BYTES) && this.pending.size === 0) {
       this.terminateWorker();
+      return true;
     }
+    return false;
   }
 
-  terminateWorker(): void {
+  cancelActive(reason = "변환이 취소되었습니다."): void {
+    const cancelErr = new Error(reason);
+    cancelErr.name = "AbortError";
+    for (const entry of this.pending.values()) {
+      entry.reject(cancelErr);
+    }
+    this.pending.clear();
+    this.terminateWorker(cancelErr);
+  }
+
+  terminateWorker(reason = new Error("PDF 워커가 종료되었습니다.")): void {
+    if (this.loadingAssets) {
+      this.loadingAssets.abort(reason);
+      this.loadingAssets = null;
+      this.assets = null;
+    }
+    this.rejectInit?.(reason);
+    this.rejectInit = undefined;
+    this.ready = null;
     if (this.worker) {
       this.worker.terminate();
       this.worker = null;

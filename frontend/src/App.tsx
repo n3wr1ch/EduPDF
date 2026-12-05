@@ -5,6 +5,7 @@ import {
   Trash2,
   ArrowUp,
   ArrowDown,
+  ArrowLeft,
   FolderOpen,
   Download,
   CheckCircle2,
@@ -41,6 +42,7 @@ import { rasterizePdfToJpegs, rasterizeSelectedPages } from "@/lib/rasterFallbac
 import {
   getBackend,
   getSyncDesktopBackendIfAvailable,
+  type BrowserFileInspection,
   type EduPDFBackend,
 } from "./lib/backend";
 import type { main, pdfcomp, updater } from "../wailsjs/go/models";
@@ -65,6 +67,15 @@ interface InspectionWarning {
   key: string;
   path?: string;
   message: string;
+  /** Browser file name of a web exclusion, whose key is a per-file "web:file-N/name" id. */
+  webName?: string;
+}
+
+/** File types the web file picker offers. */
+const WEB_FILE_ACCEPT = ".pdf,.jpg,.jpeg,.png,.bmp,.gif,.webp,.tif,.tiff";
+
+function webExcludedName(path: string): string | undefined {
+  return /^web:(?:file-)?\d+\//.test(path) ? path.slice(path.indexOf("/") + 1) : undefined;
 }
 
 function formatInspectionWarnings(warnings: InspectionWarning[]): string {
@@ -182,9 +193,20 @@ export default function App() {
   const [isUpdateBannerDismissed, setIsUpdateBannerDismissed] = useState(false);
 
   const [lastResultInputPaths, setLastResultInputPaths] = useState<string[]>([]);
+  const [webEngineState, setWebEngineState] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const backendRef = useRef<EduPDFBackend | null>(getSyncDesktopBackendIfAvailable());
   const [isDesktop, setIsDesktop] = useState(() => backendRef.current?.isDesktop ?? false);
+  const filesRef = useRef<PDFFileItem[]>([]);
+  filesRef.current = files;
+  // Web exclusion keys replaced by a newer same-named, same-reason exclusion
+  // (old key -> new key), so a later success of the old File still finds the
+  // warning shown in its place.
+  const replacedExclusionKeysRef = useRef<Map<string, string>>(new Map());
+  const lastResultInputPathsRef = useRef<string[]>([]);
+  lastResultInputPathsRef.current = lastResultInputPaths;
   const isCompressingRef = useRef(false);
+  const compressionAbortRef = useRef<AbortController | null>(null);
+  const compressionRunIdRef = useRef(0);
   const saveDialogOpenRef = useRef(false);
   const pendingInspectionsRef = useRef<PendingInspection[]>([]);
   const inputEpochRef = useRef(0);
@@ -193,13 +215,26 @@ export default function App() {
   const previewVisibleRef = useRef(false);
   const dragCounterRef = useRef(0);
   const lastResultRef = useRef<pdfcomp.CompressResult | null>(null);
+  /** Connects a backend loaded after mount (subscriptions, offline preload). */
+  const connectBackendRef = useRef<((backend: EduPDFBackend) => void) | null>(null);
 
   const ensureBackend = async (): Promise<EduPDFBackend> => {
     if (backendRef.current) return backendRef.current;
-    const b = await getBackend();
-    backendRef.current = b;
-    setIsDesktop(b.isDesktop);
-    return b;
+    let b: EduPDFBackend;
+    try {
+      b = await getBackend();
+    } catch (err) {
+      // The web backend chunk failed to load: show the offline-preparation
+      // retry; the retry button, file picker and drop load it again.
+      if (!backendRef.current) setWebEngineState("error");
+      throw err;
+    }
+    if (!backendRef.current) {
+      backendRef.current = b;
+      setIsDesktop(b.isDesktop);
+      connectBackendRef.current?.(b);
+    }
+    return backendRef.current;
   };
 
   const activePreset = TARGET_PRESETS[targetMode];
@@ -225,14 +260,91 @@ export default function App() {
 
   const appendInspection = (inspection: main.FileInspection) => {
     const startFresh = inspection.files.length > 0 && lastResultRef.current !== null;
+    if (startFresh && lastResultRef.current) {
+      backendRef.current?.disposeOutputs?.([lastResultRef.current.outputPath]);
+      const stalePaths = [
+        ...new Set([
+          ...filesRef.current.map((f) => f.path),
+          ...lastResultInputPathsRef.current,
+        ]),
+      ];
+      if (stalePaths.length > 0) {
+        backendRef.current?.disposeInputs?.(stalePaths);
+      }
+      setLastResultInputPaths([]);
+      replacedExclusionKeysRef.current.clear();
+    }
     const succeededPaths = new Set(inspection.files.map(f => f.path));
-    const warnings = inspection.excluded?.length
-      ? inspection.excluded.map(({ path, message }) => ({ key: path, path, message }))
+    // Earlier exclusion keys of the same File objects that now succeeded (web only).
+    const clearedExclusionPaths = (inspection as BrowserFileInspection).clearedExclusionPaths ?? [];
+    // Browser files carry only a name: N successes named X clear at most N
+    // earlier exclusions of X, so the other same-named failures stay listed.
+    const succeededWebNames = new Map<string, number>();
+    for (const f of inspection.files) {
+      if (f.path.startsWith("web:")) succeededWebNames.set(f.name, (succeededWebNames.get(f.name) ?? 0) + 1);
+    }
+    const warnings: InspectionWarning[] = inspection.excluded?.length
+      ? inspection.excluded.map(({ path, message }) => {
+        // Same-named browser files stay separate entries, but show only the name.
+        const webName = webExcludedName(path);
+        return { key: path, path: webName ?? path, message, webName };
+      })
       : inspection.warnings.map(message => ({ key: message, message }));
+    // A newer batch that excludes X again M times (and accepts it N times)
+    // replaces at most N + M earlier web exclusions of X, one for one, so
+    // same-named files that were not retried stay listed. Each re-exclusion
+    // replaces, in order of preference: the entry of the same File (same
+    // stable key), then an entry with the same name and reason, and only then
+    // any entry with that name.
     if (startFresh || warnings.length || succeededPaths.size > 0) {
       setInspectWarnings(prev => {
         const byKey = new Map((startFresh ? [] : prev).map(warning => [warning.key, warning]));
         for (const path of succeededPaths) byKey.delete(path);
+        // A File that failed before and succeeds now clears exactly its own
+        // earlier exclusion, and that success no longer counts against the
+        // other same-named exclusions below. It is used up even when there is
+        // nothing left to clear (its entry was cleared by an earlier success or
+        // replaced by a different-reason exclusion of another File): it is
+        // this File's success, never evidence about another same-named file.
+        const nameSuccesses = new Map(succeededWebNames);
+        const replacedKeys = replacedExclusionKeysRef.current;
+        for (const path of clearedExclusionPaths) {
+          // Follow replacements (A -> A′ -> ...) to the entry shown now.
+          let key = path;
+          const seen = new Set<string>();
+          while (!byKey.has(key) && replacedKeys.has(key) && !seen.has(key)) {
+            seen.add(key);
+            key = replacedKeys.get(key)!;
+          }
+          byKey.delete(key);
+          const name = webExcludedName(path);
+          const left = name === undefined ? 0 : nameSuccesses.get(name) ?? 0;
+          if (name !== undefined && left > 0) nameSuccesses.set(name, left - 1);
+        }
+        // Re-exclusions of the same File keep their key and are overwritten below.
+        const newKeys = new Set(warnings.map(w => w.key));
+        const earlier = (match: (warning: InspectionWarning) => boolean) => {
+          for (const [key, warning] of byKey) {
+            if (!newKeys.has(key) && warning.webName !== undefined && match(warning)) return key;
+          }
+          return undefined;
+        };
+        const nameOnly = new Map(nameSuccesses);
+        for (const w of warnings) {
+          if (w.webName === undefined || byKey.has(w.key)) continue;
+          const sameReason = earlier(prior => prior.webName === w.webName && prior.message === w.message);
+          if (sameReason !== undefined) {
+            byKey.delete(sameReason);
+            replacedKeys.set(sameReason, w.key);
+          } else nameOnly.set(w.webName, (nameOnly.get(w.webName) ?? 0) + 1);
+        }
+        for (const [name, count] of nameOnly) {
+          for (let i = 0; i < count; i++) {
+            const key = earlier(prior => prior.webName === name);
+            if (key === undefined) break;
+            byKey.delete(key);
+          }
+        }
         for (const warning of warnings) byKey.set(warning.key, warning);
         return [...byKey.values()];
       });
@@ -282,10 +394,15 @@ export default function App() {
 
   const runInspection = async (inspect: () => Promise<main.FileInspection | null>, errorPrefix = "") => {
     if (saveDialogOpenRef.current || isCompressingRef.current) return;
-    const slot: PendingInspection = { epoch: inputEpochRef.current, done: false };
+    const startEpoch = inputEpochRef.current;
+    const slot: PendingInspection = { epoch: startEpoch, done: false };
     pendingInspectionsRef.current.push(slot);
     try {
       slot.result = await inspect();
+      if (startEpoch !== inputEpochRef.current && slot.result?.files?.length) {
+        backendRef.current?.disposeInputs?.(slot.result.files.map((f) => f.path));
+        slot.result = null;
+      }
     } catch (err) {
       slot.error = errorPrefix + String(err);
     } finally {
@@ -296,6 +413,8 @@ export default function App() {
 
   const invalidatePendingInspections = () => {
     inputEpochRef.current++;
+    const paths = pendingInspectionsRef.current.flatMap(slot => slot.result?.files.map(f => f.path) ?? []);
+    if (paths.length) backendRef.current?.disposeInputs?.(paths);
     pendingInspectionsRef.current = [];
   };
 
@@ -303,6 +422,7 @@ export default function App() {
     let disposed = false;
     let offNativeDrop = () => {};
     let offProg = () => {};
+    let offEngineState = () => {};
     let offUpdateProg = () => {};
     let startupCheckTimer: number | undefined;
 
@@ -340,6 +460,11 @@ export default function App() {
         })
         .catch(() => {});
 
+      if (!backend.isDesktop && backend.preloadEngine) {
+        if (backend.subscribeEngineState) offEngineState = backend.subscribeEngineState(setWebEngineState);
+        void backend.preloadEngine().catch(() => {});
+      }
+
       if (backend.isDesktop) {
         startupCheckTimer = window.setTimeout(async () => {
           try {
@@ -357,12 +482,15 @@ export default function App() {
       }
     };
 
+    // Whichever call loads the backend first (mount, retry, file picker or
+    // drop) connects it here, exactly once.
+    connectBackendRef.current = (backend) => {
+      if (!disposed) setupBackend(backend);
+    };
     if (backendRef.current) {
       setupBackend(backendRef.current);
     } else {
-      void ensureBackend().then((backend) => {
-        if (!disposed) setupBackend(backend);
-      });
+      void ensureBackend().catch(() => {});
     }
 
     const handleDragEnter = (e: DragEvent) => {
@@ -406,9 +534,12 @@ export default function App() {
 
     return () => {
       disposed = true;
+      connectBackendRef.current = null;
+      compressionAbortRef.current?.abort();
       offNativeDrop();
       offProg();
       offUpdateProg();
+      offEngineState();
       if (startupCheckTimer !== undefined) {
         window.clearTimeout(startupCheckTimer);
       }
@@ -438,14 +569,38 @@ export default function App() {
     [files],
   );
 
-  const handleSelectFiles = () =>
-    runInspection(
-      () =>
-        backendRef.current
-          ? backendRef.current.selectFilesWithWarnings()
-          : ensureBackend().then((b) => b.selectFilesWithWarnings()),
+  // Web: open the file dialog synchronously inside the click (browsers open it
+  // only while the click's user activation lasts) and queue an inspection only
+  // once files were chosen, so a dialog that never opens or reports nothing
+  // cannot hold the inspection queue. The backend is awaited afterwards.
+  const openWebFilePicker = () => {
+    if (saveDialogOpenRef.current || isCompressingRef.current) return;
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = true;
+    input.accept = WEB_FILE_ACCEPT;
+    input.addEventListener("change", () => {
+      const picked = input.files ? Array.from(input.files) : [];
+      if (picked.length === 0) return;
+      void runInspection(async () => {
+        const b = await ensureBackend();
+        if (!b.inspectBrowserFiles) return null;
+        return b.inspectBrowserFiles(picked);
+      }, "파일을 불러오지 못했습니다: ");
+    });
+    input.click();
+  };
+
+  const handleSelectFiles = () => {
+    if (!backendRef.current?.isDesktop) {
+      openWebFilePicker();
+      return;
+    }
+    return runInspection(
+      () => backendRef.current!.selectFilesWithWarnings(),
       "파일을 불러오지 못했습니다: ",
     );
+  };
 
   const removeFile = (id: string) => {
     invalidatePreview();
@@ -460,13 +615,21 @@ export default function App() {
   const clearFiles = () => {
     invalidatePreview();
     invalidatePendingInspections();
-    backendRef.current?.disposeInputs?.(files.map((f) => f.path));
+    const pathsToDispose = [
+      ...new Set([
+        ...filesRef.current.map((f) => f.path),
+        ...lastResultInputPathsRef.current,
+      ]),
+    ];
+    backendRef.current?.disposeInputs?.(pathsToDispose);
+    if (lastResultRef.current) backendRef.current?.disposeOutputs?.([lastResultRef.current.outputPath]);
     lastResultRef.current = null;
     setLastResultInputPaths([]);
     setFiles([]);
     setLastResult(null);
     setErrorMsg(null);
     setInspectWarnings([]);
+    replacedExclusionKeysRef.current.clear();
   };
 
   const moveFile = (index: number, delta: -1 | 1) => {
@@ -495,9 +658,24 @@ export default function App() {
     return Math.max(0, Math.round(((orig - comp) / orig) * 100));
   };
 
+  const handleCancelCompression = () => {
+    if (!isCompressingRef.current) return;
+    compressionRunIdRef.current++;
+    compressionAbortRef.current?.abort();
+    compressionAbortRef.current = null;
+    isCompressingRef.current = false;
+    setIsCompressing(false);
+    setProgress({ percent: 0, message: "" });
+    setErrorMsg(null);
+    void backendRef.current?.cancelCompression?.();
+  };
+
   const startCompression = async () => {
     if (!files.length || saveDialogOpenRef.current || isCompressingRef.current || previewBusyRef.current || previewVisibleRef.current) return;
     const backend = backendRef.current ?? (await ensureBackend());
+    const controller = new AbortController();
+    compressionAbortRef.current = controller;
+    const runId = ++compressionRunIdRef.current;
     saveDialogOpenRef.current = true;
     setIsCompressing(true);
     setProgress({
@@ -521,7 +699,7 @@ export default function App() {
         saveDialogOpenRef.current = false;
         if (!savePath) flushPendingInspections();
       }
-      if (!savePath) return;
+      if (!savePath || runId !== compressionRunIdRef.current || controller.signal.aborted) return;
       invalidatePendingInspections();
       isCompressingRef.current = true;
       setLastResult(null);
@@ -531,57 +709,83 @@ export default function App() {
       });
 
       let result = await backend.compressAndMerge(inputPaths, savePath, preset.safeBytes);
+      if (runId !== compressionRunIdRef.current || controller.signal.aborted) return;
 
       if (result.needsRasterFallback) {
-        const onProgress = (percent: number, message: string) => setProgress({ percent, message });
-        const rasterOpts = backend.getRasterOptions?.();
+        const onProgress = (percent: number, message: string) => {
+          if (runId === compressionRunIdRef.current && !controller.signal.aborted) {
+            setProgress({ percent, message });
+          }
+        };
+        const rasterOpts = { ...backend.getRasterOptions?.(), signal: controller.signal };
         try {
           const plan = await backend.planRasterPages(savePath, preset.safeBytes).catch(() => null);
+          if (runId !== compressionRunIdRef.current || controller.signal.aborted) return;
           let savedSelectively = false;
           if (plan?.mode === "selective" && plan.pages.length > 0) {
             onProgress(12, `무거운 ${plan.pages.length}쪽만 선별 변환 중...`);
             try {
               const srcUrl = await backend.prepareMergedForRaster(inputPaths);
+              if (runId !== compressionRunIdRef.current || controller.signal.aborted) return;
               const raster = await rasterizeSelectedPages(
                 srcUrl, plan.pages, plan.pageCount, plan.pageBudgetBytes, onProgress, preset.limitLabel, rasterOpts,
               );
+              if (runId !== compressionRunIdRef.current || controller.signal.aborted) return;
               const saved = await backend.saveSelectiveRasterPDF(
                 raster, savePath, preset.safeBytes,
               );
+              if (runId !== compressionRunIdRef.current || controller.signal.aborted) return;
               if (saved.saved && saved.result) {
                 result = saved.result;
                 savedSelectively = true;
               }
-            } catch {
+            } catch (selErr) {
+              if (controller.signal.aborted || (selErr instanceof Error && selErr.name === "AbortError")) {
+                throw selErr;
+              }
               // Retain the candidate and its original snapshot for the full fallback.
             }
           }
           if (!savedSelectively) {
             onProgress(12, `${preset.limitLabel} 목표에 맞춰 고강도 정밀 변환 중...`);
             const srcUrl = await backend.prepareMergedForRaster(inputPaths);
+            if (runId !== compressionRunIdRef.current || controller.signal.aborted) return;
             const raster = await rasterizePdfToJpegs(
               srcUrl, preset.rasterTargetBytes, onProgress, preset.limitLabel, rasterOpts,
             );
+            if (runId !== compressionRunIdRef.current || controller.signal.aborted) return;
             result = await backend.saveRasterizedPDF(
               raster, savePath, result.originalSize, preset.safeBytes,
             );
+            if (runId !== compressionRunIdRef.current || controller.signal.aborted) return;
           }
         } catch (err) {
-          await backend.discardCandidate(savePath);
+          if (runId === compressionRunIdRef.current) {
+            await backend.discardCandidate(savePath).catch(() => {});
+          }
           throw err;
         }
       }
 
+      if (runId !== compressionRunIdRef.current || controller.signal.aborted) return;
       lastResultRef.current = result;
       setInspectWarnings([]);
       setLastResultInputPaths(inputPaths);
       setLastResultMode(preset.mode);
       setLastResult(result);
     } catch (err) {
-      setErrorMsg(`변환 중 오류가 발생했습니다: ${String(err)}`);
+      if (controller.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+        return;
+      }
+      if (runId === compressionRunIdRef.current) {
+        setErrorMsg(`변환 중 오류가 발생했습니다: ${String(err)}`);
+      }
     } finally {
-      isCompressingRef.current = false;
-      setIsCompressing(false);
+      if (runId === compressionRunIdRef.current) {
+        compressionAbortRef.current = null;
+        isCompressingRef.current = false;
+        setIsCompressing(false);
+      }
     }
   };
 
@@ -710,6 +914,34 @@ export default function App() {
       {/* Header */}
       {!isEmbed && (
       <header className="w-full max-w-[720px] mx-auto flex items-center justify-between shrink-0">
+        {!isDesktop ? (
+          <a
+            href="../"
+            title="에듀PDF 홈으로 돌아가기"
+            className="flex items-center gap-3 group rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+          >
+            <img
+              src="appicon.png"
+              alt="에듀PDF"
+              className="w-10 h-10 rounded-xl shadow-md shadow-indigo-500/20 group-hover:scale-105 transition-transform"
+              draggable={false}
+            />
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="text-xl font-extrabold tracking-tight text-slate-900 group-hover:text-indigo-700 transition-colors">에듀PDF</h1>
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70">
+                  에듀파인 10MB · 품의 5MB
+                </span>
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/80">
+                  웹 로컬 변환
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 mt-0.5">
+                화질은 선명하게, 용량은 일반 10MB · 품의 5MB 미만으로 자동 최적화
+              </p>
+            </div>
+          </a>
+        ) : (
         <div className="flex items-center gap-3">
           <img
             src="appicon.png"
@@ -723,19 +955,24 @@ export default function App() {
               <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70">
                 에듀파인 10MB · 품의 5MB
               </span>
-              {!isDesktop && (
-                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/80">
-                  웹 로컬 변환
-                </span>
-              )}
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
               화질은 선명하게, 용량은 일반 10MB · 품의 5MB 미만으로 자동 최적화
             </p>
           </div>
         </div>
+        )}
 
         <div className="flex items-center gap-2 shrink-0">
+          {!isDesktop && (
+            <a
+              href="../"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-semibold text-slate-600 hover:text-indigo-700 bg-white/90 hover:bg-indigo-50 border border-slate-200/80 hover:border-indigo-200 transition shadow-xs"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>홈으로</span>
+            </a>
+          )}
           {updateInfo?.available && !isUpdateBannerDismissed && !isCompressing && (
             <div className="inline-flex items-center gap-1 pl-2.5 pr-1 py-1 rounded-full bg-indigo-50 border border-indigo-200/80 text-indigo-700 text-xs font-semibold shadow-xs">
               <button
@@ -831,6 +1068,17 @@ export default function App() {
               <p className="text-[11px] text-slate-400 mt-4">
                 원본 화질 보호를 위해 무리사이즈 고화질 압축부터 단계적으로 적용됩니다
               </p>
+              {!isDesktop && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleCancelCompression}
+                  className="mt-4 rounded-xl border-slate-200 text-slate-600 hover:text-slate-900"
+                >
+                  변환 취소
+                </Button>
+              )}
             </div>
           ) : lastResult ? (
             /* STATE 2: Result Complete */
@@ -1019,6 +1267,13 @@ export default function App() {
                   `${activePreset.limitLabel} 미만 자동 맞춤`,
                   "사진 화질 최대 보존",
                   "PDF · 이미지 혼합 병합",
+                  ...(isDesktop
+                    ? []
+                    : webEngineState === "ready"
+                      ? ["오프라인 변환 준비 완료"]
+                      : webEngineState === "loading"
+                        ? ["오프라인 엔진 준비 중..."]
+                        : []),
                 ].map((label) => (
                   <span
                     key={label}
@@ -1029,6 +1284,29 @@ export default function App() {
                   </span>
                 ))}
               </div>
+              {!isDesktop && webEngineState === "error" && (
+                <div role="status" className="flex flex-wrap items-center justify-center gap-2 mt-3 text-[11px] text-amber-700">
+                  <span>오프라인 준비에 실패했습니다. 파일 검사는 계속할 수 있습니다.</span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e?.stopPropagation();
+                      const backend = backendRef.current;
+                      if (backend) {
+                        void backend.preloadEngine?.().catch(() => {});
+                      } else {
+                        // The backend itself failed to load: loading it again
+                        // connects it and starts its offline preparation.
+                        setWebEngineState("loading");
+                        void ensureBackend().catch(() => {});
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-full font-semibold bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 transition"
+                  >
+                    오프라인 준비 다시 시도
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             /* STATE 4: File Queue Ready */

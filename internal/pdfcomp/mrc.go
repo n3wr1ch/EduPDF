@@ -28,10 +28,10 @@ func (s mrcStats) protectedColor(x, y int, chroma, luma uint8) bool {
 }
 
 type mrcSealPatch struct {
-	x, y, w, h         int
-	srcW, srcH         int
-	patchW, patchH     int
-	jpeg               []byte
+	x, y, w, h     int
+	srcW, srcH     int
+	patchW, patchH int
+	jpeg           []byte
 }
 
 type mrcCache struct {
@@ -484,13 +484,13 @@ func acceptMRC(payload int64, jpegLen, origRawLen int) bool {
 }
 
 const (
-	sealMaxPatches      = 6
+	sealMaxPatches       = 6
 	sealMaxPatchLongEdge = 480
-	sealMinChroma       = 45
-	sealMinTilePixels   = 4
-	sealPadPixels       = 4
-	sealMergeGapPixels  = 16
-	sealMinSidePixels   = 16
+	sealMinChroma        = 45
+	sealMinTilePixels    = 4
+	sealPadPixels        = 4
+	sealMergeGapPixels   = 16
+	sealMinSidePixels    = 16
 )
 
 func detectSealROIs(img image.Image, stats mrcStats) []image.Rectangle {

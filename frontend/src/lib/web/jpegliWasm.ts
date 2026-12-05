@@ -3,6 +3,8 @@
  * Uses a minimal 4-function wasi_snapshot_preview1 shim with zero external runtime dependencies.
  */
 
+import { sha256Hex } from "./sha256";
+
 export interface JpegliExports {
   memory: WebAssembly.Memory;
   _initialize: () => void;
@@ -25,6 +27,42 @@ export interface JpegliExports {
   ) => number;
 }
 
+/**
+ * SHA-256 (hex) of the decompressed jpegli.wasm this web build bundled,
+ * injected by vite.config.ts (see engineAssets.ts). Undefined outside a web
+ * build, where only the module checks apply.
+ */
+declare const __EDUPDF_ENGINE_ASSET_HASHES__: { jpegliWasm?: string } | undefined;
+
+function bundledJpegliHash(): string | undefined {
+  const hashes = typeof __EDUPDF_ENGINE_ASSET_HASHES__ !== "undefined" ? __EDUPDF_ENGINE_ASSET_HASHES__ : undefined;
+  const value = hashes?.jpegliWasm;
+  return typeof value === "string" && value ? value : undefined;
+}
+
+/** Every export encodeRGBAWithExports and instantiateJpegli use, with its kind. */
+const REQUIRED_JPEGLI_EXPORTS: ReadonlyArray<readonly [string, WebAssembly.ImportExportKind]> = [
+  ["memory", "memory"],
+  ["_initialize", "function"],
+  ["malloc", "function"],
+  ["free", "function"],
+  ["encode", "function"],
+];
+
+/**
+ * Rejects a module that compiles but cannot encode (an empty or unrelated
+ * WebAssembly file): without this check it would be committed as the encoder
+ * and fail on every page only when _initialize or encode is first called.
+ */
+export function assertJpegliExports(mod: WebAssembly.Module): void {
+  const kinds = new Map(WebAssembly.Module.exports(mod).map(e => [e.name, e.kind] as const));
+  for (const [name, kind] of REQUIRED_JPEGLI_EXPORTS) {
+    if (kinds.get(name) !== kind) {
+      throw new Error(`jpegli.wasm에 인코더 export(${name}: ${kind})가 없습니다.`);
+    }
+  }
+}
+
 const JCS_RGB = 2; // Configured inside jpegli.wasm as JCS_EXT_RGBA (4 bytes/px).
 export const CHROMA_444 = 0;
 export const CHROMA_420 = 2;
@@ -33,45 +71,129 @@ const MAX_INSTANCE_MEMORY_BYTES = 64 * 1024 * 1024;
 let cachedModulePromise: Promise<WebAssembly.Module> | null = null;
 let simdSupported: boolean | null = null;
 
-async function decompressGzip(response: Response): Promise<ArrayBuffer> {
-  if (typeof DecompressionStream !== "undefined" && response.body) {
-    try {
-      const ds = new DecompressionStream("gzip");
-      return await new Response(response.body.pipeThrough(ds)).arrayBuffer();
-    } catch {
-      // Fall through if the server already transparently decompressed the stream.
+/** Runs a network download and reports each response or body chunk as progress. */
+export type JpegliDownloadTracker = <T>(download: (onProgress: () => void) => Promise<T>) => Promise<T>;
+
+const untrackedDownload: JpegliDownloadTracker = download => download(() => {});
+
+async function readBodyWithProgress(response: Response, onProgress: () => void): Promise<ArrayBuffer> {
+  const reader = response.body?.getReader?.();
+  if (!reader) return response.arrayBuffer();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value?.byteLength) {
+      chunks.push(value);
+      total += value.byteLength;
     }
+    onProgress();
   }
-  return response.arrayBuffer();
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out.buffer;
+}
+
+async function decompressGzip(raw: ArrayBuffer): Promise<ArrayBuffer> {
+  if (!isGzipBytes(new Uint8Array(raw))) {
+    return raw;
+  }
+  if (typeof DecompressionStream === "undefined") {
+    throw new Error("이 브라우저는 gzip WASM 해제를 지원하지 않습니다.");
+  }
+  const ds = new DecompressionStream("gzip");
+  return new Response(new Blob([raw]).stream().pipeThrough(ds)).arrayBuffer();
 }
 
 function isGzipBytes(bytes: Uint8Array): boolean {
   return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
 }
 
-export async function loadJpegliModule(baseUrl: string): Promise<WebAssembly.Module> {
+/**
+ * Loads and compiles jpegli. Only the download runs inside `track`, so an idle
+ * watchdog sees every body chunk; decompression and compilation run outside it.
+ * `revalidating` (engineAssets.ts's revalidatingEngineUrls) lists URLs whose
+ * last response was rejected: they are requested with cache "no-cache", a
+ * failed load adds its URL and a compiled module removes it.
+ */
+export async function loadJpegliModule(
+  baseUrl: string,
+  signal?: AbortSignal,
+  track: JpegliDownloadTracker = untrackedDownload,
+  revalidating?: Set<string>,
+): Promise<WebAssembly.Module> {
   if (!cachedModulePromise) {
-    cachedModulePromise = (async () => {
-      const url = new URL("wasm/jpegli.wasm.gz", baseUrl).href;
-      const resp = await fetch(url);
-      if (!resp.ok) {
-        throw new Error(`jpegli.wasm.gz 로드 실패 (HTTP ${resp.status})`);
+    const downloadAndCompile = async (url: string): Promise<WebAssembly.Module> => {
+      const fetchBytes = async (revalidate: boolean): Promise<Uint8Array> => {
+        const raw = await track(async onProgress => {
+          const resp = await fetch(url, revalidate || revalidating?.has(url) ? { signal, cache: "no-cache" } : { signal });
+          onProgress();
+          if (!resp.ok) {
+            throw new Error(`jpegli.wasm.gz 로드 실패 (HTTP ${resp.status})`);
+          }
+          return readBodyWithProgress(resp, onProgress);
+        });
+        const buf = await decompressGzip(raw);
+        const bytes = new Uint8Array(buf);
+        if (isGzipBytes(bytes)) {
+          throw new Error("이 브라우저는 gzip WASM 해제를 지원하지 않습니다.");
+        }
+        return bytes;
+      };
+      const expected = bundledJpegliHash();
+      const alreadyRevalidating = !!revalidating?.has(url);
+      let bytes = await fetchBytes(false);
+      if (expected && sha256Hex(bytes) !== expected) {
+        // A previous release (or a damaged body) still fresh in the HTTP cache:
+        // ask the server once; a second mismatch fails like any broken asset.
+        if (!alreadyRevalidating) bytes = await fetchBytes(true);
+        if (alreadyRevalidating || sha256Hex(bytes) !== expected) {
+          throw new Error("jpegli.wasm이 이 웹 화면과 함께 배포된 파일과 다릅니다(이전 배포본이거나 손상된 응답).");
+        }
       }
-      const buf = await decompressGzip(resp);
-      const bytes = new Uint8Array(buf);
-      if (isGzipBytes(bytes)) {
-        throw new Error("이 브라우저는 gzip WASM 해제를 지원하지 않습니다.");
-      }
+      let mod: WebAssembly.Module;
       try {
-        const mod = await WebAssembly.compile(bytes);
-        simdSupported = true;
-        return mod;
+        mod = await WebAssembly.compile(bytes);
       } catch (err) {
         simdSupported = false;
-        cachedModulePromise = null;
+        throw err;
+      }
+      // A module that compiles but lacks the encoder is not committed; it does
+      // not say anything about SIMD support either.
+      assertJpegliExports(mod);
+      simdSupported = true;
+      return mod;
+    };
+    const loading = (async () => {
+      const url = new URL("wasm/jpegli.wasm.gz", baseUrl).href;
+      try {
+        const mod = await downloadAndCompile(url);
+        revalidating?.delete(url);
+        return mod;
+      } catch (err) {
+        // A cached 404/5xx, truncated gzip or invalid module is refetched past the HTTP cache next time.
+        revalidating?.add(url);
         throw err;
       }
     })();
+    cachedModulePromise = loading;
+    const invalidate = () => {
+      if (cachedModulePromise === loading) cachedModulePromise = null;
+    };
+    signal?.addEventListener("abort", invalidate, { once: true });
+    try {
+      return await loading;
+    } catch (err) {
+      invalidate();
+      throw err;
+    } finally {
+      signal?.removeEventListener("abort", invalidate);
+    }
   }
   return cachedModulePromise;
 }
@@ -189,7 +311,8 @@ export class JpegliRunner {
   private mod: WebAssembly.Module | null = null;
   private instance: JpegliExports | null = null;
 
-  constructor(baseUrl: string) {
+  constructor(baseUrl: string, mod?: WebAssembly.Module) {
+    this.mod = mod ?? null;
     this.baseUrl = baseUrl;
   }
 

@@ -1,4 +1,5 @@
-import { CHROMA_420, isJpegliSimdKnownUnsupported } from "./jpegliWasm";
+import JpegliWorker from "./jpegliWorker?worker&inline";
+import { CHROMA_420, isJpegliSimdKnownUnsupported, loadJpegliModule } from "./jpegliWasm";
 
 interface WorkerSlot {
   worker: Worker;
@@ -7,6 +8,7 @@ interface WorkerSlot {
 }
 
 interface PendingJob {
+  module: WebAssembly.Module;
   id: number;
   rgba: Uint8Array;
   width: number;
@@ -68,7 +70,7 @@ export class JpegliWorkerPool {
     return !this.disabled && typeof Worker !== "undefined" && !isJpegliSimdKnownUnsupported();
   }
 
-  encodeRGBA(
+  async encodeRGBA(
     rgba: Uint8Array,
     width: number,
     height: number,
@@ -78,10 +80,13 @@ export class JpegliWorkerPool {
     if (!this.isAvailable()) {
       return Promise.reject(new Error("jpegli 워커 풀을 사용할 수 없습니다."));
     }
+    const module = await loadJpegliModule(this.baseUrl);
+    if (this.disabled) throw new Error("jpegli 워커 풀이 종료되었습니다.");
     return new Promise<Uint8Array>((resolve, reject) => {
       const byteCost = Math.max(1, width * height * 4);
       this.queue.push({
         id: this.nextId++,
+        module,
         rgba,
         width,
         height,
@@ -100,7 +105,7 @@ export class JpegliWorkerPool {
     if (free) return free;
     if (this.slots.length >= this.maxWorkers) return null;
 
-    const worker = new Worker(new URL("./jpegliWorker.ts", import.meta.url), { type: "module" });
+    const worker = new JpegliWorker();
     const slot: WorkerSlot = { worker, busy: false, currentReqId: null };
     worker.addEventListener("message", (event: MessageEvent<WorkerResponse>) => {
       const msg = event.data;
@@ -156,7 +161,16 @@ export class JpegliWorkerPool {
       const budgetAllows = this.inflight.size === 0 || this.inFlightBytes + next.byteCost <= this.maxInFlightBytes;
       if (!budgetAllows) return;
 
-      const slot = this.ensureSlot();
+      let slot: WorkerSlot | null;
+      try {
+        slot = this.ensureSlot();
+      } catch (err) {
+        // The worker could not be created. Reject this job and drop it from the
+        // queue now, so its RGBA is released and never sent with a later job.
+        this.queue.shift();
+        next.reject(err instanceof Error ? err : new Error(String(err)));
+        continue;
+      }
       if (!slot) return;
 
       this.queue.shift();
@@ -165,26 +179,38 @@ export class JpegliWorkerPool {
       this.inFlightBytes += next.byteCost;
       this.inflight.set(next.id, { job: next, slot });
 
-      // Copy into an owned ArrayBuffer so transferring never detaches caller buffers.
-      const copy = new Uint8Array(next.rgba.byteLength);
-      copy.set(next.rgba);
-      slot.worker.postMessage(
-        {
-          type: "encode",
-          id: next.id,
-          baseUrl: this.baseUrl,
-          rgba: copy.buffer,
-          width: next.width,
-          height: next.height,
-          quality: next.quality,
-          chroma: next.chroma,
-        },
-        [copy.buffer],
-      );
+      try {
+        // Copy into an owned ArrayBuffer so transferring never detaches caller buffers.
+        const copy = new Uint8Array(next.rgba.byteLength);
+        copy.set(next.rgba);
+        slot.worker.postMessage(
+          {
+            type: "encode",
+            module: next.module,
+            id: next.id,
+            baseUrl: this.baseUrl,
+            rgba: copy.buffer,
+            width: next.width,
+            height: next.height,
+            quality: next.quality,
+            chroma: next.chroma,
+          },
+          [copy.buffer],
+        );
+      } catch (err) {
+        // Nothing reached the worker, so no reply will free this slot: release
+        // it now, reject only this job and keep dispatching the queue.
+        slot.busy = false;
+        slot.currentReqId = null;
+        this.inflight.delete(next.id);
+        this.inFlightBytes = Math.max(0, this.inFlightBytes - next.byteCost);
+        next.reject(err instanceof Error ? err : new Error(String(err)));
+      }
     }
   }
 
   dispose(): void {
+    this.disabled = true;
     for (const slot of this.slots) {
       slot.worker.terminate();
     }

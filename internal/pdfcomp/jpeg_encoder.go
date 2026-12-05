@@ -101,51 +101,7 @@ func encodeJPEG444WithBackend(img image.Image, quality int) ([]byte, jpegBackend
 	if data, ok := encodeWithPlatformJPEG444(img, q, w, h); ok {
 		return data, jpegBackendJpegli, nil
 	}
-	// Stdlib fallback: image/jpeg writes 4:4:4 baseline when given *image.YCbCr(444).
-	ycbcr := convertImageToYCbCr444(img)
-	var out bytes.Buffer
-	if err := jpeg.Encode(&out, ycbcr, &jpeg.Options{Quality: q}); err != nil {
-		return nil, jpegBackendStdlib, err
-	}
-	return out.Bytes(), jpegBackendStdlib, nil
-}
-
-func convertImageToYCbCr444(img image.Image) *image.YCbCr {
-	b := img.Bounds()
-	w, h := b.Dx(), b.Dy()
-	dst := image.NewYCbCr(image.Rect(0, 0, w, h), image.YCbCrSubsampleRatio444)
-	for y := range h {
-		for x := range w {
-			r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
-			var r8, g8, b8 uint8
-			if a == 0 {
-				r8, g8, b8 = 255, 255, 255
-			} else if a < 0xffff {
-				// Composite over white like normalizeForJpegli.
-				inv := uint32(0xffff - a)
-				r8 = uint8((r*255/0xffff + inv*255/0xffff))
-				g8 = uint8((g*255/0xffff + inv*255/0xffff))
-				b8 = uint8((bl*255/0xffff + inv*255/0xffff))
-			} else {
-				r8, g8, b8 = uint8(r>>8), uint8(g>>8), uint8(bl>>8)
-			}
-			yy, cb, cr := colorRGBToYCbCr(r8, g8, b8)
-			off := y*dst.YStride + x
-			dst.Y[off] = yy
-			dst.Cb[off] = cb
-			dst.Cr[off] = cr
-		}
-	}
-	return dst
-}
-
-func colorRGBToYCbCr(r, g, b uint8) (uint8, uint8, uint8) {
-	// ITU-R BT.601 full-range JPEG conversion matching image/color.RGBToYCbCr.
-	r1, g1, b1 := int32(r), int32(g), int32(b)
-	yy := (19595*r1 + 38470*g1 + 7471*b1 + 1<<15) >> 16
-	cb := ((-11056*r1 - 21712*g1 + 32768*b1 + 1<<15) >> 16) + 128
-	cr := ((32768*r1 - 27440*g1 - 5328*b1 + 1<<15) >> 16) + 128
-	return uint8(max(0, min(255, yy))), uint8(max(0, min(255, cb))), uint8(max(0, min(255, cr)))
+	return nil, jpegBackendStdlib, errors.New("4:4:4 JPEG encoder unavailable")
 }
 
 func normalizeForJpegli(img image.Image) (image.Image, int) {

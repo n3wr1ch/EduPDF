@@ -1,9 +1,13 @@
 import type { main, pdfcomp } from "../../wailsjs/go/models";
-import type { EduPDFBackend, ProgressEvent } from "./backend";
-import type { RasterizeResult } from "./rasterFallback";
-import { getSharedJpegliPool } from "./web/jpegliPool";
+import type { BrowserFileInspection, EduPDFBackend, EngineState, ProgressEvent } from "./backend";
+import { abortPdfJsAssetPreload, preloadPdfJsAssets, type RasterizeResult } from "./rasterFallback";
+import { disposeSharedJpegliPool, getSharedJpegliPool } from "./web/jpegliPool";
 import {
   OPFS_TEMP_PREFIX,
+  acquireOpfsSessionLock,
+  createOpfsSessionId,
+  getOPFSRoot,
+  hasOpfsSessionLock,
   hasSufficientStorageQuota,
   readOPFSFile,
   saveOutputBlob,
@@ -12,6 +16,13 @@ import {
 import { getSharedWasmClient, type WasmInputRef, type WasmPdfOutput } from "./web/wasmClient";
 
 const SUPPORTED_EXT_RE = /\.(pdf|jpe?g|png|bmp|gif|webp|tiff?)$/i;
+
+/**
+ * After the file dialog returns focus to the window, a selection's "change"
+ * event follows almost at once. If none arrives within this time the dialog
+ * was dismissed without a "cancel" event (older engines) and the picker ends.
+ */
+const PICKER_FOCUS_GRACE_MS = 3_000;
 
 interface StoredInput {
   id: string;
@@ -25,6 +36,14 @@ interface StoredOutput {
   opfsKey?: string;
   bytes?: Uint8Array;
   pageCount?: number;
+  originalSize?: number;
+  compressedSize?: number;
+}
+
+interface StoredCandidate {
+  opfsKey?: string;
+  bytes?: Uint8Array;
+  result: pdfcomp.CompressResult;
 }
 
 function base64DataUrlToBytes(dataUrl: string): Uint8Array {
@@ -47,15 +66,55 @@ function rasterResultToBytePages(raster: RasterizeResult): Uint8Array[] {
 
 export function createWebBackend(): EduPDFBackend {
   const client = getSharedWasmClient();
+  const sessionId = createOpfsSessionId();
   const storedInputs = new Map<string, StoredInput>();
   const storedOutputs = new Map<string, StoredOutput>();
-  const candidateSrcs = new Map<string, { opfsKey?: string; bytes?: Uint8Array }>();
+  const candidateSrcs = new Map<string, StoredCandidate>();
   const activePreviewUrls: string[] = [];
   const activeRasterUrls: string[] = [];
   const progressListeners = new Set<(ev: ProgressEvent) => void>();
   let seq = 1;
+  let cancelEpoch = 0;
+  const inFlightOutOpfsKeys = new Set<string>();
+  const checkEpoch = (epoch: number) => {
+    if (epoch !== cancelEpoch) throw new DOMException("변환이 취소되었습니다.", "AbortError");
+  };
 
-  void sweepStaleOPFSEntries();
+  const engineListeners = new Set<(state: EngineState) => void>();
+  let engineState: EngineState = "idle";
+  let preloadGeneration = 0;
+  const setEngineState = (state: EngineState) => {
+    engineState = state;
+    for (const cb of engineListeners) cb(state);
+  };
+  const preloadEngine = async () => {
+    const generation = ++preloadGeneration;
+    setEngineState("loading");
+    try {
+      await Promise.all([client.preload(), preloadPdfJsAssets()]);
+      if (generation === preloadGeneration) setEngineState("ready");
+    } catch (err) {
+      if (generation === preloadGeneration) setEngineState("error");
+      throw err;
+    }
+  };
+  const refreshEngine = () => { void preloadEngine().catch(() => {}); };
+  const recycleIfNeeded = () => {
+    retryPendingOpfsDeletes();
+    if (client.recycleIfNeeded()) refreshEngine();
+  };
+
+  acquireOpfsSessionLock(sessionId);
+  void sweepStaleOPFSEntries(sessionId);
+  // Session-keyed OPFS files are protected from other tabs' sweeps only while
+  // this session holds its Web Lock. Without Web Locks, or while the request is
+  // refused or still pending, keep data in File/memory. A key is issued only
+  // when the OPFS root opens now: without storage.getDirectory, or when it is
+  // refused, nothing could be written, so no key may enter the delete retries.
+  const canStageInOpfs = async (expectedBytes: number) =>
+    hasOpfsSessionLock(sessionId)
+    && await hasSufficientStorageQuota(expectedBytes)
+    && await getOPFSRoot() !== null;
 
   const emitProgress = (percent: number, message: string) => {
     for (const cb of progressListeners) {
@@ -63,9 +122,67 @@ export function createWebBackend(): EduPDFBackend {
     }
   };
 
-  const nextOpfsKey = (prefix: string) => `${OPFS_TEMP_PREFIX}${prefix}-${seq++}`;
+  const nextOpfsKey = (prefix: string) => `${OPFS_TEMP_PREFIX}${sessionId}-${prefix}-${seq++}`;
 
-  const resolveInputRefs = async (inputIds: string[]): Promise<{ refs: WasmInputRef[]; totalBytes: number }> => {
+  const isOpfsKeyReferenced = (key: string): boolean => {
+    for (const item of storedInputs.values()) {
+      if (item.opfsKey === key) return true;
+    }
+    for (const out of storedOutputs.values()) {
+      if (out.opfsKey === key) return true;
+    }
+    for (const cand of candidateSrcs.values()) {
+      if (cand.opfsKey === key) return true;
+    }
+    return false;
+  };
+
+  // Keys whose removal failed after the initial lock backoff (a handle closed
+  // late). They are retried at idle points, cleanup and the start of new work.
+  const undeletedOpfsKeys = new Set<string>();
+  const deletingOpfsKeys = new Set<string>();
+  const deleteOpfsKey = (key: string) => {
+    if (deletingOpfsKeys.has(key)) return;
+    deletingOpfsKeys.add(key);
+    void Promise.resolve()
+      .then(() => client.deleteOpfsFile(key))
+      .then(removed => removed !== false, () => false)
+      .then(removed => {
+        deletingOpfsKeys.delete(key);
+        if (removed || isOpfsKeyReferenced(key)) undeletedOpfsKeys.delete(key);
+        else undeletedOpfsKeys.add(key);
+      });
+  };
+  const safeDeleteOpfsKey = (key?: string) => {
+    if (key && !isOpfsKeyReferenced(key)) {
+      deleteOpfsKey(key);
+    }
+  };
+  function retryPendingOpfsDeletes() {
+    for (const key of Array.from(undeletedOpfsKeys)) {
+      if (isOpfsKeyReferenced(key) || inFlightOutOpfsKeys.has(key)) {
+        undeletedOpfsKeys.delete(key);
+        continue;
+      }
+      deleteOpfsKey(key);
+    }
+  }
+
+  const withOutputKey = async <T>(prefix: string, useOpfs: boolean, run: (key?: string) => Promise<T>) => {
+    retryPendingOpfsDeletes();
+    const key = useOpfs ? nextOpfsKey(prefix) : undefined;
+    if (key) inFlightOutOpfsKeys.add(key);
+    try {
+      return await run(key);
+    } finally {
+      if (key) {
+        inFlightOutOpfsKeys.delete(key);
+        safeDeleteOpfsKey(key);
+      }
+    }
+  };
+
+  const resolveInputRefs = async (inputIds: string[], epoch = cancelEpoch): Promise<{ refs: WasmInputRef[]; totalBytes: number }> => {
     const refs: WasmInputRef[] = [];
     let totalBytes = 0;
     for (const id of inputIds) {
@@ -78,6 +195,7 @@ export function createWebBackend(): EduPDFBackend {
         refs.push({ name: entry.name, opfsKey: entry.opfsKey });
       } else {
         const buf = await entry.file.arrayBuffer();
+        checkEpoch(epoch);
         refs.push({ name: entry.name, data: buf });
       }
     }
@@ -99,21 +217,32 @@ export function createWebBackend(): EduPDFBackend {
 
   const releaseOutput = (key: string) => {
     const prev = storedOutputs.get(key);
-    if (prev?.opfsKey) {
-      void client.deleteOpfsFile(prev.opfsKey);
-    }
     storedOutputs.delete(key);
+    safeDeleteOpfsKey(prev?.opfsKey);
+  };
+
+  const clearCandidate = (key: string) => {
+    const prev = candidateSrcs.get(key);
+    if (prev) releaseOutput(key);
+    candidateSrcs.delete(key);
+    safeDeleteOpfsKey(prev?.opfsKey);
   };
 
   const recordOutput = (name: string, wasmOut: WasmPdfOutput, fallbackFileName?: string): pdfcomp.CompressResult => {
-    releaseOutput(name);
+    const prev = storedOutputs.get(name);
     const res = wasmOut.result as pdfcomp.CompressResult;
     storedOutputs.set(name, {
       name: fallbackFileName ?? name,
       opfsKey: wasmOut.opfsKey,
       bytes: wasmOut.pdfBytes,
       pageCount: res.pageCount,
+      originalSize: res.originalSize,
+      compressedSize: res.compressedSize,
     });
+    if (wasmOut.opfsKey) inFlightOutOpfsKeys.delete(wasmOut.opfsKey);
+    if (prev?.opfsKey && prev.opfsKey !== wasmOut.opfsKey) {
+      safeDeleteOpfsKey(prev.opfsKey);
+    }
     return { ...res, outputPath: name };
   };
 
@@ -124,32 +253,53 @@ export function createWebBackend(): EduPDFBackend {
     }
   };
 
-  const inspectFileList = async (files: File[]): Promise<main.FileInspection> => {
+  // Browser Files carry no directory, so two excluded files may share a name.
+  // Give each File object its own stable web id ("web:file-<id>/<name>"), so
+  // re-inspecting the same File reuses its exclusion key; the UI shows the name.
+  const webFileIds = new WeakMap<File, number>();
+  let webFileSeq = 1;
+  const excludedId = (file: File) => {
+    let fileId = webFileIds.get(file);
+    if (fileId === undefined) {
+      fileId = webFileSeq++;
+      webFileIds.set(file, fileId);
+    }
+    return `web:file-${fileId}/${file.name}`;
+  };
+
+  const inspectFileList = async (files: File[]): Promise<BrowserFileInspection> => {
     if (files.length === 0) {
       throw new Error("추가할 파일이 없습니다");
     }
 
+    retryPendingOpfsDeletes();
+    // After a failed offline preparation, choosing files retries it in the
+    // background; inspection itself needs only the Go client.
+    if (engineState === "error") refreshEngine();
     emitProgress(2, "로컬 PDF 엔진 준비 중...");
     await client.preload();
 
     const validFiles: pdfcomp.PDFFileInfo[] = [];
     const warnings: string[] = [];
     const excluded: Array<{ path: string; message: string }> = [];
+    // Exclusion keys of File objects that failed earlier and succeed now.
+    const clearedExclusionPaths: string[] = [];
     let firstErr: Error | null = null;
 
     for (const file of files) {
       if (!SUPPORTED_EXT_RE.test(file.name)) {
         const msg = `지원하지 않는 파일 형식입니다 (${file.name})`;
         warnings.push(msg);
-        excluded.push({ path: file.name, message: msg });
+        excluded.push({ path: excludedId(file), message: msg });
         continue;
       }
 
+      let opfsKey: string | undefined;
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
         const id = `web:${seq++}/${file.name}`;
-        const canOpfs = await hasSufficientStorageQuota(bytes.byteLength);
-        const opfsKey = canOpfs ? nextOpfsKey("in") : undefined;
+        const canOpfs = await canStageInOpfs(bytes.byteLength);
+        opfsKey = canOpfs ? nextOpfsKey("in") : undefined;
         const { info, storedOpfs } = await client.inspectFile(file.name, bytes, opfsKey);
         const typedInfo = info as pdfcomp.PDFFileInfo;
         storedInputs.set(id, {
@@ -158,13 +308,21 @@ export function createWebBackend(): EduPDFBackend {
           file,
           opfsKey: storedOpfs ? opfsKey : undefined,
         });
+        if (storedOpfs) opfsKey = undefined; // storedInputs now owns the key.
         validFiles.push({ ...typedInfo, path: id, name: file.name });
+        const previousId = webFileIds.get(file);
+        if (previousId !== undefined) clearedExclusionPaths.push(`web:file-${previousId}/${file.name}`);
       } catch (err) {
         const e = err instanceof Error ? err : new Error(String(err));
         if (!firstErr) firstErr = e;
         warnings.push(e.message);
-        excluded.push({ path: file.name, message: e.message });
+        excluded.push({ path: excludedId(file), message: e.message });
+      } finally {
+        safeDeleteOpfsKey(opfsKey);
       }
+      // Recycle between files so a high-heap worker does not take the next
+      // (possibly large) file of the same batch.
+      recycleIfNeeded();
     }
 
     if (validFiles.length === 0) {
@@ -172,7 +330,9 @@ export function createWebBackend(): EduPDFBackend {
       throw new Error("유효한 PDF 또는 이미지(JPG·PNG·WebP·BMP·TIFF·GIF) 파일만 추가할 수 있습니다");
     }
 
-    return { files: validFiles, warnings, excluded } as main.FileInspection;
+    const inspection = { files: validFiles, warnings, excluded } as BrowserFileInspection;
+    if (clearedExclusionPaths.length > 0) inspection.clearedExclusionPaths = clearedExclusionPaths;
+    return inspection;
   };
 
   return {
@@ -200,13 +360,39 @@ export function createWebBackend(): EduPDFBackend {
         input.multiple = true;
         input.accept = ".pdf,.jpg,.jpeg,.png,.bmp,.gif,.webp,.tif,.tiff";
         let settled = false;
+        let changed = false;
+        let focusTimer: ReturnType<typeof setTimeout> | undefined;
+        let onChange: () => void = () => {};
+        let onCancel: () => void = () => {};
+        const stopWatchingFocus = () => {
+          window.removeEventListener("focus", onFocus);
+          if (focusTimer !== undefined) clearTimeout(focusTimer);
+          focusTimer = undefined;
+        };
         const finish = (fn: () => void) => {
           if (settled) return;
           settled = true;
+          stopWatchingFocus();
+          // A dialog that answers after this picker gave up (focus timeout)
+          // must not inspect or stage files no caller will ever receive.
+          input.removeEventListener("change", onChange);
+          input.removeEventListener("cancel", onCancel);
           input.remove();
           fn();
         };
-        input.addEventListener("change", () => {
+        // Safety net: a dialog dismissed without "change" or "cancel" would
+        // otherwise leave this promise pending forever.
+        function onFocus() {
+          if (focusTimer !== undefined) clearTimeout(focusTimer);
+          focusTimer = setTimeout(() => {
+            if (!changed) finish(() => resolve(null));
+          }, PICKER_FOCUS_GRACE_MS);
+        }
+        window.addEventListener("focus", onFocus);
+        onChange = () => {
+          if (settled) return;
+          changed = true;
+          stopWatchingFocus();
           const list = input.files ? Array.from(input.files) : [];
           if (list.length === 0) {
             finish(() => resolve(null));
@@ -215,8 +401,10 @@ export function createWebBackend(): EduPDFBackend {
           inspectFileList(list)
             .then((res) => finish(() => resolve(res)))
             .catch((err) => finish(() => reject(err)));
-        });
-        input.addEventListener("cancel", () => finish(() => resolve(null)));
+        };
+        onCancel = () => finish(() => resolve(null));
+        input.addEventListener("change", onChange);
+        input.addEventListener("cancel", onCancel);
         input.click();
       });
     },
@@ -226,43 +414,83 @@ export function createWebBackend(): EduPDFBackend {
     inspectBrowserFiles: (files) => inspectFileList(Array.from(files)),
     selectSavePath: async (defaultName: string) => defaultName,
     async compressAndMerge(inputPaths, savePath, targetBytes) {
+      const epoch = cancelEpoch;
+      clearCandidate(savePath);
       emitProgress(5, "로컬 PDF 엔진 준비 중...");
       await client.preload();
+      checkEpoch(epoch);
       const { refs, totalBytes } = await resolveInputRefs(inputPaths);
-      const canOpfs = await hasSufficientStorageQuota(Math.max(totalBytes, targetBytes));
-      const outOpfsKey = canOpfs ? nextOpfsKey("out") : undefined;
-
-      const out = await client.compressInputs(refs, targetBytes, outOpfsKey, totalBytes, (pct, msg) => {
-        emitProgress(pct, msg);
+      checkEpoch(epoch);
+      const canOpfs = await canStageInOpfs(Math.max(totalBytes, targetBytes));
+      checkEpoch(epoch);
+      return withOutputKey("out", canOpfs, async outOpfsKey => {
+        const out = await client.compressInputs(refs, targetBytes, outOpfsKey, totalBytes, (pct, msg) => {
+          emitProgress(pct, msg);
+        });
+        checkEpoch(epoch);
+        const res = out.result as pdfcomp.CompressResult;
+        if (res.needsRasterFallback && (out.opfsKey || out.pdfBytes)) {
+          candidateSrcs.set(savePath, { opfsKey: out.opfsKey, bytes: out.pdfBytes, result: res });
+        }
+        recycleIfNeeded();
+        return recordOutput(savePath, out, savePath);
       });
-      if (out.opfsKey || out.pdfBytes) {
-        candidateSrcs.set(savePath, { opfsKey: out.opfsKey, bytes: out.pdfBytes });
-      }
-      client.recycleIfNeeded();
-      return recordOutput(savePath, out, savePath);
     },
     async planRasterPages(savePath, targetBytes) {
+      const epoch = cancelEpoch;
       const stored = storedOutputs.get(savePath);
       if (!stored) return null;
       const plan = await client.planRasterPages(stored.opfsKey, stored.bytes, targetBytes);
+      checkEpoch(epoch);
       return plan as pdfcomp.RasterPagePlan;
     },
     async prepareMergedForRaster(inputPaths) {
+      const epoch = cancelEpoch;
       cleanupUrls(activeRasterUrls);
-      const { refs } = await resolveInputRefs(inputPaths);
-      if (refs.length === 1 && storedInputs.get(inputPaths[0])?.name.toLowerCase().endsWith(".pdf")) {
-        const url = URL.createObjectURL(storedInputs.get(inputPaths[0])!.file);
+      const single = inputPaths.length === 1 ? storedInputs.get(inputPaths[0]) : undefined;
+      if (single?.name.toLowerCase().endsWith(".pdf")) {
+        // PDF.js reads a File handle directly; reading its bytes here would
+        // only duplicate the whole input in memory. Prefer the OPFS snapshot
+        // that compression used, so a moved or edited original cannot break
+        // the raster fallback; fall back to the registered File without one.
+        const staged = single.opfsKey ? await readOPFSFile(single.opfsKey) : null;
+        checkEpoch(epoch);
+        const url = URL.createObjectURL(staged ?? single.file);
         activeRasterUrls.push(url);
         return url;
       }
+      const { refs } = await resolveInputRefs(inputPaths);
+      checkEpoch(epoch);
       const merged = await client.mergeInputs(refs, undefined);
+      checkEpoch(epoch);
       const blob = await outputToBlob({ name: "merged.pdf", opfsKey: merged.opfsKey, bytes: merged.pdfBytes });
+      checkEpoch(epoch);
       const url = URL.createObjectURL(blob);
       activeRasterUrls.push(url);
       return url;
     },
     async saveSelectiveRasterPDF(raster, savePath, targetBytes) {
-      const candidate = candidateSrcs.get(savePath) ?? storedOutputs.get(savePath);
+      const epoch = cancelEpoch;
+      const storedOut = storedOutputs.get(savePath);
+      const candidate: StoredCandidate | undefined =
+        candidateSrcs.get(savePath) ??
+        (storedOut
+          ? {
+              opfsKey: storedOut.opfsKey,
+              bytes: storedOut.bytes,
+              result: {
+                originalSize: storedOut.originalSize ?? 0,
+                compressedSize: storedOut.compressedSize ?? Number.MAX_SAFE_INTEGER,
+                pageCount: storedOut.pageCount ?? 0,
+                outputPath: savePath,
+                targetBytes,
+                passes: 0,
+                usedDPI: 0,
+                usedQuality: 0,
+                needsRasterFallback: true,
+              } as pdfcomp.CompressResult,
+            }
+          : undefined);
       if (!candidate) {
         throw new Error("선별 교체할 원본 PDF 데이터를 찾을 수 없습니다.");
       }
@@ -272,61 +500,95 @@ export function createWebBackend(): EduPDFBackend {
         jpeg: bytePages[idx],
         dim: raster.pageDims[idx],
       }));
-      const canOpfs = await hasSufficientStorageQuota(targetBytes);
-      const outOpfsKey = canOpfs ? nextOpfsKey("sel") : undefined;
-      const prevRes = storedOutputs.get(savePath);
-      const origSize = prevRes?.bytes?.byteLength ?? 0;
+      const canOpfs = await canStageInOpfs(targetBytes);
+      checkEpoch(epoch);
+      return withOutputKey("sel", canOpfs, async outOpfsKey => {
+        const origSize = candidate.result.originalSize || storedOut?.originalSize || 0;
 
-      const out = await client.replacePagesWithJPEGs(
-        candidate.opfsKey,
-        candidate.bytes,
-        reps,
-        origSize,
-        targetBytes,
-        outOpfsKey,
-      );
-      const res = out.result as pdfcomp.CompressResult;
-      if (res.needsRasterFallback) {
-        if (out.opfsKey) void client.deleteOpfsFile(out.opfsKey);
-        return { saved: false, reason: "선별 교체 후에도 목표 용량을 초과했습니다." } as main.SelectiveRasterResult;
-      }
-      const recorded = recordOutput(savePath, out, savePath);
-      candidateSrcs.delete(savePath);
-      cleanupUrls(activeRasterUrls);
-      client.recycleIfNeeded();
-      return { saved: true, result: recorded, reason: "" } as main.SelectiveRasterResult;
+        const out = await client.replacePagesWithJPEGs(
+          candidate.opfsKey,
+          candidate.bytes,
+          reps,
+          origSize,
+          targetBytes,
+          outOpfsKey,
+        );
+        checkEpoch(epoch);
+        const res = out.result as pdfcomp.CompressResult;
+        if (res.needsRasterFallback) {
+          if (res.compressedSize > 0 && res.compressedSize < candidate.result.compressedSize) {
+            const prevCand = candidateSrcs.get(savePath);
+            candidateSrcs.set(savePath, { opfsKey: out.opfsKey, bytes: out.pdfBytes, result: res });
+            if (prevCand?.opfsKey && prevCand.opfsKey !== out.opfsKey) {
+              safeDeleteOpfsKey(prevCand.opfsKey);
+            }
+            recordOutput(savePath, out, savePath);
+          }
+          return { saved: false, reason: "선별 교체 후에도 목표 용량을 초과했습니다." } as main.SelectiveRasterResult;
+        }
+        candidateSrcs.delete(savePath);
+        const recorded = recordOutput(savePath, out, savePath);
+        safeDeleteOpfsKey(candidate.opfsKey);
+        cleanupUrls(activeRasterUrls);
+        recycleIfNeeded();
+        return { saved: true, result: recorded, reason: "" } as main.SelectiveRasterResult;
+      });
     },
     async saveRasterizedPDF(raster, savePath, originalSize, targetBytes) {
+      const epoch = cancelEpoch;
+      const candidate = candidateSrcs.get(savePath);
+      const effectiveOrigSize = candidate?.result.originalSize || originalSize;
       const bytePages = rasterResultToBytePages(raster);
-      const canOpfs = await hasSufficientStorageQuota(targetBytes);
-      const outOpfsKey = canOpfs ? nextOpfsKey("rast") : undefined;
-      const out = await client.buildPDFFromJPEGs(bytePages, raster.pageDims, originalSize, targetBytes, outOpfsKey);
-      const recorded = recordOutput(savePath, out, savePath);
-      candidateSrcs.delete(savePath);
-      cleanupUrls(activeRasterUrls);
-      client.recycleIfNeeded();
-      return recorded;
+      const canOpfs = await canStageInOpfs(targetBytes);
+      checkEpoch(epoch);
+      return withOutputKey("rast", canOpfs, async outOpfsKey => {
+        const out = await client.buildPDFFromJPEGs(bytePages, raster.pageDims, effectiveOrigSize, targetBytes, outOpfsKey);
+        checkEpoch(epoch);
+        const res = out.result as pdfcomp.CompressResult;
+
+        let recorded: pdfcomp.CompressResult;
+        if (candidate && candidate.result.compressedSize > 0 && candidate.result.compressedSize <= res.compressedSize) {
+          candidateSrcs.delete(savePath);
+          recorded = recordOutput(
+            savePath,
+            { opfsKey: candidate.opfsKey, pdfBytes: candidate.bytes, result: candidate.result, heapSys: out.heapSys },
+            savePath,
+          );
+        } else {
+          candidateSrcs.delete(savePath);
+          recorded = recordOutput(savePath, out, savePath);
+          safeDeleteOpfsKey(candidate?.opfsKey);
+        }
+        cleanupUrls(activeRasterUrls);
+        recycleIfNeeded();
+        return recorded;
+      });
     },
     async discardCandidate(savePath) {
-      candidateSrcs.delete(savePath);
+      clearCandidate(savePath);
       cleanupUrls(activeRasterUrls);
+      retryPendingOpfsDeletes();
     },
     async createPreview(inputPaths, targetBytes) {
       cleanupUrls(activePreviewUrls);
       emitProgress(5, "미리보기 생성 중...");
       await client.preload();
-      const { refs, totalBytes } = await resolveInputRefs(inputPaths);
-      const merged = await client.mergeInputs(refs, undefined);
+      const mergeRefs = await resolveInputRefs(inputPaths);
+      const merged = await client.mergeInputs(mergeRefs.refs, undefined);
       const origBlob = await outputToBlob({ name: "orig.pdf", opfsKey: merged.opfsKey, bytes: merged.pdfBytes });
-      const compOut = await client.compressInputs(refs, targetBytes, undefined, totalBytes, (pct, msg) => {
+      safeDeleteOpfsKey(merged.opfsKey);
+
+      const compRefs = await resolveInputRefs(inputPaths);
+      const compOut = await client.compressInputs(compRefs.refs, targetBytes, undefined, compRefs.totalBytes, (pct, msg) => {
         emitProgress(pct, msg);
       });
       const compBlob = await outputToBlob({ name: "comp.pdf", opfsKey: compOut.opfsKey, bytes: compOut.pdfBytes });
+      safeDeleteOpfsKey(compOut.opfsKey);
       const origUrl = URL.createObjectURL(origBlob);
       const compUrl = URL.createObjectURL(compBlob);
       activePreviewUrls.push(origUrl, compUrl);
       const res = compOut.result as pdfcomp.CompressResult;
-      client.recycleIfNeeded();
+      recycleIfNeeded();
       return {
         origUrl,
         compUrl,
@@ -353,6 +615,8 @@ export function createWebBackend(): EduPDFBackend {
       const origUrl = URL.createObjectURL(origBlob);
       const compUrl = URL.createObjectURL(compBlob);
       activePreviewUrls.push(origUrl, compUrl);
+      // The merge result now lives in a Blob; release a high-heap worker.
+      recycleIfNeeded();
       return {
         origUrl,
         compUrl,
@@ -368,6 +632,7 @@ export function createWebBackend(): EduPDFBackend {
     },
     async cleanupPreview() {
       cleanupUrls(activePreviewUrls);
+      recycleIfNeeded();
     },
     async openOrSaveOutput(outputPath) {
       const out = storedOutputs.get(outputPath);
@@ -380,27 +645,56 @@ export function createWebBackend(): EduPDFBackend {
     disposeInputs(paths) {
       for (const p of paths) {
         const entry = storedInputs.get(p);
-        if (entry?.opfsKey) {
-          void client.deleteOpfsFile(entry.opfsKey);
-        }
         storedInputs.delete(p);
+        safeDeleteOpfsKey(entry?.opfsKey);
       }
       if (storedInputs.size === 0) {
+        for (const k of Array.from(candidateSrcs.keys())) {
+          clearCandidate(k);
+        }
         for (const k of Array.from(storedOutputs.keys())) {
           releaseOutput(k);
         }
-        candidateSrcs.clear();
         cleanupUrls(activePreviewUrls);
         cleanupUrls(activeRasterUrls);
-        client.recycleIfNeeded();
+        recycleIfNeeded();
       }
+      retryPendingOpfsDeletes();
+    },
+    disposeOutputs(paths) {
+      for (const path of paths) {
+        clearCandidate(path);
+        releaseOutput(path);
+      }
+      retryPendingOpfsDeletes();
     },
     getRasterOptions() {
+      if (!client.hasJpegliModule) return undefined;
       const pool = getSharedJpegliPool();
       if (!pool.isAvailable()) return undefined;
       return {
         encodeRGBA: (rgba, width, height, quality) => pool.encodeRGBA(rgba, width, height, quality),
       };
+    },
+    preloadEngine,
+    subscribeEngineState(cb) {
+      engineListeners.add(cb);
+      cb(engineState);
+      return () => { engineListeners.delete(cb); };
+    },
+    async cancelCompression() {
+      cancelEpoch++;
+      client.cancelActive("변환이 취소되었습니다.");
+      disposeSharedJpegliPool();
+      for (const key of inFlightOutOpfsKeys) safeDeleteOpfsKey(key);
+      inFlightOutOpfsKeys.clear();
+      // Restart a stalled PDF.js preload too, instead of waiting on its promise.
+      abortPdfJsAssetPreload();
+      refreshEngine();
+      cleanupUrls(activeRasterUrls);
+      for (const k of Array.from(candidateSrcs.keys())) {
+        clearCandidate(k);
+      }
     },
   };
 }

@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
+const { existsSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const test = require("node:test");
 const { gunzipSync } = require("node:zlib");
@@ -15,7 +15,9 @@ const jpegliMod = {};
 loadJpegliWasm(() => ({}), jpegliMod);
 
 test("JpegliWasmEncodesRGBAToValidBaselineJPEG", async () => {
-  const gzPath = join(__dirname, "../../build/wasm/jpegli.wasm.gz");
+  const buildGz = join(__dirname, "../../build/wasm/jpegli.wasm.gz");
+  const docsGz = join(__dirname, "../../docs/app/wasm/jpegli.wasm.gz");
+  const gzPath = existsSync(buildGz) ? buildGz : docsGz;
   const wasmBytes = gunzipSync(readFileSync(gzPath));
   const compiled = await WebAssembly.compile(wasmBytes);
   const exports = await jpegliMod.instantiateJpegli(compiled);
