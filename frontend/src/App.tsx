@@ -194,6 +194,9 @@ export default function App() {
 
   const [lastResultInputPaths, setLastResultInputPaths] = useState<string[]>([]);
   const [webEngineState, setWebEngineState] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [engineToast, setEngineToast] = useState<"ready" | "error" | null>(null);
+  const prevWebEngineStateRef = useRef<"idle" | "loading" | "ready" | "error">("idle");
+  const webEngineStateRef = useRef<"idle" | "loading" | "ready" | "error">("idle");
   const backendRef = useRef<EduPDFBackend | null>(getSyncDesktopBackendIfAvailable());
   const [isDesktop, setIsDesktop] = useState(() => backendRef.current?.isDesktop ?? false);
   const filesRef = useRef<PDFFileItem[]>([]);
@@ -218,6 +221,20 @@ export default function App() {
   /** Connects a backend loaded after mount (subscriptions, offline preload). */
   const connectBackendRef = useRef<((backend: EduPDFBackend) => void) | null>(null);
 
+  const applyWebEngineState = (next: "idle" | "loading" | "ready" | "error") => {
+    const prev = prevWebEngineStateRef.current;
+    prevWebEngineStateRef.current = next;
+    webEngineStateRef.current = next;
+    setWebEngineState(next);
+    if (next === "ready" && prev !== "ready") {
+      setEngineToast("ready");
+    } else if (next === "error" && prev !== "error") {
+      setEngineToast("error");
+    } else if (next === "loading") {
+      setEngineToast((curr) => (curr === "error" ? null : curr));
+    }
+  };
+
   const ensureBackend = async (): Promise<EduPDFBackend> => {
     if (backendRef.current) return backendRef.current;
     let b: EduPDFBackend;
@@ -226,7 +243,7 @@ export default function App() {
     } catch (err) {
       // The web backend chunk failed to load: show the offline-preparation
       // retry; the retry button, file picker and drop load it again.
-      if (!backendRef.current) setWebEngineState("error");
+      if (!backendRef.current) applyWebEngineState("error");
       throw err;
     }
     if (!backendRef.current) {
@@ -461,7 +478,7 @@ export default function App() {
         .catch(() => {});
 
       if (!backend.isDesktop && backend.preloadEngine) {
-        if (backend.subscribeEngineState) offEngineState = backend.subscribeEngineState(setWebEngineState);
+        if (backend.subscribeEngineState) offEngineState = backend.subscribeEngineState(applyWebEngineState);
         void backend.preloadEngine().catch(() => {});
       }
 
@@ -866,6 +883,18 @@ export default function App() {
     }
   };
 
+  const handleRetryOfflineEngine = () => {
+    const backend = backendRef.current;
+    if (backend) {
+      void backend.preloadEngine?.().catch(() => {});
+    } else {
+      // The backend itself failed to load: loading it again
+      // connects it and starts its offline preparation.
+      applyWebEngineState("loading");
+      void ensureBackend().catch(() => {});
+    }
+  };
+
   const isPassed = lastResult !== null && lastResult.compressedSize <= resultPreset.safeBytes && !lastResult.needsRasterFallback;
   const isOverSafeTarget = totalOriginalSize > activePreset.safeBytes;
   const isOverHardLimit = totalOriginalSize >= activePreset.limitBytes;
@@ -878,6 +907,17 @@ export default function App() {
       new URLSearchParams(window.location.search).get("embed") === "1",
     [isDesktop],
   );
+  const isStandaloneWeb = !isDesktop && !isEmbed;
+  const containerWidthClass = isStandaloneWeb ? "max-w-[860px]" : "max-w-[720px]";
+
+  useEffect(() => {
+    if (engineToast !== "ready") return;
+    const timer = window.setTimeout(() => {
+      setEngineToast((curr) => (curr === "ready" ? null : curr));
+    }, 4000);
+    return () => window.clearTimeout?.(timer);
+  }, [engineToast]);
+
   useEffect(() => {
     if (!isEmbed || typeof window === "undefined" || window.parent === window) return;
     window.parent.postMessage(
@@ -885,6 +925,36 @@ export default function App() {
       window.location.origin,
     );
   }, [isEmbed, isPreviewOpen]);
+
+  useEffect(() => {
+    if (!isEmbed || typeof window === "undefined" || window.parent === window) return;
+    window.parent.postMessage(
+      { type: "edupdf-engine-state", state: webEngineState },
+      window.location.origin,
+    );
+  }, [isEmbed, webEngineState]);
+
+  useEffect(() => {
+    if (!isEmbed || typeof window === "undefined") return;
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data as { type?: string } | null;
+      if (!data) return;
+      if (data.type === "edupdf-embed-preview-close") {
+        invalidatePreview();
+      } else if (data.type === "edupdf-engine-retry") {
+        handleRetryOfflineEngine();
+      } else if (data.type === "edupdf-embed-hello" && window.parent !== window) {
+        window.parent.postMessage(
+          { type: "edupdf-engine-state", state: webEngineStateRef.current },
+          window.location.origin,
+        );
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [isEmbed]);
+
   const warningMessage = useMemo(() => formatInspectionWarnings(inspectWarnings), [inspectWarnings]);
   const alertMessage = [errorMsg, warningMessage].filter(Boolean).join("\n");
 
@@ -893,7 +963,9 @@ export default function App() {
       className={
         isEmbed
           ? "relative h-screen w-full overflow-hidden flex flex-col bg-white p-0"
-          : "relative h-screen w-full overflow-hidden flex flex-col justify-between px-6 py-4"
+          : isStandaloneWeb
+            ? "relative h-screen w-full overflow-hidden flex flex-col px-6 pt-5 pb-4"
+            : "relative h-screen w-full overflow-hidden flex flex-col justify-between px-6 py-4"
       }
     >
       {/* Full-Window Frosted Drop Overlay */}
@@ -913,7 +985,7 @@ export default function App() {
 
       {/* Header */}
       {!isEmbed && (
-      <header className="w-full max-w-[720px] mx-auto flex items-center justify-between shrink-0">
+      <header className={`w-full ${containerWidthClass} mx-auto flex items-center justify-between shrink-0`}>
         {!isDesktop ? (
           <a
             href="../"
@@ -1019,7 +1091,9 @@ export default function App() {
         className={
           isEmbed
             ? "w-full flex-1 min-h-0 flex flex-col justify-center p-0"
-            : "w-full max-w-[720px] mx-auto flex-1 min-h-0 flex flex-col justify-center py-3"
+            : isStandaloneWeb
+              ? `w-full ${containerWidthClass} mx-auto flex-1 min-h-0 flex flex-col justify-start pt-4 pb-3`
+              : `w-full ${containerWidthClass} mx-auto flex-1 min-h-0 flex flex-col justify-center py-3`
         }
       >
         {alertMessage && (
@@ -1267,13 +1341,6 @@ export default function App() {
                   `${activePreset.limitLabel} 미만 자동 맞춤`,
                   "사진 화질 최대 보존",
                   "PDF · 이미지 혼합 병합",
-                  ...(isDesktop
-                    ? []
-                    : webEngineState === "ready"
-                      ? ["오프라인 변환 준비 완료"]
-                      : webEngineState === "loading"
-                        ? ["오프라인 엔진 준비 중..."]
-                        : []),
                 ].map((label) => (
                   <span
                     key={label}
@@ -1284,29 +1351,6 @@ export default function App() {
                   </span>
                 ))}
               </div>
-              {!isDesktop && webEngineState === "error" && (
-                <div role="status" className="flex flex-wrap items-center justify-center gap-2 mt-3 text-[11px] text-amber-700">
-                  <span>오프라인 준비에 실패했습니다. 파일 검사는 계속할 수 있습니다.</span>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e?.stopPropagation();
-                      const backend = backendRef.current;
-                      if (backend) {
-                        void backend.preloadEngine?.().catch(() => {});
-                      } else {
-                        // The backend itself failed to load: loading it again
-                        // connects it and starts its offline preparation.
-                        setWebEngineState("loading");
-                        void ensureBackend().catch(() => {});
-                      }
-                    }}
-                    className="px-2.5 py-1 rounded-full font-semibold bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 transition"
-                  >
-                    오프라인 준비 다시 시도
-                  </button>
-                </div>
-              )}
             </div>
           ) : (
             /* STATE 4: File Queue Ready */
@@ -1467,9 +1511,50 @@ export default function App() {
         </div>
       </main>
 
+      {/* Standalone Web Offline Readiness Bar */}
+      {isStandaloneWeb && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`w-full ${containerWidthClass} mx-auto mb-2 px-3.5 py-2 rounded-xl border text-xs font-medium flex items-center justify-between gap-3 shrink-0 transition-colors ${
+            webEngineState === "ready"
+              ? "bg-emerald-50/90 border-emerald-200/80 text-emerald-800"
+              : webEngineState === "error"
+                ? "bg-amber-50 border-amber-200 text-amber-800"
+                : "bg-indigo-50/70 border-indigo-200/70 text-indigo-800"
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {webEngineState === "ready" ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            ) : webEngineState === "error" ? (
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+            ) : (
+              <Loader2 className="w-4 h-4 text-indigo-600 animate-spin shrink-0" />
+            )}
+            <span className="truncate">
+              {webEngineState === "ready"
+                ? "오프라인 변환 준비 완료 · 인터넷을 끊어도 내 PC 안에서 그대로 변환됩니다"
+                : webEngineState === "error"
+                  ? "오프라인 준비에 실패했습니다. 파일 검사는 계속할 수 있습니다."
+                  : "오프라인 변환 엔진 준비 중..."}
+            </span>
+          </div>
+          {webEngineState === "error" && (
+            <button
+              type="button"
+              onClick={handleRetryOfflineEngine}
+              className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 shrink-0 transition"
+            >
+              오프라인 준비 다시 시도
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Footer */}
       {!isEmbed && (
-      <footer className="w-full max-w-[720px] mx-auto flex items-center justify-between text-[11px] text-slate-400 shrink-0 pt-1">
+      <footer className={`w-full ${containerWidthClass} mx-auto flex items-center justify-between text-[11px] text-slate-400 shrink-0 pt-1`}>
         <span className="inline-flex items-center gap-1.5">
           <ShieldCheck className="w-3.5 h-3.5 text-slate-400" />
           {isDesktop ? "100% 오프라인 로컬 처리 · 문서 외부 전송 없음" : "100% 브라우저 로컬 처리 · 문서 외부 전송 없음"}
@@ -1556,9 +1641,61 @@ export default function App() {
         onOpenReleasePage={handleOpenReleasePage}
       />
 
+      {/* Offline Engine Toast Notification */}
+      {!isDesktop && engineToast && !isPreviewOpen && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-4 right-4 z-40 max-w-sm rounded-2xl border shadow-lg backdrop-blur-md px-3.5 py-2.5 flex items-start gap-2.5 animate-in fade-in slide-in-from-bottom-2 duration-200 ${
+            engineToast === "ready"
+              ? "bg-emerald-50/95 border-emerald-200 text-emerald-900"
+              : "bg-amber-50/95 border-amber-200 text-amber-900"
+          }`}
+        >
+          {engineToast === "ready" ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+          ) : (
+            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          )}
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-bold leading-tight">
+              {engineToast === "ready" ? "오프라인 변환 준비 완료" : "오프라인 준비 실패"}
+            </p>
+            <p className="text-[11px] opacity-85 mt-0.5 leading-snug">
+              {engineToast === "ready"
+                ? "이제 인터넷을 끊어도 내 PC에서 그대로 변환됩니다."
+                : "네트워크를 확인한 뒤 다시 시도해 주세요."}
+            </p>
+            {engineToast === "error" && (
+              <button
+                type="button"
+                onClick={handleRetryOfflineEngine}
+                className="mt-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 transition"
+              >
+                다시 시도
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setEngineToast(null)}
+            aria-label="알림 닫기"
+            className="p-0.5 rounded-md opacity-60 hover:opacity-100 transition shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Preview Dialog */}
       <Dialog open={isPreviewOpen} onOpenChange={(open) => { if (!open) invalidatePreview(); }}>
-        <DialogContent className="max-w-5xl w-full h-[84vh] flex flex-col">
+        <DialogContent
+          className={
+            isEmbed
+              ? "inset-0 top-0 left-0 translate-x-0 translate-y-0 w-full h-full max-w-none sm:max-w-none rounded-none ring-0 p-4 sm:p-5 flex flex-col gap-3"
+              : "w-[94vw] max-w-[1200px] sm:max-w-[1200px] h-[90vh] p-4 sm:p-5 flex flex-col gap-3"
+          }
+        >
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               품질 비교 미리보기

@@ -3292,3 +3292,83 @@ test("OriginalFileSuccessKeepsDifferentReasonSameNamedExclusion", async () => {
   assert.match(f.app.alert(), /파일 1개를 제외했습니다/);
   assert.deepEqual(f.app.names(), ["ok1.pdf", "ok2.pdf", "별첨.pdf"]);
 });
+
+test("OfflineStatusBarPersistsWithQueuedFilesAndToastTracksTransitions", async () => {
+  let stateListener = null;
+  const preloadCalls = [];
+  const f = pdfJsAssetFixture(() => false, url => pdfJsStub(url));
+  const app = mount({}, {}, {
+    isDesktop: false,
+    preloadEngine: () => {
+      preloadCalls.push(1);
+      return Promise.resolve();
+    },
+    subscribeEngineState: cb => {
+      stateListener = cb;
+      cb("loading");
+      return () => { stateListener = null; };
+    },
+    inspectBrowserFiles: f.backend.inspectBrowserFiles,
+  });
+
+  await flush(10);
+  assert.ok(stateListener, "subscribeEngineState was not registered");
+  assert.match(app.text(), /오프라인 변환 엔진 준비 중/);
+
+  // Queue a file while loading: the status bar must stay visible in file-queue view too.
+  app.webDrop([file("queued.pdf", 1)]);
+  await flush(20);
+  assert.deepEqual(app.names(), ["queued.pdf"]);
+  assert.match(app.text(), /오프라인 변환 엔진 준비 중/);
+
+  // Transition to error: both persistent status bar and toast notice appear.
+  stateListener("error");
+  assert.match(app.text(), /오프라인 준비에 실패했습니다/);
+  assert.match(app.text(), /오프라인 준비 실패/);
+
+  // Clicking the toast retry button triggers preloadEngine.
+  const prevCalls = preloadCalls.length;
+  app.click("다시 시도");
+  assert.equal(preloadCalls.length, prevCalls + 1);
+
+  // Transition to loading then ready: error disappears and ready toast + bar appear.
+  stateListener("loading");
+  assert.doesNotMatch(app.text(), /오프라인 준비 실패/);
+  stateListener("ready");
+  assert.match(app.text(), /오프라인 변환 준비 완료/);
+  assert.match(app.text(), /이제 인터넷을 끊어도 내 PC에서 그대로 변환됩니다/);
+
+  // Dismissing the toast keeps the persistent bottom status bar visible.
+  const closeToast = app.elements().find(n => n.type === "button" && n.props["aria-label"] === "알림 닫기");
+  assert.ok(closeToast, "toast close button not found");
+  closeToast.props.onClick();
+  assert.doesNotMatch(app.text(), /이제 인터넷을 끊어도 내 PC에서 그대로 변환됩니다/);
+  assert.match(app.text(), /오프라인 변환 준비 완료/);
+});
+
+test("PreviewModalAndStandaloneLayoutContracts", () => {
+  const appSrc = readFileSync(join(__dirname, "../src/App.tsx"), "utf8");
+  const previewSrc = readFileSync(join(__dirname, "../src/PdfPreview.tsx"), "utf8");
+  const docsIndex = readFileSync(join(__dirname, "../../docs/index.html"), "utf8");
+
+  // Preview dialog explicitly overrides sm:max-w-sm in both standalone and embed modes.
+  assert.match(appSrc, /sm:max-w-\[1200px\]/);
+  assert.match(appSrc, /sm:max-w-none/);
+
+  // Standalone web mode is top-aligned and wider (860px) while desktop stays 720px.
+  assert.match(appSrc, /isStandaloneWeb \? "max-w-\[860px\]" : "max-w-\[720px\]"/);
+  assert.match(appSrc, /justify-start pt-4 pb-3/);
+
+  // PdfPreview adapts to container width via ResizeObserver and supports zoom & scroll sync.
+  assert.doesNotMatch(previewSrc, /width=\{380\}/);
+  assert.match(previewSrc, /ResizeObserver/);
+  assert.match(previewSrc, /스크롤 동기화/);
+  assert.match(previewSrc, /handlePaneScroll/);
+
+  // Embed frame hides outer chrome during expanded preview and wires engine status sync.
+  assert.match(docsIndex, /\.app-embed-frame\.is-preview-expanded \.app-embed-bar,\s*\.app-embed-frame\.is-preview-expanded \.app-embed-trust\s*\{\s*display:\s*none;/);
+  assert.match(docsIndex, /id="embed-engine-status"/);
+  assert.match(docsIndex, /edupdf-engine-state/);
+  assert.match(docsIndex, /edupdf-engine-retry/);
+  assert.match(docsIndex, /edupdf-embed-preview-close/);
+});
