@@ -829,30 +829,56 @@
       }
 
       .mode-tip {
-        padding: 12px 14px 12px 15px;
-        border-radius: var(--radius-md);
-        background: #f8fafc;
-        border: 1px solid var(--line);
-        border-left: 3px solid var(--primary);
+        display: flex;
+        align-items: flex-start;
+        gap: 11px;
+        padding: 14px 16px;
+        border-radius: 14px;
+        background: #f4f6fa;
         color: var(--muted);
-        font-size: 0.83rem;
-        font-weight: 500;
-        line-height: 1.58;
         word-break: keep-all;
       }
 
-      .mode-tip.is-desktop {
-        border-left-color: #334155;
+      .mode-tip-icon {
+        width: 16px;
+        height: 16px;
+        margin-top: 2px;
+        color: var(--primary);
+        flex-shrink: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
       }
 
-      .mode-tip strong {
-        color: var(--ink);
+      .mode-tip.is-desktop .mode-tip-icon {
+        color: #334155;
+      }
+
+      .mode-tip-content {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        min-width: 0;
+      }
+
+      .mode-tip-title {
+        font-size: 0.82rem;
         font-weight: 700;
+        color: var(--ink);
+        letter-spacing: -0.01em;
+        line-height: 1.4;
+      }
+
+      .mode-tip-body {
+        font-size: 0.82rem;
+        font-weight: 400;
+        line-height: 1.58;
+        color: var(--muted);
       }
 
       .mode-tip code {
         background: var(--surface);
-        border-color: var(--line);
+        border-color: rgba(15, 23, 42, 0.09);
       }
 
       .mode-tags {
@@ -1661,7 +1687,21 @@
               페이지에 접속할 때 변환 도구만 브라우저로 내려받고, 내가 선택한 PDF나 사진은 외부로 전송하지 않은 채 <strong>내 PC 브라우저 안에서 직접 계산</strong>합니다. Mac·공용 PC·학교 컴퓨터에서도 설치 없이 바로 쓸 수 있습니다.
             </p>
             <div class="mode-tip">
-              <strong>직접 확인해 보세요:</strong> 창에 “오프라인 변환 준비 완료” 표시가 뜬 뒤 인터넷을 끊고(랜선 분리 등) PDF를 넣어 보세요. 서버를 쓰지 않기 때문에 그대로 변환·저장됩니다.
+              <span class="mode-tip-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="1" y1="1" x2="23" y2="23" />
+                  <path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55" />
+                  <path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39" />
+                  <path d="M10.71 5.05A16 16 0 0 1 22.58 9" />
+                  <path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88" />
+                  <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
+                  <line x1="12" y1="20" x2="12.01" y2="20" />
+                </svg>
+              </span>
+              <div class="mode-tip-content">
+                <span class="mode-tip-title">직접 확인해 보세요</span>
+                <span class="mode-tip-body">창에 “오프라인 변환 준비 완료” 표시가 뜬 뒤 인터넷을 끊고(랜선 분리 등) PDF를 넣어 보세요. 서버를 쓰지 않기 때문에 그대로 변환·저장됩니다.</span>
+              </div>
             </div>
             <div class="mode-tags">
               <span>설치 불필요</span>
@@ -1716,7 +1756,16 @@
               ZIP 압축을 풀고 <code>에듀PDF.exe</code>를 실행하는 단독 프로그램입니다. 브라우저 메모리 한계 없이 내 PC의 전체 CPU 코어를 쓰기 때문에 수십~수백 쪽 대용량 문서도 훨씬 빠르게 처리합니다.
             </p>
             <div class="mode-tip is-desktop">
-              <strong>완전 폐쇄망 지원:</strong> 인터넷이 아예 연결되지 않은 업무망 PC에서도 <code>에듀PDF.exe</code> 하나만 옮겨두면 평생 오프라인으로 사용할 수 있습니다.
+              <span class="mode-tip-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                  <path d="m9 12 2 2 4-4" />
+                </svg>
+              </span>
+              <div class="mode-tip-content">
+                <span class="mode-tip-title">완전 폐쇄망 지원</span>
+                <span class="mode-tip-body">인터넷이 아예 연결되지 않은 업무망 PC에서도 <code>에듀PDF.exe</code> 하나만 옮겨두면 평생 오프라인으로 사용할 수 있습니다.</span>
+              </div>
             </div>
             <div class="mode-tags">
               <span>초고속 멀티코어 처리</span>
