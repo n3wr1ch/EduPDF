@@ -319,7 +319,7 @@ func openJPEGImportContext(outPath string, dim *types.Dim) (*model.Context, erro
 		return nil, err
 	}
 	defer f.Close()
-	return api.ReadAndValidate(context.Background(), f, conf)
+	return readAndValidatePDF(context.Background(), f, conf)
 }
 
 func appendJPEGPagesToContext(ctx *model.Context, pages []jpegPDFPage, scale float64) error {

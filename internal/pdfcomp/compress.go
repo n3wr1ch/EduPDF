@@ -172,12 +172,11 @@ func countPagesRelaxed(path string) (int, error) {
 	}
 	defer f.Close()
 
-	conf := newRelaxedConfig()
-	return api.PageCount(context.Background(), f, conf)
+	return countPagesReadSeekerRelaxed(f)
 }
 
 func countPagesBytesRelaxed(data []byte) (int, error) {
-	return api.PageCount(context.Background(), bytes.NewReader(data), newRelaxedConfig())
+	return countPagesReadSeekerRelaxed(bytes.NewReader(data))
 }
 
 func passScheduleForTarget(targetBytes int64) []passSpec {
@@ -368,7 +367,7 @@ func MergeFiles(inputPaths []string, outPath string) error {
 
 	conf := newRelaxedConfig()
 	conf.Cmd = model.MERGECREATE
-	return api.MergeCreateFile(context.Background(), resolvedPaths, outPath, false, conf)
+	return mergePDFFiles(context.Background(), resolvedPaths, outPath, conf)
 }
 
 type imageDecodeMode uint8
@@ -621,11 +620,11 @@ func readPDFContext(srcPath string) (*model.Context, error) {
 	}
 	defer f.Close()
 
-	return api.ReadAndValidate(context.Background(), f, newRelaxedConfig())
+	return readAndValidatePDF(context.Background(), f, newRelaxedConfig())
 }
 
 func readPDFContextBytes(data []byte) (*model.Context, error) {
-	return api.ReadAndValidate(context.Background(), bytes.NewReader(data), newRelaxedConfig())
+	return readAndValidatePDF(context.Background(), bytes.NewReader(data), newRelaxedConfig())
 }
 
 func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64, bool) {

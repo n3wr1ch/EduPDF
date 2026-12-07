@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -84,18 +83,9 @@ func MergeBytes(inputs []MemoryInput) ([]byte, error) {
 		return pdfSlices[0], nil
 	}
 
-	readers := make([]io.ReadSeeker, len(pdfSlices))
-	for i, b := range pdfSlices {
-		readers[i] = bytes.NewReader(b)
-	}
-
 	conf := newRelaxedConfig()
 	conf.Cmd = model.MERGECREATE
-	var out bytes.Buffer
-	if err := api.MergeRaw(context.Background(), readers, &out, false, conf); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
+	return mergePDFBuffers(context.Background(), pdfSlices, conf)
 }
 
 // CompressBytesWithTarget merges inputs (if >1) and optimizes under targetBytes entirely in memory.
