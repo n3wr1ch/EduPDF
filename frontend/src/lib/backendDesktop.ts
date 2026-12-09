@@ -36,7 +36,7 @@ import type { AutoResizeWindowOptions, EduPDFBackend, ProgressEvent, UpdateProgr
 const BASE_WINDOW_HEIGHT = 700;
 const MIN_WINDOW_HEIGHT = 620;
 const MAX_AUTO_WINDOW_HEIGHT = 850;
-const QUEUE_FIXED_CHROME_HEIGHT = 500;
+const QUEUE_FIXED_CHROME_HEIGHT = 448;
 const FILE_ROW_HEIGHT = 72;
 const QUEUE_BOTTOM_BUFFER = 20;
 

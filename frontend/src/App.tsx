@@ -151,7 +151,6 @@ interface TargetPreset {
   label: string;
   badgeLabel: string;
   toggleLabel: string;
-  stripDesc: string;
   limitLabel: string;
   safeLabel: string;
   limitBytes: number;
@@ -170,7 +169,6 @@ const TARGET_PRESETS: Record<TargetMode, TargetPreset> = {
     label: "일반 첨부",
     badgeLabel: "10MB 미만",
     toggleLabel: "일반 · 10MB",
-    stripDesc: "일반 에듀파인 첨부 기준 (9.5MiB 이하 안전 맞춤)",
     limitLabel: "10MB",
     safeLabel: "9.5MiB",
     limitBytes: 10_000_000,
@@ -187,7 +185,6 @@ const TARGET_PRESETS: Record<TargetMode, TargetPreset> = {
     label: "품의용",
     badgeLabel: "5MB 미만",
     toggleLabel: "품의 · 5MB",
-    stripDesc: "품의 첨부 기준 (4.75MiB 이하 안전 맞춤)",
     limitLabel: "5MB",
     safeLabel: "4.75MiB",
     limitBytes: 5_000_000,
@@ -1609,14 +1606,9 @@ export default function App() {
             </div>
           ) : (
             <div className="flex flex-col min-h-0">
-              <div className="mb-3 pb-2.5 border-b border-slate-200/80 space-y-2 shrink-0">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold text-slate-900">압축 기준</div>
-                    <div className="text-xs text-slate-500 mt-0.5 truncate">
-                      {activePreset.stripDesc}
-                    </div>
-                  </div>
+              <div className="mb-3 pb-2.5 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 shrink-0">
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-xs font-bold text-slate-700 whitespace-nowrap">압축 기준</span>
                   <div
                     role="radiogroup"
                     aria-label="목표 용량 선택"
@@ -1644,7 +1636,7 @@ export default function App() {
                             invalidatePreview();
                             setTargetMode(mode);
                           }}
-                          className={`relative z-10 px-3 py-1.5 rounded-md text-xs font-semibold tabular-nums whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none ${
+                          className={`relative z-10 px-2.5 py-1 rounded-md text-xs font-semibold tabular-nums whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none ${
                             selected ? activeColor : "text-slate-500 hover:text-slate-900"
                           }`}
                         >
@@ -1655,15 +1647,8 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold text-slate-900">출력 방식</div>
-                    <div className="text-xs text-slate-500 mt-0.5 truncate">
-                      {outputMode === "separate"
-                        ? `파일명 유지 · 전체 총합을 ${activePreset.limitLabel} 미만으로 자동 배분`
-                        : "여러 파일을 순서대로 하나의 PDF로 합쳐서 저장"}
-                    </div>
-                  </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-xs font-bold text-slate-700 whitespace-nowrap">출력 방식</span>
                   <div
                     role="radiogroup"
                     aria-label="출력 방식 선택"
@@ -1689,7 +1674,7 @@ export default function App() {
                           role="radio"
                           aria-checked={selected}
                           onClick={() => handleSelectOutputMode(mode)}
-                          className={`relative z-10 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none ${
+                          className={`relative z-10 px-2.5 py-1 rounded-md text-xs font-semibold whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none ${
                             selected ? "text-indigo-700" : "text-slate-500 hover:text-slate-900"
                           }`}
                         >
