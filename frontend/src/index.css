@@ -1,6 +1,6 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
-@import "@fontsource-variable/geist";
+@import "pretendard/dist/web/variable/pretendardvariable.css";
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -8,7 +8,7 @@
 @layer base {
   .theme {
     --font-heading: var(--font-sans);
-    --font-sans: "Pretendard", "SUIT", "Malgun Gothic", "Apple SD Gothic Neo", "Geist Variable", sans-serif;
+    --font-sans: "Pretendard Variable", "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
   }
   :root {
     --background: oklch(0.98 0.004 265);
@@ -34,7 +34,7 @@
 
   body {
     @apply bg-[#F6F7FB] text-slate-900 antialiased select-none;
-    font-family: "Pretendard", "SUIT", "Malgun Gothic", "Apple SD Gothic Neo", "Geist Variable", system-ui, sans-serif;
+    font-family: "Pretendard Variable", "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
     background-image: radial-gradient(ellipse 85% 45% at 50% -12%, rgba(79, 70, 229, 0.1), transparent);
   }
 }
