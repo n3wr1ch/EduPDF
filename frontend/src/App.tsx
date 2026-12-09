@@ -1606,9 +1606,19 @@ export default function App() {
             </div>
           ) : (
             <div className={isEmbed ? "flex flex-col flex-1 min-h-0" : "flex flex-col min-h-0"}>
-              <div className={`${isEmbed ? "mb-2.5 pb-2" : "mb-3 pb-2.5"} border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 shrink-0`}>
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="text-xs font-bold text-slate-700 whitespace-nowrap">압축 기준</span>
+              <div
+                className={`${
+                  isEmbed ? "mb-2.5 pb-2 gap-x-2 gap-y-1.5" : "mb-3 pb-2.5 gap-x-3 gap-y-2"
+                } border-b border-slate-200/80 flex flex-wrap items-center justify-between shrink-0`}
+              >
+                <div className={`flex items-center ${isEmbed ? "gap-1.5" : "gap-2"} shrink-0`}>
+                  <span
+                    className={`${
+                      isEmbed ? "text-[11px]" : "text-xs"
+                    } font-bold text-slate-700 whitespace-nowrap`}
+                  >
+                    {isEmbed ? "기준" : "압축 기준"}
+                  </span>
                   <div
                     role="radiogroup"
                     aria-label="목표 용량 선택"
@@ -1636,7 +1646,9 @@ export default function App() {
                             invalidatePreview();
                             setTargetMode(mode);
                           }}
-                          className={`relative z-10 px-2.5 py-1 rounded-md text-xs font-semibold tabular-nums whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none ${
+                          className={`relative z-10 ${
+                            isEmbed ? "px-2 py-1 text-[11px]" : "px-2.5 py-1 text-xs"
+                          } rounded-md font-semibold tabular-nums whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none ${
                             selected ? activeColor : "text-slate-500 hover:text-slate-900"
                           }`}
                         >
@@ -1647,8 +1659,14 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="text-xs font-bold text-slate-700 whitespace-nowrap">출력 방식</span>
+                <div className={`flex items-center ${isEmbed ? "gap-1.5" : "gap-2"} shrink-0`}>
+                  <span
+                    className={`${
+                      isEmbed ? "text-[11px]" : "text-xs"
+                    } font-bold text-slate-700 whitespace-nowrap`}
+                  >
+                    {isEmbed ? "출력" : "출력 방식"}
+                  </span>
                   <div
                     role="radiogroup"
                     aria-label="출력 방식 선택"
@@ -1674,7 +1692,9 @@ export default function App() {
                           role="radio"
                           aria-checked={selected}
                           onClick={() => handleSelectOutputMode(mode)}
-                          className={`relative z-10 px-2.5 py-1 rounded-md text-xs font-semibold whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none ${
+                          className={`relative z-10 ${
+                            isEmbed ? "px-2 py-1 text-[11px]" : "px-2.5 py-1 text-xs"
+                          } rounded-md font-semibold whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none ${
                             selected ? "text-indigo-700" : "text-slate-500 hover:text-slate-900"
                           }`}
                         >
