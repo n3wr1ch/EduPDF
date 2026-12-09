@@ -1617,7 +1617,7 @@ export default function App() {
                       isEmbed ? "text-[11px]" : "text-xs"
                     } font-bold text-slate-700 whitespace-nowrap`}
                   >
-                    {isEmbed ? "기준" : "압축 기준"}
+                    압축 기준
                   </span>
                   <div
                     role="radiogroup"
@@ -1665,7 +1665,7 @@ export default function App() {
                       isEmbed ? "text-[11px]" : "text-xs"
                     } font-bold text-slate-700 whitespace-nowrap`}
                   >
-                    {isEmbed ? "출력" : "출력 방식"}
+                    출력 방식
                   </span>
                   <div
                     role="radiogroup"
