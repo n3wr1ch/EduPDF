@@ -1292,7 +1292,7 @@ export default function App() {
         <div
           className={`${
             isEmbed
-              ? "bg-white p-4 flex flex-col flex-1 min-h-0 max-h-full"
+              ? "bg-white px-4 py-3 flex flex-col flex-1 min-h-0 max-h-full"
               : "bg-white/95 backdrop-blur-xl rounded-3xl border border-slate-200/80 shadow-[0_20px_50px_-15px_rgba(79,70,229,0.12)] p-5 flex flex-col max-h-full"
           } ${isFileQueueView ? "overflow-hidden" : "overflow-y-auto custom-scrollbar"}`}
         >
@@ -1605,8 +1605,8 @@ export default function App() {
               </p>
             </div>
           ) : (
-            <div className="flex flex-col min-h-0">
-              <div className="mb-3 pb-2.5 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 shrink-0">
+            <div className={isEmbed ? "flex flex-col flex-1 min-h-0" : "flex flex-col min-h-0"}>
+              <div className={`${isEmbed ? "mb-2.5 pb-2" : "mb-3 pb-2.5"} border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 shrink-0`}>
                 <div className="flex items-center gap-2 shrink-0">
                   <span className="text-xs font-bold text-slate-700 whitespace-nowrap">압축 기준</span>
                   <div
@@ -1752,8 +1752,8 @@ export default function App() {
             </div>
           ) : (
             /* STATE 4: File Queue Ready */
-            <div className="flex flex-col min-h-0">
-              <div className="flex items-center justify-between mb-3 shrink-0">
+            <div className={isEmbed ? "flex flex-col flex-1 min-h-0" : "flex flex-col min-h-0"}>
+              <div className={`flex items-center justify-between ${isEmbed ? "mb-2" : "mb-3"} shrink-0`}>
                 <button
                   type="button"
                   onClick={handleSelectFiles}
@@ -1771,11 +1771,11 @@ export default function App() {
                 </button>
               </div>
 
-              <div className="min-h-0 space-y-2 overflow-y-auto pr-1 custom-scrollbar">
+              <div className={`min-h-0 ${isEmbed ? "flex-1 space-y-1.5" : "space-y-2"} overflow-y-auto pr-1 custom-scrollbar`}>
                 {files.map((fileObj, idx) => (
                   <div
                     key={fileObj.id}
-                    className="group flex items-center justify-between p-3 rounded-xl border border-slate-200/70 bg-slate-50/60 hover:bg-white hover:border-indigo-200 hover:shadow-xs transition-all"
+                    className={`group flex items-center justify-between ${isEmbed ? "px-3 py-2" : "p-3"} rounded-xl border border-slate-200/70 bg-slate-50/60 hover:bg-white hover:border-indigo-200 hover:shadow-xs transition-all`}
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       <span className="w-6 h-6 rounded-lg bg-slate-200/80 text-slate-700 text-xs font-bold flex items-center justify-center shrink-0 tabular-nums">
@@ -1854,7 +1854,7 @@ export default function App() {
               </div>
 
               {/* Edufine Target Bar */}
-              <div className="mt-4 p-3.5 rounded-xl bg-slate-50 border border-slate-200/70 flex items-center justify-between gap-3 shrink-0">
+              <div className={`${isEmbed ? "mt-2.5 px-3 py-2.5" : "mt-4 p-3.5"} rounded-xl bg-slate-50 border border-slate-200/70 flex items-center justify-between gap-3 shrink-0`}>
                 <div className="text-xs text-slate-600 tabular-nums">
                   {isSeparateMulti ? (
                     <>
@@ -1896,11 +1896,11 @@ export default function App() {
               )}
 
               {/* Action Buttons */}
-              <div className="mt-4 flex gap-3 shrink-0">
+              <div className={`${isEmbed ? "mt-2.5" : "mt-4"} flex gap-3 shrink-0`}>
                 {!isSeparateMulti && (
                   <Button
                     variant="outline"
-                    className="h-12 px-5 rounded-xl border-slate-200 hover:bg-slate-50 text-slate-700 gap-2 font-medium"
+                    className={`${isEmbed ? "h-11" : "h-12"} px-5 rounded-xl border-slate-200 hover:bg-slate-50 text-slate-700 gap-2 font-medium`}
                     disabled={isPreviewLoading || isCompressing}
                     onClick={handlePreview}
                   >
@@ -1914,7 +1914,7 @@ export default function App() {
                 )}
 
                 <Button
-                  className={`flex-1 h-12 rounded-xl text-white shadow-lg font-semibold gap-2 text-sm ${
+                  className={`flex-1 ${isEmbed ? "h-11" : "h-12"} rounded-xl text-white shadow-lg font-semibold gap-2 text-sm ${
                     targetMode === "poomui"
                       ? "bg-gradient-to-r from-violet-600 to-purple-600 hover:from-violet-700 hover:to-purple-700 shadow-violet-500/25"
                       : "bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 shadow-indigo-500/25"
