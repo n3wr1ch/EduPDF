@@ -10,6 +10,8 @@ export function CheckForUpdate():Promise<updater.UpdateInfo>;
 
 export function CleanupPreview():Promise<void>;
 
+export function CommitGoCandidate(arg1:string):Promise<pdfcomp.CompressResult>;
+
 export function CompressAndMerge(arg1:Array<string>,arg2:string,arg3:number):Promise<pdfcomp.CompressResult>;
 
 export function CreatePreview(arg1:Array<string>,arg2:number):Promise<main.PreviewResponse>;
@@ -30,6 +32,10 @@ export function OpenOutputFolder(arg1:string):Promise<void>;
 
 export function PlanRasterPages(arg1:string):Promise<pdfcomp.RasterPagePlan>;
 
+export function PlanRasterPagesWithTarget(arg1:string,arg2:number):Promise<pdfcomp.RasterPagePlan>;
+
+export function PrepareBatchOutputDir(arg1:string,arg2:Array<string>,arg3:Array<string>):Promise<main.BatchOutputPlan>;
+
 export function PrepareMergedForRaster(arg1:Array<string>):Promise<string>;
 
 export function SaveRasterizedPDF(arg1:Array<string>,arg2:Array<pdfcomp.PageDim>,arg3:string,arg4:number,arg5:number):Promise<pdfcomp.CompressResult>;
@@ -39,5 +45,7 @@ export function SaveSelectiveRasterPDF(arg1:Array<number>,arg2:Array<string>,arg
 export function SelectPDFFiles():Promise<Array<pdfcomp.PDFFileInfo>>;
 
 export function SelectPDFFilesWithWarnings():Promise<main.FileInspection|null>;
+
+export function SelectSaveDirectory():Promise<string>;
 
 export function SelectSavePath(arg1:string):Promise<string>;

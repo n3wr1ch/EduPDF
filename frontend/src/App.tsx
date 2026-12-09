@@ -38,13 +38,24 @@ import {
   UpdateProgressState,
   UpdateStatus,
 } from "./UpdateDialog";
-import { rasterizePdfToJpegs, rasterizeSelectedPages } from "@/lib/rasterFallback";
+import {
+  rasterizePdfToJpegs,
+  rasterizeSelectedPages,
+  type RasterizeResult,
+  type SelectiveRasterizeResult,
+} from "@/lib/rasterFallback";
 import {
   getBackend,
   getSyncDesktopBackendIfAvailable,
   type BrowserFileInspection,
   type EduPDFBackend,
 } from "./lib/backend";
+import { planBatchOutputNames, type OutputMode } from "./lib/batchBudget";
+import {
+  runSeparateBatchCompression,
+  type BatchCompressionResult,
+  type BatchFileOutcome,
+} from "./lib/batchRunner";
 import type { main, pdfcomp, updater } from "../wailsjs/go/models";
 
 interface PDFFileItem {
@@ -112,6 +123,29 @@ interface ProgressState {
 
 type TargetMode = "general" | "poomui";
 
+type CompressionOutcome =
+  | { kind: "single"; mode: TargetMode; inputPaths: string[]; result: pdfcomp.CompressResult }
+  | { kind: "batch"; mode: TargetMode; inputPaths: string[]; result: BatchCompressionResult };
+
+const OUTPUT_MODE_STORAGE_KEY = "edupdf.outputMode";
+
+function readSavedOutputMode(): OutputMode {
+  try {
+    const saved =
+      typeof localStorage !== "undefined" ? localStorage.getItem(OUTPUT_MODE_STORAGE_KEY) : null;
+    return saved === "separate" ? "separate" : "merge";
+  } catch {
+    return "merge";
+  }
+}
+
+function outcomeOutputPaths(outcome: CompressionOutcome | null): string[] {
+  if (!outcome) return [];
+  return outcome.kind === "single"
+    ? [outcome.result.outputPath]
+    : outcome.result.items.map((item) => item.outputPath);
+}
+
 interface TargetPreset {
   mode: TargetMode;
   label: string;
@@ -124,8 +158,10 @@ interface TargetPreset {
   safeBytes: number;
   rasterTargetBytes: number;
   saveButtonLabel: string;
+  separateSaveButtonLabel: string;
   fileSuffix: string;
   mergedDefaultName: string;
+  batchZipName: string;
 }
 
 const TARGET_PRESETS: Record<TargetMode, TargetPreset> = {
@@ -141,8 +177,10 @@ const TARGET_PRESETS: Record<TargetMode, TargetPreset> = {
     safeBytes: 9_961_472,
     rasterTargetBytes: 9_200_000,
     saveButtonLabel: "에듀파인용(10MB 미만) 압축 저장",
+    separateSaveButtonLabel: "개별 파일 총합(10MB 미만) 압축 저장",
     fileSuffix: "_에듀PDF.pdf",
     mergedDefaultName: "에듀PDF_병합최적화.pdf",
+    batchZipName: "에듀PDF_개별최적화.zip",
   },
   poomui: {
     mode: "poomui",
@@ -156,20 +194,23 @@ const TARGET_PRESETS: Record<TargetMode, TargetPreset> = {
     safeBytes: 4_980_736,
     rasterTargetBytes: 4_450_000,
     saveButtonLabel: "품의용(5MB 미만) 압축 저장",
+    separateSaveButtonLabel: "품의용 개별 총합(5MB 미만) 압축 저장",
     fileSuffix: "_품의용.pdf",
     mergedDefaultName: "에듀PDF_품의용_병합.pdf",
+    batchZipName: "에듀PDF_품의용_개별최적화.zip",
   },
 };
 
 export default function App() {
   const [files, setFiles] = useState<PDFFileItem[]>([]);
   const [targetMode, setTargetMode] = useState<TargetMode>("general");
-  const [lastResultMode, setLastResultMode] = useState<TargetMode>("general");
+  const [outputMode, setOutputMode] = useState<OutputMode>(readSavedOutputMode);
   const [previewMode, setPreviewMode] = useState<TargetMode>("general");
+  const [previewTitle, setPreviewTitle] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isCompressing, setIsCompressing] = useState(false);
   const [progress, setProgress] = useState<ProgressState>({ percent: 0, message: "" });
-  const [lastResult, setLastResult] = useState<pdfcomp.CompressResult | null>(null);
+  const [lastOutcome, setLastOutcome] = useState<CompressionOutcome | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [inspectWarnings, setInspectWarnings] = useState<InspectionWarning[]>([]);
 
@@ -192,7 +233,6 @@ export default function App() {
   const [isUpdateDialogOpen, setIsUpdateDialogOpen] = useState(false);
   const [isUpdateBannerDismissed, setIsUpdateBannerDismissed] = useState(false);
 
-  const [lastResultInputPaths, setLastResultInputPaths] = useState<string[]>([]);
   const [webEngineState, setWebEngineState] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const [engineToast, setEngineToast] = useState<"ready" | "error" | null>(null);
   const prevWebEngineStateRef = useRef<"idle" | "loading" | "ready" | "error">("idle");
@@ -205,9 +245,8 @@ export default function App() {
   // (old key -> new key), so a later success of the old File still finds the
   // warning shown in its place.
   const replacedExclusionKeysRef = useRef<Map<string, string>>(new Map());
-  const lastResultInputPathsRef = useRef<string[]>([]);
-  lastResultInputPathsRef.current = lastResultInputPaths;
   const isCompressingRef = useRef(false);
+  const batchRunningRef = useRef(false);
   const compressionAbortRef = useRef<AbortController | null>(null);
   const compressionRunIdRef = useRef(0);
   const saveDialogOpenRef = useRef(false);
@@ -217,9 +256,14 @@ export default function App() {
   const previewBusyRef = useRef(false);
   const previewVisibleRef = useRef(false);
   const dragCounterRef = useRef(0);
-  const lastResultRef = useRef<pdfcomp.CompressResult | null>(null);
+  const lastOutcomeRef = useRef<CompressionOutcome | null>(null);
   /** Connects a backend loaded after mount (subscriptions, offline preload). */
   const connectBackendRef = useRef<((backend: EduPDFBackend) => void) | null>(null);
+
+  const updateLastOutcome = (next: CompressionOutcome | null) => {
+    lastOutcomeRef.current = next;
+    setLastOutcome(next);
+  };
 
   const applyWebEngineState = (next: "idle" | "loading" | "ready" | "error") => {
     const prev = prevWebEngineStateRef.current;
@@ -255,14 +299,26 @@ export default function App() {
   };
 
   const activePreset = TARGET_PRESETS[targetMode];
-  const resultPreset = TARGET_PRESETS[lastResultMode];
+  const resultPreset = TARGET_PRESETS[lastOutcome?.mode ?? "general"];
   const previewPreset = TARGET_PRESETS[previewMode];
+
+  const handleSelectOutputMode = (mode: OutputMode) => {
+    if (mode === outputMode) return;
+    invalidatePreview();
+    setOutputMode(mode);
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(OUTPUT_MODE_STORAGE_KEY, mode);
+      }
+    } catch {}
+  };
 
   const invalidatePreview = () => {
     previewReqIdRef.current++;
     if (!previewVisibleRef.current) return;
     previewVisibleRef.current = false;
     setIsPreviewOpen(false);
+    setPreviewTitle(null);
     setPreviewData(null);
     previewBusyRef.current = true;
     setIsPreviewLoading(true);
@@ -276,19 +332,21 @@ export default function App() {
   };
 
   const appendInspection = (inspection: main.FileInspection) => {
-    const startFresh = inspection.files.length > 0 && lastResultRef.current !== null;
-    if (startFresh && lastResultRef.current) {
-      backendRef.current?.disposeOutputs?.([lastResultRef.current.outputPath]);
+    const startFresh = inspection.files.length > 0 && lastOutcomeRef.current !== null;
+    if (startFresh && lastOutcomeRef.current) {
+      const outputsToDispose = outcomeOutputPaths(lastOutcomeRef.current);
+      if (outputsToDispose.length > 0) {
+        backendRef.current?.disposeOutputs?.(outputsToDispose);
+      }
       const stalePaths = [
         ...new Set([
           ...filesRef.current.map((f) => f.path),
-          ...lastResultInputPathsRef.current,
+          ...lastOutcomeRef.current.inputPaths,
         ]),
       ];
       if (stalePaths.length > 0) {
         backendRef.current?.disposeInputs?.(stalePaths);
       }
-      setLastResultInputPaths([]);
       replacedExclusionKeysRef.current.clear();
     }
     const succeededPaths = new Set(inspection.files.map(f => f.path));
@@ -368,7 +426,6 @@ export default function App() {
     }
     if (!inspection.files.length) return;
     invalidatePreview();
-    lastResultRef.current = null;
     setFiles((prev) => {
       const base = startFresh ? [] : prev;
       const existingPaths = new Set(base.map((f) => f.path));
@@ -388,7 +445,7 @@ export default function App() {
       }
       return [...base, ...additions];
     });
-    setLastResult(null);
+    updateLastOutcome(null);
   };
 
   const flushPendingInspections = () => {
@@ -452,6 +509,7 @@ export default function App() {
       });
 
       offProg = backend.subscribeProgress((ev) => {
+        if (batchRunningRef.current) return;
         if (ev && typeof ev.percent === "number") {
           setProgress({ percent: ev.percent, message: ev.message || "" });
         }
@@ -573,9 +631,9 @@ export default function App() {
     void backend.autoResizeWindow({
       fileCount: files.length,
       isCompressing,
-      hasResult: lastResult !== null,
+      hasResult: lastOutcome !== null,
     });
-  }, [files.length, isCompressing, lastResult]);
+  }, [files.length, isCompressing, lastOutcome]);
 
   const totalOriginalSize = useMemo(
     () => files.reduce((acc, f) => acc + f.size, 0),
@@ -585,6 +643,8 @@ export default function App() {
     () => files.reduce((acc, f) => acc + f.pageCount, 0),
     [files],
   );
+  const plannedBatchNames = useMemo(() => planBatchOutputNames(files), [files]);
+  const isSeparateMulti = outputMode === "separate" && files.length > 1;
 
   // Web: open the file dialog synchronously inside the click (browsers open it
   // only while the click's user activation lasts) and queue an inspection only
@@ -626,7 +686,7 @@ export default function App() {
       if (removed) backendRef.current?.disposeInputs?.([removed.path]);
       return prev.filter((f) => f.id !== id);
     });
-    setLastResult(null);
+    updateLastOutcome(null);
   };
 
   const clearFiles = () => {
@@ -635,15 +695,14 @@ export default function App() {
     const pathsToDispose = [
       ...new Set([
         ...filesRef.current.map((f) => f.path),
-        ...lastResultInputPathsRef.current,
+        ...(lastOutcomeRef.current?.inputPaths ?? []),
       ]),
     ];
     backendRef.current?.disposeInputs?.(pathsToDispose);
-    if (lastResultRef.current) backendRef.current?.disposeOutputs?.([lastResultRef.current.outputPath]);
-    lastResultRef.current = null;
-    setLastResultInputPaths([]);
+    const outputsToDispose = outcomeOutputPaths(lastOutcomeRef.current);
+    if (outputsToDispose.length > 0) backendRef.current?.disposeOutputs?.(outputsToDispose);
+    updateLastOutcome(null);
     setFiles([]);
-    setLastResult(null);
     setErrorMsg(null);
     setInspectWarnings([]);
     replacedExclusionKeysRef.current.clear();
@@ -659,7 +718,7 @@ export default function App() {
       next.splice(target, 0, item);
       return next;
     });
-    setLastResult(null);
+    updateLastOutcome(null);
   };
 
   const formatSize = (bytes: number) => {
@@ -680,6 +739,7 @@ export default function App() {
     compressionRunIdRef.current++;
     compressionAbortRef.current?.abort();
     compressionAbortRef.current = null;
+    batchRunningRef.current = false;
     isCompressingRef.current = false;
     setIsCompressing(false);
     setProgress({ percent: 0, message: "" });
@@ -693,20 +753,92 @@ export default function App() {
     const controller = new AbortController();
     compressionAbortRef.current = controller;
     const runId = ++compressionRunIdRef.current;
+    const runSeparateBatch = outputMode === "separate" && files.length > 1;
     saveDialogOpenRef.current = true;
     setIsCompressing(true);
     setProgress({
       percent: 0,
-      message: backend.isDesktop ? "저장 위치 선택 중..." : "로컬 PDF 엔진 준비 중...",
+      message: backend.isDesktop
+        ? (runSeparateBatch ? "저장 폴더 선택 중..." : "저장 위치 선택 중...")
+        : "로컬 PDF 엔진 준비 중...",
     });
     setErrorMsg(null);
     const preset = activePreset;
     const inputPaths = files.map((f) => f.path);
 
     try {
+      if (runSeparateBatch) {
+        let selectedDir = "";
+        try {
+          selectedDir = await backend.selectSaveDirectory();
+        } finally {
+          saveDialogOpenRef.current = false;
+          if (!selectedDir) flushPendingInspections();
+        }
+        if (!selectedDir || runId !== compressionRunIdRef.current || controller.signal.aborted) return;
+        invalidatePendingInspections();
+        isCompressingRef.current = true;
+        batchRunningRef.current = true;
+        updateLastOutcome(null);
+        setProgress({
+          percent: 3,
+          message: `${preset.label}(${preset.badgeLabel}) 개별 압축 준비 중...`,
+        });
+
+        const outputNames = planBatchOutputNames(files);
+        const batchPlan = await backend.prepareBatchOutputDir(selectedDir, inputPaths, outputNames);
+        if (runId !== compressionRunIdRef.current || controller.signal.aborted) return;
+
+        const batchResult = await runSeparateBatchCompression({
+          files,
+          outputDir: batchPlan.outputDir,
+          usedSubfolder: batchPlan.usedSubfolder,
+          outputNames,
+          resolveOutputPath: (_name, idx) => batchPlan.outputPaths[idx],
+          totalSafeBytes: preset.safeBytes,
+          targetLabel: preset.limitLabel,
+          rasterSafetyRatio: preset.rasterTargetBytes / preset.safeBytes,
+          backend: {
+            compressSingle: (inputPath, savePath, targetBytes) =>
+              backend.compressAndMerge([inputPath], savePath, targetBytes),
+            planRasterPages: (savePath, targetBytes) =>
+              backend.planRasterPages(savePath, targetBytes),
+            prepareMergedForRaster: (paths) =>
+              backend.prepareMergedForRaster(paths),
+            saveSelectiveRasterPDF: (raster, savePath, targetBytes) =>
+              backend.saveSelectiveRasterPDF(raster as SelectiveRasterizeResult, savePath, targetBytes),
+            saveRasterizedPDF: (raster, savePath, originalSize, targetBytes) =>
+              backend.saveRasterizedPDF(raster as RasterizeResult, savePath, originalSize, targetBytes),
+            commitCandidate: (savePath) =>
+              backend.commitCandidate(savePath),
+            discardCandidate: (savePath) =>
+              backend.discardCandidate(savePath),
+          },
+          rasterizer: { rasterizeSelectedPages, rasterizePdfToJpegs },
+          rasterOptions: backend.getRasterOptions?.(),
+          signal: controller.signal,
+          onProgress: (percent, message) => {
+            if (runId === compressionRunIdRef.current && !controller.signal.aborted) {
+              setProgress({ percent, message });
+            }
+          },
+        });
+        if (runId !== compressionRunIdRef.current || controller.signal.aborted) return;
+        setInspectWarnings([]);
+        updateLastOutcome({
+          kind: "batch",
+          mode: preset.mode,
+          inputPaths,
+          result: batchResult,
+        });
+        return;
+      }
+
       const baseName =
         files.length === 1
-          ? files[0].name.replace(/\.[^.]+$/, "") + preset.fileSuffix
+          ? (outputMode === "separate"
+              ? planBatchOutputNames(files)[0]
+              : files[0].name.replace(/\.[^.]+$/, "") + preset.fileSuffix)
           : preset.mergedDefaultName;
 
       let savePath = "";
@@ -719,7 +851,7 @@ export default function App() {
       if (!savePath || runId !== compressionRunIdRef.current || controller.signal.aborted) return;
       invalidatePendingInspections();
       isCompressingRef.current = true;
-      setLastResult(null);
+      updateLastOutcome(null);
       setProgress({
         percent: 5,
         message: `${preset.label}(${preset.badgeLabel}) 최적화 준비 중...`,
@@ -785,11 +917,13 @@ export default function App() {
       }
 
       if (runId !== compressionRunIdRef.current || controller.signal.aborted) return;
-      lastResultRef.current = result;
       setInspectWarnings([]);
-      setLastResultInputPaths(inputPaths);
-      setLastResultMode(preset.mode);
-      setLastResult(result);
+      updateLastOutcome({
+        kind: "single",
+        mode: preset.mode,
+        inputPaths,
+        result,
+      });
     } catch (err) {
       if (controller.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
         return;
@@ -800,6 +934,7 @@ export default function App() {
     } finally {
       if (runId === compressionRunIdRef.current) {
         compressionAbortRef.current = null;
+        batchRunningRef.current = false;
         isCompressingRef.current = false;
         setIsCompressing(false);
       }
@@ -813,15 +948,53 @@ export default function App() {
     previewBusyRef.current = true;
     setIsPreviewLoading(true);
     setErrorMsg(null);
+    const singleOutcome = lastOutcome?.kind === "single" ? lastOutcome : null;
     try {
-      const resp = lastResult
-        ? await backend.createPreviewFromSaved(lastResultInputPaths, lastResult.outputPath, resultPreset.safeBytes)
+      const resp = singleOutcome
+        ? await backend.createPreviewFromSaved(
+            singleOutcome.inputPaths,
+            singleOutcome.result.outputPath,
+            TARGET_PRESETS[singleOutcome.mode].safeBytes,
+          )
         : await backend.createPreview(files.map((f) => f.path), activePreset.safeBytes);
       if (request !== previewReqIdRef.current) {
         await backend.cleanupPreview();
         return;
       }
-      setPreviewMode(lastResult ? lastResultMode : targetMode);
+      setPreviewMode(singleOutcome ? singleOutcome.mode : targetMode);
+      setPreviewTitle(null);
+      setPreviewData(resp);
+      previewVisibleRef.current = true;
+      setIsPreviewOpen(true);
+    } catch (err) {
+      if (request === previewReqIdRef.current) setErrorMsg(`미리보기 생성 중 오류: ${String(err)}`);
+    } finally {
+      previewBusyRef.current = false;
+      setIsPreviewLoading(false);
+    }
+  };
+
+  const handlePreviewBatchItem = async (item: BatchFileOutcome) => {
+    if (saveDialogOpenRef.current || isCompressingRef.current || previewBusyRef.current || previewVisibleRef.current) return;
+    const outcome = lastOutcomeRef.current;
+    if (!outcome || outcome.kind !== "batch") return;
+    const backend = backendRef.current ?? (await ensureBackend());
+    const request = ++previewReqIdRef.current;
+    previewBusyRef.current = true;
+    setIsPreviewLoading(true);
+    setErrorMsg(null);
+    try {
+      const resp = await backend.createPreviewFromSaved(
+        [item.inputPath],
+        item.outputPath,
+        TARGET_PRESETS[outcome.mode].safeBytes,
+      );
+      if (request !== previewReqIdRef.current) {
+        await backend.cleanupPreview();
+        return;
+      }
+      setPreviewMode(outcome.mode);
+      setPreviewTitle(item.outputName);
       setPreviewData(resp);
       previewVisibleRef.current = true;
       setIsPreviewOpen(true);
@@ -895,10 +1068,13 @@ export default function App() {
     }
   };
 
-  const isPassed = lastResult !== null && lastResult.compressedSize <= resultPreset.safeBytes && !lastResult.needsRasterFallback;
+  const singleResult = lastOutcome?.kind === "single" ? lastOutcome.result : null;
+  const batchResult = lastOutcome?.kind === "batch" ? lastOutcome.result : null;
+  const isPassed = singleResult !== null && singleResult.compressedSize <= resultPreset.safeBytes && !singleResult.needsRasterFallback;
+  const isBatchPassed = batchResult !== null && batchResult.totalCompressedSize <= resultPreset.safeBytes;
   const isOverSafeTarget = totalOriginalSize > activePreset.safeBytes;
   const isOverHardLimit = totalOriginalSize >= activePreset.limitBytes;
-  const isFileQueueView = !isCompressing && !lastResult && files.length > 0;
+  const isFileQueueView = !isCompressing && !lastOutcome && files.length > 0;
   const isEmbed = useMemo(
     () =>
       !isDesktop &&
@@ -977,7 +1153,9 @@ export default function App() {
             </div>
             <p className="text-lg font-bold text-slate-900">여기에 놓아서 PDF · 이미지 추가</p>
             <p className="text-xs text-slate-500 mt-1">
-              PDF와 이미지(JPG·PNG·WebP 등)를 함께 놓으면 순서대로 자동 병합됩니다
+              {outputMode === "separate"
+                ? "PDF와 이미지(JPG·PNG·WebP 등)를 놓으면 각 파일명을 유지한 채 총합을 맞춰 압축합니다"
+                : "PDF와 이미지(JPG·PNG·WebP 등)를 함께 놓으면 순서대로 자동 병합됩니다"}
             </p>
           </div>
         </div>
@@ -1071,7 +1249,7 @@ export default function App() {
             </div>
           )}
 
-          {files.length > 0 && !lastResult && (
+          {files.length > 0 && !lastOutcome && (
             <div
               className={`px-3 py-1.5 rounded-full text-xs font-semibold tabular-nums border ${
                 isOverSafeTarget
@@ -1154,8 +1332,7 @@ export default function App() {
                 </Button>
               )}
             </div>
-          ) : lastResult ? (
-            /* STATE 2: Result Complete */
+          ) : singleResult ? (
             <div className="py-2 flex flex-col">
               <div className="flex items-center justify-between mb-5">
                 <div className="flex items-center gap-2.5">
@@ -1167,7 +1344,7 @@ export default function App() {
                       {isPassed ? `${resultPreset.label} 업로드 준비 완료` : "목표 용량 초과 (파일 분할 필요)"}
                     </h2>
                     <p className="text-xs text-slate-500">
-                      총 {lastResult.pageCount}페이지
+                      총 {singleResult.pageCount}페이지
                     </p>
                   </div>
                 </div>
@@ -1191,7 +1368,7 @@ export default function App() {
                     원본 용량
                   </p>
                   <p className="text-xl font-bold text-slate-600 tabular-nums mt-1">
-                    {formatSize(lastResult.originalSize)}
+                    {formatSize(singleResult.originalSize)}
                   </p>
                 </div>
 
@@ -1200,7 +1377,7 @@ export default function App() {
                     <ArrowRight className="w-4 h-4" />
                   </div>
                   <span className="text-[11px] font-bold text-emerald-600 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full tabular-nums">
-                    -{calcSavingsPercent(lastResult.originalSize, lastResult.compressedSize)}% 절감
+                    -{calcSavingsPercent(singleResult.originalSize, singleResult.compressedSize)}% 절감
                   </span>
                 </div>
 
@@ -1209,13 +1386,13 @@ export default function App() {
                     최적화 용량
                   </p>
                   <p className="text-2xl font-extrabold text-indigo-600 tabular-nums mt-1">
-                    {formatSize(lastResult.compressedSize)}
+                    {formatSize(singleResult.compressedSize)}
                   </p>
                 </div>
               </div>
 
               <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/60 text-xs text-slate-500 mb-5 flex items-center justify-between gap-2">
-                <span className="truncate">{isDesktop ? "저장 위치: " : "파일명: "}{lastResult.outputPath}</span>
+                <span className="truncate">{isDesktop ? "저장 위치: " : "파일명: "}{singleResult.outputPath}</span>
               </div>
 
               <div className="flex items-center gap-2.5">
@@ -1223,7 +1400,7 @@ export default function App() {
                   className="flex-1 h-11 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white shadow-lg shadow-indigo-500/25 gap-2 font-semibold"
                   onClick={() =>
                     ensureBackend()
-                      .then((b) => b.openOrSaveOutput(lastResult.outputPath))
+                      .then((b) => b.openOrSaveOutput(singleResult.outputPath))
                       .catch((err) =>
                         setErrorMsg(`${isDesktop ? "폴더를 열지" : "파일을 저장하지"} 못했습니다: ${String(err)}`),
                       )
@@ -1258,51 +1435,269 @@ export default function App() {
                 또는 새 PDF·이미지를 창 아무 곳에나 바로 끌어다 놓으세요
               </p>
             </div>
-          ) : (
-            <div className="flex flex-col min-h-0">
-              {/* Target Limit Mode Selector (Option C: Borderless Inline Control Strip) */}
-              <div className="mb-3.5 pb-3 border-b border-slate-200/80 flex items-center justify-between gap-3 shrink-0">
-                <div className="min-w-0">
-                  <div className="text-xs font-bold text-slate-900">압축 기준</div>
-                  <div className="text-xs text-slate-500 mt-0.5 truncate">
-                    {activePreset.stripDesc}
+          ) : batchResult ? (
+            <div className="py-1.5 flex flex-col">
+              <div className="flex items-center justify-between mb-4">
+                <div className="flex items-center gap-2.5">
+                  <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${isBatchPassed ? "bg-emerald-100 text-emerald-600" : "bg-amber-100 text-amber-700"}`}>
+                    {isBatchPassed ? <CheckCircle2 className="w-6 h-6" /> : <AlertCircle className="w-6 h-6" />}
+                  </div>
+                  <div>
+                    <h2 className="text-lg font-bold text-slate-900">
+                      {isBatchPassed
+                        ? `${resultPreset.label} 개별 파일 준비 완료`
+                        : "총합 목표 용량 초과 (일부 파일 분할 필요)"}
+                    </h2>
+                    <p className="text-xs text-slate-500 tabular-nums">
+                      총 {batchResult.items.length}개 파일 · {batchResult.totalPages}페이지
+                    </p>
                   </div>
                 </div>
-                <div
-                  role="radiogroup"
-                  aria-label="목표 용량 선택"
-                  className="relative grid grid-cols-2 p-0.5 rounded-lg bg-slate-100 border border-slate-200/80 shrink-0"
+                <span
+                  className={`px-3 py-1 rounded-full text-xs font-bold shrink-0 ${
+                    isBatchPassed
+                      ? "bg-emerald-100 text-emerald-700"
+                      : "bg-amber-100 text-amber-700"
+                  }`}
                 >
+                  {isBatchPassed
+                    ? `총합 ${resultPreset.limitLabel} 미만 통과`
+                    : "안전 목표 초과"}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-3 p-4 rounded-2xl bg-slate-50 border border-slate-200/70 mb-3">
+                <div className="text-center">
+                  <p className="text-[11px] font-medium text-slate-400 uppercase tracking-wider">
+                    원본 총합
+                  </p>
+                  <p className="text-xl font-bold text-slate-600 tabular-nums mt-0.5">
+                    {formatSize(batchResult.totalOriginalSize)}
+                  </p>
+                </div>
+
+                <div className="flex flex-col items-center gap-1 px-2">
+                  <div className="w-8 h-8 rounded-full bg-indigo-100 text-indigo-600 flex items-center justify-center">
+                    <ArrowRight className="w-4 h-4" />
+                  </div>
+                  <span className="text-[11px] font-bold text-emerald-600 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full tabular-nums">
+                    -{calcSavingsPercent(batchResult.totalOriginalSize, batchResult.totalCompressedSize)}% 절감
+                  </span>
+                </div>
+
+                <div className="text-center">
+                  <p className="text-[11px] font-medium text-indigo-500 uppercase tracking-wider">
+                    최적화 총합
+                  </p>
+                  <p className="text-2xl font-extrabold text-indigo-600 tabular-nums mt-0.5">
+                    {formatSize(batchResult.totalCompressedSize)}
+                  </p>
+                </div>
+              </div>
+
+              {isDesktop && batchResult.outputDir && (
+                <div className="px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200/60 text-xs text-slate-500 mb-3 flex items-center justify-between gap-2">
+                  <span className="truncate">저장 폴더: {batchResult.outputDir}</span>
+                  {batchResult.usedSubfolder && (
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
+                      원본 보호 · 새 폴더 저장
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <div className="max-h-[240px] overflow-y-auto space-y-1.5 pr-1 custom-scrollbar mb-4">
+                {batchResult.items.map((item) => (
                   <div
-                    aria-hidden="true"
-                    className={`absolute top-0.5 bottom-0.5 left-0.5 w-[calc(50%-2px)] rounded-md bg-white shadow-xs pointer-events-none transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
-                      targetMode === "poomui" ? "translate-x-full" : "translate-x-0"
-                    }`}
-                  />
-                  {(["general", "poomui"] as TargetMode[]).map((mode) => {
-                    const preset = TARGET_PRESETS[mode];
-                    const selected = targetMode === mode;
-                    const activeColor =
-                      mode === "poomui" ? "text-violet-700" : "text-indigo-700";
-                    return (
-                      <button
-                        key={mode}
+                    key={item.outputPath}
+                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-slate-200/70 bg-slate-50/70 hover:bg-white transition-colors"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-semibold text-slate-800 truncate">
+                        {item.outputName}
+                      </p>
+                      <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                        {item.pageCount}쪽 · {formatSize(item.originalSize)} →{" "}
+                        <span className="font-semibold text-indigo-600">{formatSize(item.compressedSize)}</span>{" "}
+                        (-{calcSavingsPercent(item.originalSize, item.compressedSize)}%)
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Button
                         type="button"
-                        role="radio"
-                        aria-checked={selected}
-                        onClick={() => {
-                          if (selected) return;
-                          invalidatePreview();
-                          setTargetMode(mode);
-                        }}
-                        className={`relative z-10 px-3 py-1.5 rounded-md text-xs font-semibold tabular-nums whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none ${
-                          selected ? activeColor : "text-slate-500 hover:text-slate-900"
-                        }`}
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2.5 rounded-lg border-slate-200 text-[11px] font-medium text-slate-700 hover:bg-slate-100 gap-1"
+                        disabled={isPreviewLoading || isCompressing}
+                        onClick={() => handlePreviewBatchItem(item)}
                       >
-                        {preset.toggleLabel}
-                      </button>
-                    );
-                  })}
+                        <Eye className="w-3 h-3" />
+                        품질 비교
+                      </Button>
+                      {isDesktop ? (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7 rounded-lg text-slate-500 hover:text-indigo-700 hover:bg-indigo-50"
+                          title="폴더에서 보기"
+                          aria-label={`${item.outputName} 폴더에서 보기`}
+                          onClick={() =>
+                            ensureBackend()
+                              .then((b) => b.openOrSaveOutput(item.outputPath))
+                              .catch((err) => setErrorMsg(`폴더를 열지 못했습니다: ${String(err)}`))
+                          }
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                        </Button>
+                      ) : (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-7 px-2.5 rounded-lg border-indigo-200 bg-indigo-50/70 text-indigo-700 hover:bg-indigo-100 text-[11px] font-semibold gap-1"
+                          onClick={() =>
+                            ensureBackend()
+                              .then((b) => b.openOrSaveOutput(item.outputPath))
+                              .catch((err) => setErrorMsg(`파일을 저장하지 못했습니다: ${String(err)}`))
+                          }
+                        >
+                          <Download className="w-3 h-3" />
+                          저장
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <Button
+                className="w-full h-11 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white shadow-lg shadow-indigo-500/25 gap-2 font-semibold"
+                onClick={() =>
+                  ensureBackend()
+                    .then((b) =>
+                      isDesktop
+                        ? b.openOrSaveOutput(batchResult.outputDir)
+                        : b.saveBatchZip?.(
+                            batchResult.items.map((item) => item.outputPath),
+                            resultPreset.batchZipName,
+                          ),
+                    )
+                    .catch((err) =>
+                      setErrorMsg(
+                        `${isDesktop ? "저장 폴더를 열지" : "ZIP 파일을 저장하지"} 못했습니다: ${String(err)}`,
+                      ),
+                    )
+                }
+              >
+                {isDesktop ? <FolderOpen className="w-4 h-4" /> : <Download className="w-4 h-4" />}
+                {isDesktop
+                  ? "저장 폴더 열기"
+                  : `전체 ZIP 다운로드 (${batchResult.items.length}개)`}
+              </Button>
+              <Button
+                variant="outline"
+                className="mt-2.5 w-full h-11 rounded-xl bg-indigo-50/90 hover:bg-indigo-100 border-indigo-200 text-indigo-700 hover:text-indigo-800 gap-2 font-semibold shadow-xs"
+                onClick={clearFiles}
+              >
+                <RotateCcw className="w-4 h-4" />
+                다른 파일 변환하기 (새 작업)
+              </Button>
+              <p className="mt-2 text-center text-[11px] text-slate-400">
+                또는 새 PDF·이미지를 창 아무 곳에나 바로 끌어다 놓으세요
+              </p>
+            </div>
+          ) : (
+            <div className="flex flex-col min-h-0">
+              <div className="mb-3 pb-2.5 border-b border-slate-200/80 space-y-2 shrink-0">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900">압축 기준</div>
+                    <div className="text-xs text-slate-500 mt-0.5 truncate">
+                      {activePreset.stripDesc}
+                    </div>
+                  </div>
+                  <div
+                    role="radiogroup"
+                    aria-label="목표 용량 선택"
+                    className="relative grid grid-cols-2 p-0.5 rounded-lg bg-slate-100 border border-slate-200/80 shrink-0"
+                  >
+                    <div
+                      aria-hidden="true"
+                      className={`absolute top-0.5 bottom-0.5 left-0.5 w-[calc(50%-2px)] rounded-md bg-white shadow-xs pointer-events-none transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
+                        targetMode === "poomui" ? "translate-x-full" : "translate-x-0"
+                      }`}
+                    />
+                    {(["general", "poomui"] as TargetMode[]).map((mode) => {
+                      const preset = TARGET_PRESETS[mode];
+                      const selected = targetMode === mode;
+                      const activeColor =
+                        mode === "poomui" ? "text-violet-700" : "text-indigo-700";
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          onClick={() => {
+                            if (selected) return;
+                            invalidatePreview();
+                            setTargetMode(mode);
+                          }}
+                          className={`relative z-10 px-3 py-1.5 rounded-md text-xs font-semibold tabular-nums whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none ${
+                            selected ? activeColor : "text-slate-500 hover:text-slate-900"
+                          }`}
+                        >
+                          {preset.toggleLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900">출력 방식</div>
+                    <div className="text-xs text-slate-500 mt-0.5 truncate">
+                      {outputMode === "separate"
+                        ? `파일명 유지 · 전체 총합을 ${activePreset.limitLabel} 미만으로 자동 배분`
+                        : "여러 파일을 순서대로 하나의 PDF로 합쳐서 저장"}
+                    </div>
+                  </div>
+                  <div
+                    role="radiogroup"
+                    aria-label="출력 방식 선택"
+                    className="relative grid grid-cols-2 p-0.5 rounded-lg bg-slate-100 border border-slate-200/80 shrink-0"
+                  >
+                    <div
+                      aria-hidden="true"
+                      className={`absolute top-0.5 bottom-0.5 left-0.5 w-[calc(50%-2px)] rounded-md bg-white shadow-xs pointer-events-none transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
+                        outputMode === "separate" ? "translate-x-full" : "translate-x-0"
+                      }`}
+                    />
+                    {(
+                      [
+                        { mode: "merge" as OutputMode, label: "하나로 병합" },
+                        { mode: "separate" as OutputMode, label: "개별 유지" },
+                      ]
+                    ).map(({ mode, label }) => {
+                      const selected = outputMode === mode;
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          onClick={() => handleSelectOutputMode(mode)}
+                          className={`relative z-10 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none ${
+                            selected ? "text-indigo-700" : "text-slate-500 hover:text-slate-900"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 
@@ -1311,21 +1706,32 @@ export default function App() {
             <div
               onClick={handleSelectFiles}
               className={`rounded-2xl border-2 border-dashed border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/25 transition-all duration-200 ${
-                isEmbed ? "py-5 px-4 flex-1" : "py-6 px-6"
+                isEmbed ? "py-4 px-4 flex-1" : "py-5 px-6"
               } flex flex-col items-center justify-center text-center cursor-pointer group`}
             >
-              <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-indigo-50 to-violet-50 border border-indigo-100 text-indigo-600 flex items-center justify-center mb-3.5 group-hover:scale-105 group-hover:shadow-md group-hover:shadow-indigo-500/10 transition-all">
-                <FileUp className="w-8 h-8" />
+              <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-indigo-50 to-violet-50 border border-indigo-100 text-indigo-600 flex items-center justify-center mb-3 group-hover:scale-105 group-hover:shadow-md group-hover:shadow-indigo-500/10 transition-all">
+                <FileUp className="w-7 h-7" />
               </div>
 
               <h2 className="text-lg font-bold text-slate-900 mb-1.5">
                 PDF 또는 이미지를 끌어다 놓거나 선택하세요
               </h2>
               <p className="text-xs text-slate-500 max-w-md leading-relaxed mb-4">
-                여러 PDF와 이미지(JPG·PNG·WebP·BMP·TIFF·GIF)를 순서대로 하나의 PDF로 합친 뒤,
-                <br />
-                사진 가로줄이나 깨짐 없이 에듀파인 {activePreset.label} 기준(
-                {activePreset.limitLabel} 미만)으로 맞춰드립니다.
+                {outputMode === "separate" ? (
+                  <>
+                    여러 PDF와 이미지(JPG·PNG·WebP·BMP·TIFF·GIF)의 파일명을 그대로 유지한 채,
+                    <br />
+                    전체 파일 총합을 에듀파인 {activePreset.label} 기준(
+                    {activePreset.limitLabel} 미만)으로 맞춰드립니다.
+                  </>
+                ) : (
+                  <>
+                    여러 PDF와 이미지(JPG·PNG·WebP·BMP·TIFF·GIF)를 순서대로 하나의 PDF로 합친 뒤,
+                    <br />
+                    사진 가로줄이나 깨짐 없이 에듀파인 {activePreset.label} 기준(
+                    {activePreset.limitLabel} 미만)으로 맞춰드립니다.
+                  </>
+                )}
               </p>
 
               <Button
@@ -1337,11 +1743,18 @@ export default function App() {
               </Button>
 
               <div className="flex flex-wrap items-center justify-center gap-2 mt-4">
-                {[
-                  `${activePreset.limitLabel} 미만 자동 맞춤`,
-                  "사진 화질 최대 보존",
-                  "PDF · 이미지 혼합 병합",
-                ].map((label) => (
+                {(outputMode === "separate"
+                  ? [
+                      `${activePreset.limitLabel} 미만 총합 맞춤`,
+                      "원본 파일명 유지",
+                      "PDF · 이미지 개별 변환",
+                    ]
+                  : [
+                      `${activePreset.limitLabel} 미만 자동 맞춤`,
+                      "사진 화질 최대 보존",
+                      "PDF · 이미지 혼합 병합",
+                    ]
+                ).map((label) => (
                   <span
                     key={label}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600"
@@ -1397,9 +1810,16 @@ export default function App() {
                         )}
                       </div>
                       <div className="min-w-0">
-                        <p className="text-sm font-semibold text-slate-800 truncate">
-                          {fileObj.name}
-                        </p>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <p className="text-sm font-semibold text-slate-800 truncate">
+                            {fileObj.name}
+                          </p>
+                          {isSeparateMulti && plannedBatchNames[idx] && plannedBatchNames[idx] !== fileObj.name && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/60 text-[11px] font-medium shrink-0">
+                              → {plannedBatchNames[idx]}
+                            </span>
+                          )}
+                        </div>
                         <p className="text-xs text-slate-500 tabular-nums">
                           {formatSize(fileObj.size)} ·{" "}
                           {fileObj.kind === "image"
@@ -1410,7 +1830,7 @@ export default function App() {
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0 ml-2">
-                      {files.length > 1 && (
+                      {files.length > 1 && !isSeparateMulti && (
                         <>
                           <Button
                             variant="ghost"
@@ -1451,8 +1871,17 @@ export default function App() {
               {/* Edufine Target Bar */}
               <div className="mt-4 p-3.5 rounded-xl bg-slate-50 border border-slate-200/70 flex items-center justify-between gap-3 shrink-0">
                 <div className="text-xs text-slate-600 tabular-nums">
-                  총 <span className="font-bold text-slate-800">{totalPages}페이지</span> · 원본{" "}
-                  <span className="font-bold text-slate-800">{formatSize(totalOriginalSize)}</span>
+                  {isSeparateMulti ? (
+                    <>
+                      총 <span className="font-bold text-slate-800">{files.length}개 파일</span> ({totalPages}페이지) · 원본{" "}
+                      <span className="font-bold text-slate-800">{formatSize(totalOriginalSize)}</span>
+                    </>
+                  ) : (
+                    <>
+                      총 <span className="font-bold text-slate-800">{totalPages}페이지</span> · 원본{" "}
+                      <span className="font-bold text-slate-800">{formatSize(totalOriginalSize)}</span>
+                    </>
+                  )}
                 </div>
                 <span
                   className={`text-xs font-semibold px-2.5 py-1 rounded-full ${
@@ -1461,11 +1890,17 @@ export default function App() {
                       : "bg-emerald-100/80 text-emerald-800"
                   }`}
                 >
-                  {isOverHardLimit
-                    ? `${activePreset.limitLabel} 초과 → ${activePreset.safeLabel} 이하로 자동 압축`
-                    : isOverSafeTarget
-                      ? `${activePreset.limitLabel} 근접 → ${activePreset.safeLabel} 이하로 안전 압축`
-                      : `이미 ${activePreset.limitLabel} 미만 · 병합 및 경량 최적화`}
+                  {isSeparateMulti
+                    ? isOverHardLimit
+                      ? `총합 ${activePreset.limitLabel} 초과 → 개별 파일 총합 ${activePreset.safeLabel} 이하로 자동 압축`
+                      : isOverSafeTarget
+                        ? `총합 ${activePreset.limitLabel} 근접 → 개별 파일 총합 ${activePreset.safeLabel} 이하로 안전 압축`
+                        : `총합 ${activePreset.limitLabel} 미만 · 파일명 유지 경량 최적화`
+                    : isOverHardLimit
+                      ? `${activePreset.limitLabel} 초과 → ${activePreset.safeLabel} 이하로 자동 압축`
+                      : isOverSafeTarget
+                        ? `${activePreset.limitLabel} 근접 → ${activePreset.safeLabel} 이하로 안전 압축`
+                        : `이미 ${activePreset.limitLabel} 미만 · 병합 및 경량 최적화`}
                 </span>
               </div>
 
@@ -1477,19 +1912,21 @@ export default function App() {
 
               {/* Action Buttons */}
               <div className="mt-4 flex gap-3 shrink-0">
-                <Button
-                  variant="outline"
-                  className="h-12 px-5 rounded-xl border-slate-200 hover:bg-slate-50 text-slate-700 gap-2 font-medium"
-                  disabled={isPreviewLoading || isCompressing}
-                  onClick={handlePreview}
-                >
-                  {isPreviewLoading ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Eye className="w-4 h-4" />
-                  )}
-                  품질 미리보기
-                </Button>
+                {!isSeparateMulti && (
+                  <Button
+                    variant="outline"
+                    className="h-12 px-5 rounded-xl border-slate-200 hover:bg-slate-50 text-slate-700 gap-2 font-medium"
+                    disabled={isPreviewLoading || isCompressing}
+                    onClick={handlePreview}
+                  >
+                    {isPreviewLoading ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                    품질 미리보기
+                  </Button>
+                )}
 
                 <Button
                   className={`flex-1 h-12 rounded-xl text-white shadow-lg font-semibold gap-2 text-sm ${
@@ -1501,7 +1938,7 @@ export default function App() {
                   onClick={startCompression}
                 >
                   <Sparkles className="w-4 h-4" />
-                  {activePreset.saveButtonLabel}
+                  {isSeparateMulti ? activePreset.separateSaveButtonLabel : activePreset.saveButtonLabel}
                 </Button>
               </div>
             </div>
@@ -1698,7 +2135,7 @@ export default function App() {
         >
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
-              품질 비교 미리보기
+              {previewTitle ? `품질 비교 · ${previewTitle}` : "품질 비교 미리보기"}
               {previewData && (
                 <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 tabular-nums">
                   -{calcSavingsPercent(previewData.origSize, previewData.compSize)}% 절감
@@ -1711,9 +2148,11 @@ export default function App() {
                   원본 {formatSize(previewData.origSize)} → 최적화{" "}
                   <strong className="text-indigo-600">{formatSize(previewData.compSize)}</strong> (
                   {previewData.pageCount}페이지)
-                  {previewData.needsRasterFallback && (lastResult
-                    ? " · 저장된 파일이 목표 용량을 초과합니다"
-                    : ` · 저장 시 ${previewPreset.limitLabel} 목표에 맞춰 고강도 변환이 자동 적용됩니다`)}
+                  {lastOutcome?.kind === "batch"
+                    ? (!isBatchPassed ? " · 전체 합계가 목표 용량을 초과합니다" : null)
+                    : previewData.needsRasterFallback && (lastOutcome
+                        ? " · 저장된 파일이 목표 용량을 초과합니다"
+                        : ` · 저장 시 ${previewPreset.limitLabel} 목표에 맞춰 고강도 변환이 자동 적용됩니다`)}
                 </span>
               )}
             </DialogDescription>

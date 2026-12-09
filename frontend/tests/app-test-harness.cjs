@@ -17,6 +17,16 @@ const loadBackend = compileTS("../src/lib/backend.ts");
 const loadBackendDesktop = compileTS("../src/lib/backendDesktop.ts");
 // backend.ts as built for the web (Vite mode "web"): getBackend() imports ./backendWeb.
 const loadWebModeBackend = compileTS("../src/lib/backend.ts", '({ env: { MODE: "web" } })');
+const loadBatchBudget = compileTS("../src/lib/batchBudget.ts");
+const loadBatchRunner = compileTS("../src/lib/batchRunner.ts");
+const loadZipStore = compileTS("../src/lib/zipStore.ts");
+
+const batchBudgetExports = {};
+loadBatchBudget(() => ({}), batchBudgetExports, {});
+const batchRunnerExports = {};
+loadBatchRunner(id => (id === "./batchBudget" ? batchBudgetExports : {}), batchRunnerExports, {});
+const zipStoreExports = {};
+loadZipStore(() => ({}), zipStoreExports, {});
 
 function deferred() {
   let resolve, reject;
@@ -32,7 +42,7 @@ function inspection(name, warnings = [], kind = "pdf") {
 // ./backendWeb calls the loader (it may throw, like a failed chunk request).
 function mount(ipcOverrides = {}, raster = {}, backendOverrides = {}, options = {}) {
   const hooks = [], pending = new Map(), savedInputs = [];
-  let cursor, drop, saveDialog, nextSaveError = null;
+  let cursor, drop, saveDialog, saveDirDialog, nextSaveError = null;
   const hooksReact = {
     useState(initial) {
       const index = cursor++;
@@ -58,6 +68,22 @@ function mount(ipcOverrides = {}, raster = {}, backendOverrides = {}, options = 
     InspectFilesWithWarnings: ([name]) => inspect(name),
     SelectPDFFilesWithWarnings: () => inspect("picker"),
     SelectSavePath() { saveDialog = deferred(); return saveDialog.promise; },
+    SelectSaveDirectory() { saveDirDialog = deferred(); return saveDirDialog.promise; },
+    PrepareBatchOutputDir: async (dir, _inputPaths, outputNames) => ({
+      outputDir: dir,
+      outputPaths: outputNames.map(name => `${dir}/${name}`),
+      usedSubfolder: false,
+    }),
+    CommitGoCandidate: async path => ({
+      outputPath: path,
+      originalSize: 100,
+      compressedSize: 90,
+      pageCount: 1,
+    }),
+    PlanRasterPagesWithTarget: (path, targetBytes) =>
+      ipcOverrides.PlanRasterPages
+        ? ipcOverrides.PlanRasterPages(path)
+        : Promise.resolve(null),
     async CompressAndMerge(inputs) {
       if (nextSaveError) {
         const err = nextSaveError;
@@ -93,6 +119,9 @@ function mount(ipcOverrides = {}, raster = {}, backendOverrides = {}, options = 
     if (id === "react") return hooksReact;
     if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
     if (id === "./lib/backend" || id.endsWith("/lib/backend")) return backendExports;
+    if (id === "./lib/batchBudget" || id.endsWith("/lib/batchBudget")) return batchBudgetExports;
+    if (id === "./lib/batchRunner" || id.endsWith("/lib/batchRunner")) return batchRunnerExports;
+    if (id === "./lib/zipStore" || id.endsWith("/lib/zipStore")) return zipStoreExports;
     if (id.endsWith("/go/main/App")) return ipc;
     if (id.endsWith("/lib/rasterFallback")) return raster;
     if (id.endsWith("/runtime/runtime")) return runtimeStub;
@@ -128,6 +157,7 @@ function mount(ipcOverrides = {}, raster = {}, backendOverrides = {}, options = 
     pick: () => click("파일 추가 (PDF · 이미지 드래그 가능)"),
     save: () => click("에듀파인용(10MB 미만) 압축 저장"),
     closeSave: path => saveDialog.resolve(path),
+    closeSaveDir: dir => saveDirDialog.resolve(dir),
     names: () => render().filter(n => n.type === "p" && typeof n.props.children === "string"
       && /\.(pdf|png)$/.test(n.props.children)).map(n => n.props.children),
     alert: () => render().find(n => n.props.role === "alert")?.props.children ?? "",

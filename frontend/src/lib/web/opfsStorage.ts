@@ -255,13 +255,27 @@ export async function readOPFSBytesInWorker(key: string): Promise<Uint8Array | n
   }
 }
 
-export async function saveOutputBlob(blob: Blob, suggestedName: string): Promise<boolean> {
+export interface SaveFilePickerType {
+  description?: string;
+  accept: Record<string, string[]>;
+}
+
+const DEFAULT_PDF_FILE_TYPE: SaveFilePickerType = {
+  description: "PDF 문서",
+  accept: { "application/pdf": [".pdf"] },
+};
+
+export async function saveOutputBlob(
+  blob: Blob,
+  suggestedName: string,
+  fileType: SaveFilePickerType = DEFAULT_PDF_FILE_TYPE,
+): Promise<boolean> {
   const pickerWin = window as SaveFilePickerWindow;
   if (typeof pickerWin.showSaveFilePicker === "function") {
     try {
       const handle = await pickerWin.showSaveFilePicker({
         suggestedName,
-        types: [{ description: "PDF 문서", accept: { "application/pdf": [".pdf"] } }],
+        types: [fileType],
       });
       const writable = await handle.createWritable();
       await blob.stream().pipeTo(writable);

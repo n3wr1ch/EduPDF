@@ -25,6 +25,12 @@ export interface AutoResizeWindowOptions {
 
 export type EngineState = "idle" | "loading" | "ready" | "error";
 
+export interface BatchOutputPlan {
+  outputDir: string;
+  outputPaths: string[];
+  usedSubfolder: boolean;
+}
+
 /**
  * A browser-file inspection (web build only, not part of the Go/Wails model).
  * clearedExclusionPaths holds the earlier exclusion keys ("web:file-<id>/<name>")
@@ -47,6 +53,8 @@ export interface EduPDFBackend {
   inspectFilePaths(paths: string[]): Promise<main.FileInspection>;
   inspectBrowserFiles?(files: FileList | File[]): Promise<BrowserFileInspection>;
   selectSavePath(defaultName: string): Promise<string>;
+  selectSaveDirectory(): Promise<string>;
+  prepareBatchOutputDir(dir: string, inputPaths: string[], outputNames: string[]): Promise<BatchOutputPlan>;
   compressAndMerge(inputPaths: string[], savePath: string, targetBytes: number): Promise<pdfcomp.CompressResult>;
   planRasterPages(savePath: string, targetBytes: number): Promise<pdfcomp.RasterPagePlan | null>;
   prepareMergedForRaster(inputPaths: string[]): Promise<string>;
@@ -61,11 +69,13 @@ export interface EduPDFBackend {
     originalSize: number,
     targetBytes: number,
   ): Promise<pdfcomp.CompressResult>;
+  commitCandidate(savePath: string): Promise<pdfcomp.CompressResult>;
   discardCandidate(savePath: string): Promise<void>;
   createPreview(inputPaths: string[], targetBytes: number): Promise<main.PreviewResponse>;
   createPreviewFromSaved(inputPaths: string[], savedOutputPath: string, targetBytes: number): Promise<main.PreviewResponse>;
   cleanupPreview(): Promise<void>;
   openOrSaveOutput(outputPath: string): Promise<void>;
+  saveBatchZip?(outputPaths: string[], zipFileName: string): Promise<void>;
   disposeInputs?(paths: string[]): void;
   disposeOutputs?(outputPaths: string[]): void;
   subscribeEngineState?(cb: (state: EngineState) => void): () => void;

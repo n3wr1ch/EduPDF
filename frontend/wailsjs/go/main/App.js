@@ -14,6 +14,10 @@ export function CleanupPreview() {
   return window['go']['main']['App']['CleanupPreview']();
 }
 
+export function CommitGoCandidate(arg1) {
+  return window['go']['main']['App']['CommitGoCandidate'](arg1);
+}
+
 export function CompressAndMerge(arg1, arg2, arg3) {
   return window['go']['main']['App']['CompressAndMerge'](arg1, arg2, arg3);
 }
@@ -54,6 +58,14 @@ export function PlanRasterPages(arg1) {
   return window['go']['main']['App']['PlanRasterPages'](arg1);
 }
 
+export function PlanRasterPagesWithTarget(arg1, arg2) {
+  return window['go']['main']['App']['PlanRasterPagesWithTarget'](arg1, arg2);
+}
+
+export function PrepareBatchOutputDir(arg1, arg2, arg3) {
+  return window['go']['main']['App']['PrepareBatchOutputDir'](arg1, arg2, arg3);
+}
+
 export function PrepareMergedForRaster(arg1) {
   return window['go']['main']['App']['PrepareMergedForRaster'](arg1);
 }
@@ -72,6 +84,10 @@ export function SelectPDFFiles() {
 
 export function SelectPDFFilesWithWarnings() {
   return window['go']['main']['App']['SelectPDFFilesWithWarnings']();
+}
+
+export function SelectSaveDirectory() {
+  return window['go']['main']['App']['SelectSaveDirectory']();
 }
 
 export function SelectSavePath(arg1) {

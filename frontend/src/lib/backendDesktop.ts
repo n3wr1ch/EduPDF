@@ -2,6 +2,7 @@ import {
   ApplyUpdate,
   CheckForUpdate,
   CleanupPreview,
+  CommitGoCandidate,
   CompressAndMerge,
   CreatePreview,
   CreatePreviewFromSaved,
@@ -10,11 +11,13 @@ import {
   InspectFilesWithWarnings,
   LaunchPendingUpdate,
   OpenOutputFolder,
-  PlanRasterPages,
+  PlanRasterPagesWithTarget,
+  PrepareBatchOutputDir,
   PrepareMergedForRaster,
   SaveRasterizedPDF,
   SaveSelectiveRasterPDF,
   SelectPDFFilesWithWarnings,
+  SelectSaveDirectory,
   SelectSavePath,
 } from "../../wailsjs/go/main/App";
 import {
@@ -33,7 +36,7 @@ import type { AutoResizeWindowOptions, EduPDFBackend, ProgressEvent, UpdateProgr
 const BASE_WINDOW_HEIGHT = 700;
 const MIN_WINDOW_HEIGHT = 620;
 const MAX_AUTO_WINDOW_HEIGHT = 850;
-const QUEUE_FIXED_CHROME_HEIGHT = 448;
+const QUEUE_FIXED_CHROME_HEIGHT = 500;
 const FILE_ROW_HEIGHT = 72;
 const QUEUE_BOTTOM_BUFFER = 20;
 
@@ -137,14 +140,19 @@ export function createDesktopBackend(): EduPDFBackend {
     selectFilesWithWarnings: () => SelectPDFFilesWithWarnings(),
     inspectFilePaths: (paths: string[]) => InspectFilesWithWarnings(paths),
     selectSavePath: (defaultName: string) => SelectSavePath(defaultName),
+    selectSaveDirectory: () => SelectSaveDirectory(),
+    prepareBatchOutputDir: (dir: string, inputPaths: string[], outputNames: string[]) =>
+      PrepareBatchOutputDir(dir, inputPaths, outputNames),
     compressAndMerge: (inputPaths: string[], savePath: string, targetBytes: number) =>
       CompressAndMerge(inputPaths, savePath, targetBytes),
-    planRasterPages: (savePath: string) => PlanRasterPages(savePath),
+    planRasterPages: (savePath: string, targetBytes: number) =>
+      PlanRasterPagesWithTarget(savePath, targetBytes),
     prepareMergedForRaster: (inputPaths: string[]) => PrepareMergedForRaster(inputPaths),
     saveSelectiveRasterPDF: (raster, savePath, targetBytes) =>
       SaveSelectiveRasterPDF(raster.pageNumbers, raster.pages, raster.pageDims, savePath, targetBytes),
     saveRasterizedPDF: (raster, savePath, originalSize, targetBytes) =>
       SaveRasterizedPDF(raster.pages, raster.pageDims, savePath, originalSize, targetBytes),
+    commitCandidate: (savePath: string) => CommitGoCandidate(savePath),
     discardCandidate: (savePath: string) => DiscardGoCandidate(savePath),
     createPreview: (inputPaths: string[], targetBytes: number) => CreatePreview(inputPaths, targetBytes),
     createPreviewFromSaved: (inputPaths: string[], savedOutputPath: string, targetBytes: number) =>

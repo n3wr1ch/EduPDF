@@ -14,8 +14,15 @@ import {
   sweepStaleOPFSEntries,
 } from "./web/opfsStorage";
 import { getSharedWasmClient, type WasmInputRef, type WasmPdfOutput } from "./web/wasmClient";
+import { buildStoreZip } from "./zipStore";
 
 const SUPPORTED_EXT_RE = /\.(pdf|jpe?g|png|bmp|gif|webp|tiff?)$/i;
+const WEB_BATCH_OUTPUT_RE = /^web-out:\d+\/\d+\/(.+)$/;
+
+function extractDisplayFileName(savePath: string): string {
+  const match = WEB_BATCH_OUTPUT_RE.exec(savePath);
+  return match ? match[1] : savePath;
+}
 
 /**
  * After the file dialog returns focus to the window, a selection's "change"
@@ -232,7 +239,7 @@ export function createWebBackend(): EduPDFBackend {
     const prev = storedOutputs.get(name);
     const res = wasmOut.result as pdfcomp.CompressResult;
     storedOutputs.set(name, {
-      name: fallbackFileName ?? name,
+      name: extractDisplayFileName(fallbackFileName ?? name),
       opfsKey: wasmOut.opfsKey,
       bytes: wasmOut.pdfBytes,
       pageCount: res.pageCount,
@@ -413,6 +420,15 @@ export function createWebBackend(): EduPDFBackend {
     },
     inspectBrowserFiles: (files) => inspectFileList(Array.from(files)),
     selectSavePath: async (defaultName: string) => defaultName,
+    selectSaveDirectory: async () => "web-batch",
+    prepareBatchOutputDir: async (_dir, _inputPaths, outputNames) => {
+      const batchId = seq++;
+      return {
+        outputDir: "",
+        outputPaths: outputNames.map((name, i) => `web-out:${batchId}/${i}/${name}`),
+        usedSubfolder: false,
+      };
+    },
     async compressAndMerge(inputPaths, savePath, targetBytes) {
       const epoch = cancelEpoch;
       clearCandidate(savePath);
@@ -564,6 +580,39 @@ export function createWebBackend(): EduPDFBackend {
         return recorded;
       });
     },
+    async commitCandidate(savePath) {
+      const candidate = candidateSrcs.get(savePath);
+      if (candidate) {
+        candidateSrcs.delete(savePath);
+        if (!storedOutputs.has(savePath)) {
+          storedOutputs.set(savePath, {
+            name: extractDisplayFileName(savePath),
+            opfsKey: candidate.opfsKey,
+            bytes: candidate.bytes,
+            pageCount: candidate.result.pageCount,
+            originalSize: candidate.result.originalSize,
+            compressedSize: candidate.result.compressedSize,
+          });
+        }
+        return { ...candidate.result, outputPath: savePath };
+      }
+      const stored = storedOutputs.get(savePath);
+      if (stored) {
+        return {
+          outputPath: savePath,
+          originalSize: stored.originalSize ?? 0,
+          compressedSize: stored.compressedSize ?? 0,
+          pageCount: stored.pageCount ?? 0,
+          targetBytes: 0,
+          passes: 0,
+          usedDPI: 0,
+          usedQuality: 0,
+          engine: "go-native",
+          needsRasterFallback: false,
+        } as pdfcomp.CompressResult;
+      }
+      throw new Error("확정할 변환 결과를 찾을 수 없습니다.");
+    },
     async discardCandidate(savePath) {
       clearCandidate(savePath);
       cleanupUrls(activeRasterUrls);
@@ -640,7 +689,27 @@ export function createWebBackend(): EduPDFBackend {
         throw new Error("저장할 변환 파일을 찾을 수 없습니다.");
       }
       const blob = await outputToBlob(out);
-      await saveOutputBlob(blob, out.name || outputPath || "에듀PDF_최적화.pdf");
+      await saveOutputBlob(blob, out.name || extractDisplayFileName(outputPath) || "에듀PDF_최적화.pdf");
+    },
+    async saveBatchZip(outputPaths, zipFileName) {
+      const entries: Array<{ name: string; bytes: Uint8Array }> = [];
+      for (const outputPath of outputPaths) {
+        const out = storedOutputs.get(outputPath);
+        if (!out) {
+          throw new Error(`압축할 결과 파일을 찾을 수 없습니다 (${extractDisplayFileName(outputPath)})`);
+        }
+        const blob = await outputToBlob(out);
+        entries.push({
+          name: out.name || extractDisplayFileName(outputPath),
+          bytes: new Uint8Array(await blob.arrayBuffer()),
+        });
+      }
+      const zipBytes = buildStoreZip(entries);
+      await saveOutputBlob(
+        new Blob([zipBytes.slice().buffer], { type: "application/zip" }),
+        zipFileName,
+        { description: "ZIP 압축 파일", accept: { "application/zip": [".zip"] } },
+      );
     },
     disposeInputs(paths) {
       for (const p of paths) {

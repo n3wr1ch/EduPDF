@@ -1134,3 +1134,296 @@ func TestRasterRejectsSnapshotFromDifferentPendingOutput(t *testing.T) {
 		t.Fatal("mismatched rendering replaced the destination")
 	}
 }
+
+func TestPrepareBatchOutputDirEmptyFolder(t *testing.T) {
+	a := NewApp("")
+	srcDir := t.TempDir()
+	outDir := filepath.Join(t.TempDir(), "nested-empty")
+	inA := samplePDF(t, srcDir)
+	inB := filepath.Join(srcDir, "second.pdf")
+	if _, err := pdfcomp.BuildPDFFromJPEGs([]string{rasterPage(t, 48)}, inB, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := a.PrepareBatchOutputDir(outDir, []string{inA, inB}, []string{"견적서.pdf", "산출내역"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.UsedSubfolder {
+		t.Fatalf("expected UsedSubfolder=false for empty dir, got %+v", plan)
+	}
+	if plan.OutputDir != filepath.Clean(outDir) {
+		t.Fatalf("OutputDir = %q, want %q", plan.OutputDir, filepath.Clean(outDir))
+	}
+	want := []string{
+		filepath.Join(outDir, "견적서.pdf"),
+		filepath.Join(outDir, "산출내역.pdf"),
+	}
+	if len(plan.OutputPaths) != len(want) {
+		t.Fatalf("OutputPaths = %v, want %v", plan.OutputPaths, want)
+	}
+	for i := range want {
+		if plan.OutputPaths[i] != want[i] {
+			t.Errorf("OutputPaths[%d] = %q, want %q", i, plan.OutputPaths[i], want[i])
+		}
+	}
+	if st, err := os.Stat(outDir); err != nil || !st.IsDir() {
+		t.Fatalf("expected output directory to exist, err=%v", err)
+	}
+}
+
+func TestPrepareBatchOutputDirCollisionCreatesSubfolder(t *testing.T) {
+	a := NewApp("")
+	dir := t.TempDir()
+	inA := filepath.Join(dir, "견적서.pdf")
+	if _, err := pdfcomp.BuildPDFFromJPEGs([]string{rasterPage(t, 40)}, inA, 0); err != nil {
+		t.Fatal(err)
+	}
+	origBytes, err := os.ReadFile(inA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := a.PrepareBatchOutputDir(dir, []string{inA}, []string{"견적서.pdf", "추가.pdf"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFirstDir := filepath.Join(dir, "에듀PDF_최적화")
+	if !first.UsedSubfolder || first.OutputDir != wantFirstDir {
+		t.Fatalf("first plan = %+v, want UsedSubfolder=true OutputDir=%q", first, wantFirstDir)
+	}
+	if st, err := os.Stat(wantFirstDir); err != nil || !st.IsDir() {
+		t.Fatalf("expected %q to be created, err=%v", wantFirstDir, err)
+	}
+	if first.OutputPaths[0] != filepath.Join(wantFirstDir, "견적서.pdf") || first.OutputPaths[1] != filepath.Join(wantFirstDir, "추가.pdf") {
+		t.Fatalf("unexpected first OutputPaths: %v", first.OutputPaths)
+	}
+
+	existingOnlyDir := t.TempDir()
+	existingFile := filepath.Join(existingOnlyDir, "report.pdf")
+	if err := os.WriteFile(existingFile, []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(existingOnlyDir, "에듀PDF_최적화"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	second, err := a.PrepareBatchOutputDir(existingOnlyDir, nil, []string{"report.pdf"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSecondDir := filepath.Join(existingOnlyDir, "에듀PDF_최적화 (2)")
+	if !second.UsedSubfolder || second.OutputDir != wantSecondDir {
+		t.Fatalf("second plan = %+v, want UsedSubfolder=true OutputDir=%q", second, wantSecondDir)
+	}
+	if st, err := os.Stat(wantSecondDir); err != nil || !st.IsDir() {
+		t.Fatalf("expected %q to be created, err=%v", wantSecondDir, err)
+	}
+	if second.OutputPaths[0] != filepath.Join(wantSecondDir, "report.pdf") {
+		t.Fatalf("unexpected second OutputPaths: %v", second.OutputPaths)
+	}
+
+	afterBytes, err := os.ReadFile(inA)
+	if err != nil || !bytes.Equal(origBytes, afterBytes) {
+		t.Fatal("original input file was modified")
+	}
+	afterExisting, err := os.ReadFile(existingFile)
+	if err != nil || string(afterExisting) != "existing" {
+		t.Fatal("existing file in target dir was modified")
+	}
+}
+
+func TestPrepareBatchOutputDirValidationAndDeduplication(t *testing.T) {
+	a := NewApp("")
+	dir := t.TempDir()
+
+	plan, err := a.PrepareBatchOutputDir(dir, nil, []string{"Doc.pdf", "doc.PDF", "doc", "Doc (2).pdf"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantNames := []string{"Doc.pdf", "doc (2).PDF", "doc (3).pdf", "Doc (2) (2).pdf"}
+	for i, wantName := range wantNames {
+		wantPath := filepath.Join(dir, wantName)
+		if plan.OutputPaths[i] != wantPath {
+			t.Errorf("OutputPaths[%d] = %q, want %q", i, plan.OutputPaths[i], wantPath)
+		}
+	}
+
+	filePath := filepath.Join(dir, "not-a-dir.txt")
+	if err := os.WriteFile(filePath, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.PrepareBatchOutputDir("", nil, []string{"a.pdf"}); err == nil {
+		t.Error("expected error for empty dir")
+	}
+	if _, err := a.PrepareBatchOutputDir(filePath, nil, []string{"a.pdf"}); err == nil {
+		t.Error("expected error when dir path is a regular file")
+	}
+	if _, err := a.PrepareBatchOutputDir(dir, nil, nil); err == nil {
+		t.Error("expected error for empty outputNames")
+	}
+	for _, bad := range []string{"", "   ", ".", "..", ".pdf", "sub/a.pdf", `sub\a.pdf`, "../escape.pdf"} {
+		if _, err := a.PrepareBatchOutputDir(dir, nil, []string{bad}); err == nil {
+			t.Errorf("expected error for invalid output name %q", bad)
+		}
+	}
+}
+
+func TestCommitGoCandidateSavesPendingAndRejectsSecondCall(t *testing.T) {
+	dir := t.TempDir()
+	a := NewApp("")
+	defer a.shutdown(nil)
+
+	input := samplePDF(t, dir)
+	origBytes, err := os.ReadFile(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "out.pdf")
+
+	pending, err := a.CompressAndMerge([]string{input}, out, 1)
+	if err != nil || !pending.NeedsRasterFallback {
+		t.Fatalf("expected pending Go candidate exceeding target, got %+v, %v", pending, err)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("expected output not written before commit, stat err=%v", err)
+	}
+
+	committed, err := a.CommitGoCandidate(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(out)
+	if err != nil {
+		t.Fatalf("expected committed output on disk: %v", err)
+	}
+	if committed.OutputPath != out || committed.CompressedSize != st.Size() || committed.Engine != "go-native" || !committed.NeedsRasterFallback {
+		t.Fatalf("unexpected committed result: %+v (disk size %d)", committed, st.Size())
+	}
+	if _, ok := a.pendingGoCandidates[filepath.Clean(out)]; ok {
+		t.Fatal("pending candidate remained after commit")
+	}
+	if _, err := a.CommitGoCandidate(out); err == nil {
+		t.Fatal("expected error when committing the same candidate twice")
+	}
+	if _, err := a.CommitGoCandidate(""); err == nil {
+		t.Fatal("expected error for empty outputPath")
+	}
+	afterOrig, err := os.ReadFile(input)
+	if err != nil || !bytes.Equal(origBytes, afterOrig) {
+		t.Fatal("original input was modified during commit")
+	}
+}
+
+func TestBatchIndividualPreviewPreservesOriginals(t *testing.T) {
+	a := NewApp("")
+	defer a.shutdown(nil)
+
+	dir := t.TempDir()
+	fileA := filepath.Join(dir, "A.pdf")
+	fileB := filepath.Join(dir, "B.pdf")
+	if _, err := pdfcomp.BuildPDFFromJPEGs([]string{rasterPage(t, 48)}, fileA, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pdfcomp.BuildPDFFromJPEGs([]string{rasterPage(t, 64), rasterPage(t, 32)}, fileB, 0); err != nil {
+		t.Fatal(err)
+	}
+	origA, err := os.ReadFile(fileA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origB, err := os.ReadFile(fileB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := a.PrepareBatchOutputDir(dir, []string{fileA, fileB}, []string{"A.pdf", "B.pdf"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.UsedSubfolder {
+		t.Fatalf("expected subfolder to protect originals, got %+v", plan)
+	}
+
+	const sliceTarget = 4_980_736
+	resA, err := a.CompressAndMerge([]string{fileA}, plan.OutputPaths[0], sliceTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resB, err := a.CompressAndMerge([]string{fileB}, plan.OutputPaths[1], sliceTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		input     string
+		origBytes []byte
+		output    string
+		wantPages int
+		wantSize  int64
+	}{
+		{"first", fileA, origA, plan.OutputPaths[0], 1, resA.CompressedSize},
+		{"second", fileB, origB, plan.OutputPaths[1], 2, resB.CompressedSize},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			preview, err := a.CreatePreviewFromSaved([]string{tc.input}, tc.output, sliceTarget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if preview.PageCount != tc.wantPages || preview.OrigSize != int64(len(tc.origBytes)) || preview.CompSize != tc.wantSize {
+				t.Fatalf("preview = %+v, want pages=%d orig=%d comp=%d", preview, tc.wantPages, len(tc.origBytes), tc.wantSize)
+			}
+			origRec := httptest.NewRecorder()
+			a.assetHandler().ServeHTTP(origRec, httptest.NewRequest("GET", preview.OrigURL, nil))
+			if origRec.Code != 200 || !bytes.Equal(origRec.Body.Bytes(), tc.origBytes) {
+				t.Fatalf("orig preview HTTP %d, bytes match=%t", origRec.Code, bytes.Equal(origRec.Body.Bytes(), tc.origBytes))
+			}
+			savedBytes, err := os.ReadFile(tc.output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			compRec := httptest.NewRecorder()
+			a.assetHandler().ServeHTTP(compRec, httptest.NewRequest("GET", preview.CompURL, nil))
+			if compRec.Code != 200 || !bytes.Equal(compRec.Body.Bytes(), savedBytes) {
+				t.Fatalf("comp preview HTTP %d, bytes match=%t", compRec.Code, bytes.Equal(compRec.Body.Bytes(), savedBytes))
+			}
+		})
+	}
+
+	afterA, err := os.ReadFile(fileA)
+	if err != nil || !bytes.Equal(origA, afterA) {
+		t.Fatal("fileA original corrupted")
+	}
+	afterB, err := os.ReadFile(fileB)
+	if err != nil || !bytes.Equal(origB, afterB) {
+		t.Fatal("fileB original corrupted")
+	}
+}
+
+func TestPlanRasterPagesWithTargetOverridesTargetForSelectiveSave(t *testing.T) {
+	const initialTarget = int64(4_980_736)
+	const smallerTarget = int64(3_500_000)
+	a, path, _, _ := pendingVectorPages(t, initialTarget, int(initialTarget)+300_000)
+
+	plan, err := a.PlanRasterPagesWithTarget(path, smallerTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.TargetBytes != smallerTarget || plan.Mode != "selective" || len(plan.Pages) == 0 {
+		t.Fatalf("unexpected overridden plan: %+v", plan)
+	}
+	if _, err := a.PrepareMergedForRaster([]string{path}); err != nil {
+		t.Fatal(err)
+	}
+	dims := make([]pdfcomp.PageDim, len(plan.Pages))
+	jpegs := make([]string, len(plan.Pages))
+	for i := range plan.Pages {
+		dims[i] = pdfcomp.PageDim{WidthPt: 144, HeightPt: 144}
+		jpegs[i] = "data:image/jpeg;base64," + rasterPage(t, 24)
+	}
+	res, err := a.SaveSelectiveRasterPDF(plan.Pages, jpegs, dims, path, smallerTarget)
+	if err != nil || !res.Saved || res.Result == nil || res.Result.TargetBytes != smallerTarget {
+		t.Fatalf("selective save with overridden target: %+v, %v", res, err)
+	}
+}

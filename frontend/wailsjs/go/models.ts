@@ -1,4 +1,21 @@
 export namespace main {
+	export class BatchOutputPlan {
+	    outputDir: string;
+	    outputPaths: string[];
+	    usedSubfolder: boolean;
+
+	    static createFrom(source: any = {}) {
+	        return new BatchOutputPlan(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.outputDir = source["outputDir"];
+	        this.outputPaths = source["outputPaths"] ?? [];
+	        this.usedSubfolder = source["usedSubfolder"];
+	    }
+	}
+
 	export class ExcludedFile {
 	    path: string;
 	    message: string;

@@ -69,6 +69,12 @@ type SelectiveRasterResult struct {
 	Reason string                  `json:"reason"`
 }
 
+type BatchOutputPlan struct {
+	OutputDir     string   `json:"outputDir"`
+	OutputPaths   []string `json:"outputPaths"`
+	UsedSubfolder bool     `json:"usedSubfolder"`
+}
+
 type savedComparison struct {
 	inputSnapshot
 	output       string
@@ -354,6 +360,168 @@ func (a *App) SelectSavePath(defaultName string) (string, error) {
 	return selected, nil
 }
 
+func (a *App) SelectSaveDirectory() (string, error) {
+	selected, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
+		Title: "개별 PDF 저장 폴더 선택",
+	})
+	if err != nil {
+		return "", fmt.Errorf("저장 폴더 선택 오류: %w", err)
+	}
+	return selected, nil
+}
+
+const batchOutputSubfolderBase = "에듀PDF_최적화"
+
+func sanitizeBatchOutputNames(outputNames []string) ([]string, error) {
+	if len(outputNames) == 0 {
+		return nil, fmt.Errorf("저장할 파일 이름이 없습니다")
+	}
+	used := make(map[string]struct{}, len(outputNames))
+	result := make([]string, len(outputNames))
+	for i, raw := range outputNames {
+		name := strings.TrimSpace(raw)
+		if name == "" || name == "." || name == ".." ||
+			strings.ContainsAny(name, `/\`) ||
+			strings.ContainsRune(name, '\x00') ||
+			filepath.VolumeName(name) != "" ||
+			filepath.Base(name) != name ||
+			strings.EqualFold(name, ".pdf") {
+			return nil, fmt.Errorf("올바르지 않은 출력 파일 이름입니다: %q", raw)
+		}
+		if !strings.EqualFold(filepath.Ext(name), ".pdf") {
+			name += ".pdf"
+		}
+		key := strings.ToLower(name)
+		if _, exists := used[key]; exists {
+			ext := filepath.Ext(name)
+			stem := strings.TrimSuffix(name, ext)
+			for n := 2; ; n++ {
+				candidate := fmt.Sprintf("%s (%d)%s", stem, n, ext)
+				candKey := strings.ToLower(candidate)
+				if _, taken := used[candKey]; !taken {
+					name = candidate
+					key = candKey
+					break
+				}
+			}
+		}
+		used[key] = struct{}{}
+		result[i] = name
+	}
+	return result, nil
+}
+
+func sameCleanedPath(a, b string) bool {
+	if os.PathSeparator == '\\' {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func hasBatchOutputCollision(cleanDir string, inputPaths []string, names []string) bool {
+	dirInfo, dirErr := os.Stat(cleanDir)
+	type inputEntry struct {
+		cleanPath string
+		base      string
+		dirInfo   os.FileInfo
+	}
+	inputs := make([]inputEntry, 0, len(inputPaths))
+	for _, p := range inputPaths {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		cp := filepath.Clean(p)
+		var inDirInfo os.FileInfo
+		if dirErr == nil {
+			inDirInfo, _ = os.Stat(filepath.Dir(cp))
+		}
+		inputs = append(inputs, inputEntry{
+			cleanPath: cp,
+			base:      filepath.Base(cp),
+			dirInfo:   inDirInfo,
+		})
+	}
+	for _, name := range names {
+		cand := filepath.Join(cleanDir, name)
+		for _, in := range inputs {
+			if sameCleanedPath(cand, in.cleanPath) {
+				return true
+			}
+			if dirErr == nil && in.dirInfo != nil && os.SameFile(dirInfo, in.dirInfo) && sameCleanedPath(name, in.base) {
+				return true
+			}
+		}
+		if _, err := os.Stat(cand); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func chooseBatchSubfolder(cleanDir string) (string, error) {
+	for n := 1; ; n++ {
+		name := batchOutputSubfolderBase
+		if n > 1 {
+			name = fmt.Sprintf("%s (%d)", batchOutputSubfolderBase, n)
+		}
+		candidate := filepath.Join(cleanDir, name)
+		_, err := os.Stat(candidate)
+		if os.IsNotExist(err) {
+			return candidate, nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("출력 폴더 확인 실패: %w", err)
+		}
+	}
+}
+
+func (a *App) PrepareBatchOutputDir(dir string, inputPaths []string, outputNames []string) (*BatchOutputPlan, error) {
+	trimmedDir := strings.TrimSpace(dir)
+	if trimmedDir == "" {
+		return nil, fmt.Errorf("저장 폴더 경로가 비어 있습니다")
+	}
+	names, err := sanitizeBatchOutputNames(outputNames)
+	if err != nil {
+		return nil, err
+	}
+	cleanDir := filepath.Clean(trimmedDir)
+	st, err := os.Stat(cleanDir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("저장 폴더 확인 실패: %w", err)
+		}
+		if err := os.MkdirAll(cleanDir, 0755); err != nil {
+			return nil, fmt.Errorf("저장 폴더 생성 실패: %w", err)
+		}
+	} else if !st.IsDir() {
+		return nil, fmt.Errorf("저장 위치가 폴더가 아닙니다: %s", cleanDir)
+	}
+
+	targetDir := cleanDir
+	usedSubfolder := false
+	if hasBatchOutputCollision(cleanDir, inputPaths, names) {
+		subDir, err := chooseBatchSubfolder(cleanDir)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(subDir, 0755); err != nil {
+			return nil, fmt.Errorf("출력 하위 폴더 생성 실패: %w", err)
+		}
+		targetDir = subDir
+		usedSubfolder = true
+	}
+
+	outputPaths := make([]string, len(names))
+	for i, name := range names {
+		outputPaths[i] = filepath.Join(targetDir, name)
+	}
+	return &BatchOutputPlan{
+		OutputDir:     targetDir,
+		OutputPaths:   outputPaths,
+		UsedSubfolder: usedSubfolder,
+	}, nil
+}
+
 // CompressAndMerge merges and optimizes inputPaths under targetBytes (defaults to 9.5 MB when <= 0).
 func (a *App) CompressAndMerge(inputPaths []string, outputPath string, targetBytes int64) (*pdfcomp.CompressResult, error) {
 	if strings.TrimSpace(outputPath) == "" {
@@ -425,6 +593,28 @@ func (a *App) DiscardGoCandidate(outputPath string) {
 	defer a.workMu.Unlock()
 	a.discardCandidate(filepath.Clean(outputPath))
 	a.clearScope(&a.raster)
+}
+
+func (a *App) CommitGoCandidate(outputPath string) (*pdfcomp.CompressResult, error) {
+	if strings.TrimSpace(outputPath) == "" {
+		return nil, fmt.Errorf("저장 경로가 비어 있습니다")
+	}
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
+	path := filepath.Clean(outputPath)
+	candidate, ok := a.pendingGoCandidates[path]
+	if !ok {
+		return nil, fmt.Errorf("저장할 압축 후보가 없거나 이미 만료되었습니다")
+	}
+	result, err := a.saveCandidate(candidate.result, path, candidate.inputSnapshot, candidate.result.TargetBytes)
+	if err != nil {
+		return nil, err
+	}
+	if a.raster.candidateSeq == candidate.seq {
+		a.clearScope(&a.raster)
+	}
+	a.discardCandidate(path)
+	return result, nil
 }
 
 // Prefer the compression snapshot. Without one, back up inputs that the output replaces.
@@ -689,6 +879,11 @@ func (a *App) rasterSnapshotMatches(candidate goCandidate) bool {
 
 // PlanRasterPages analyzes the pending native PDF before the WebView renders any pages.
 func (a *App) PlanRasterPages(outputPath string) (*pdfcomp.RasterPagePlan, error) {
+	return a.PlanRasterPagesWithTarget(outputPath, 0)
+}
+
+// PlanRasterPagesWithTarget analyzes the pending native PDF using targetBytes when > 0.
+func (a *App) PlanRasterPagesWithTarget(outputPath string, targetBytes int64) (*pdfcomp.RasterPagePlan, error) {
 	a.workMu.Lock()
 	defer a.workMu.Unlock()
 	path := filepath.Clean(outputPath)
@@ -696,16 +891,20 @@ func (a *App) PlanRasterPages(outputPath string) (*pdfcomp.RasterPagePlan, error
 	if !ok {
 		return nil, fmt.Errorf("고강도 변환 대상이 만료되었습니다")
 	}
+	target := candidate.result.TargetBytes
+	if targetBytes > 0 {
+		target = pdfcomp.ResolveTargetBytes(targetBytes)
+	}
 	report, err := pdfcomp.AnalyzePageWeights(filepath.Join(candidate.dir, "native.pdf"))
 	var plan pdfcomp.RasterPagePlan
 	if err != nil {
 		plan = pdfcomp.RasterPagePlan{
 			Mode: "full", Pages: []int{}, PageCount: candidate.result.PageCount,
-			NativeSize: candidate.result.CompressedSize, TargetBytes: candidate.result.TargetBytes,
+			NativeSize: candidate.result.CompressedSize, TargetBytes: target,
 			Reason: fmt.Sprintf("페이지 분석 실패: %v", err),
 		}
 	} else {
-		plan = pdfcomp.PlanRasterPages(report, candidate.result.TargetBytes)
+		plan = pdfcomp.PlanRasterPages(report, target)
 	}
 	candidate.plan = &plan
 	a.pendingGoCandidates[path] = candidate
@@ -811,10 +1010,13 @@ func (a *App) SaveRasterizedPDF(jpegBase64Pages []string, pageDims []pdfcomp.Pag
 	return result, err
 }
 
-// OpenOutputFolder opens Windows Explorer highlighting the generated output file.
+// OpenOutputFolder opens Windows Explorer highlighting the generated output file or opening a folder.
 func (a *App) OpenOutputFolder(filePath string) error {
 	cleaned := filepath.Clean(filePath)
-	if _, err := os.Stat(cleaned); err == nil {
+	if st, err := os.Stat(cleaned); err == nil {
+		if st.IsDir() {
+			return exec.Command("explorer.exe", cleaned).Start()
+		}
 		return exec.Command("explorer.exe", "/select,"+cleaned).Start()
 	}
 	dir := filepath.Dir(cleaned)
