@@ -1869,18 +1869,22 @@ func TestParallelPassLimitsDecodedBytes(t *testing.T) {
 }
 
 func TestScanResizeReservesExclusiveWorkerForOversizedScratch(t *testing.T) {
-	// At 600 DPI even the full-resolution JPEG pass can build a 300 DPI mask.
+	// Streaming separable resampling keeps scratch memory bounded so 600 DPI gray
+	// and 300 DPI color scans no longer serialize all workers to 1 thread.
 	scan := imageJob{w: 5000, h: 6000, isGray: true, hasDisplaySize: true, displayWPt: 600, displayHPt: 720}
 	weight := scan.parallelWorkBytes(0)
-	reserved := min(weight, int64(maxDecodedCacheBytes))
-	t.Logf("600 DPI scan: worker weight %d, reserved %d bytes", weight, reserved)
-	if reserved != maxDecodedCacheBytes {
-		t.Fatalf("worker weight %d reserves %d bytes, want exclusive budget %d", weight, reserved, maxDecodedCacheBytes)
+	wantScan := scan.decodedBytes() + resamplerWorkBytes(5000, 6000, 2500, 3000, true, false)
+	if weight != wantScan {
+		t.Fatalf("600 DPI scan worker weight = %d, want %d", weight, wantScan)
 	}
-	// A 120 DPI image is ineligible for a mask, but its JPEG can still be resized.
+	if maxDecodedCacheBytes/weight < 4 {
+		t.Fatalf("expected >=4 concurrent 600 DPI gray workers in %d budget, got weight=%d", maxDecodedCacheBytes, weight)
+	}
+	// A 120 DPI color image resized to 60 DPI accounts for its destination + ring buffer.
 	photo := imageJob{w: 1000, h: 1200, hasDisplaySize: true, displayWPt: 600, displayHPt: 720}
-	if got, want := photo.parallelWorkBytes(60), photo.decodedBytes()+500*1200*32; got != want {
-		t.Errorf("60 DPI JPEG worker weight = %d, want %d", got, want)
+	wantPhoto := photo.decodedBytes() + resamplerWorkBytes(1000, 1200, 500, 600, false, false)
+	if got := photo.parallelWorkBytes(60); got != wantPhoto {
+		t.Errorf("60 DPI JPEG worker weight = %d, want %d", got, wantPhoto)
 	}
 	if got, want := photo.parallelWorkBytes(0), photo.decodedBytes(); got != want {
 		t.Errorf("full-resolution JPEG worker weight = %d, want %d", got, want)

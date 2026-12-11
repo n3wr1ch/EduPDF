@@ -12,18 +12,23 @@ const { outputText } = ts.transpileModule(src.replace(/import\.meta\.url/g, '"ht
 });
 const loadRaster = compileFunction(outputText, ["require", "exports", "document"]);
 
-function documentFixture(jpegSize = () => 25, failPage = 0) {
+function documentFixture(jpegSize = () => 25, failPage = 0, numPages = 4) {
   const requested = [], cleaned = [], qualities = [], dpi = [], canvases = [];
   let taskDestroyed = 0, docDestroyed = 0;
   const document = {
     baseURI: "https://local.test/",
     createElement() {
       const canvas = {
-        getContext: () => ({ fillRect() {} }),
+        getContext: () => ({
+          fillRect() {},
+          getImageData(_x, _y, w, h) {
+            return { data: new Uint8ClampedArray(Math.max(1, w) * Math.max(1, h) * 4) };
+          },
+        }),
         toDataURL(type, quality) {
           assert.equal(type, "image/jpeg");
           qualities.push(quality);
-          return "data:image/jpeg;base64," + Buffer.alloc(jpegSize(qualities.length), qualities.length).toString("base64");
+          return "data:image/jpeg;base64," + Buffer.alloc(jpegSize(qualities.length, dpi.at(-1), quality), qualities.length & 255).toString("base64");
         },
       };
       canvases.push(canvas);
@@ -31,7 +36,7 @@ function documentFixture(jpegSize = () => 25, failPage = 0) {
     },
   };
   const pdfDoc = {
-    numPages: 4,
+    numPages,
     async getPage(n) {
       requested.push(n);
       return {
@@ -126,4 +131,67 @@ test("FullRasterKeepsOriginalProgressAndQuality", async () => {
   assert.deepEqual(progress, [10, 20, 24, 29, 33]);
   assert.equal(result.overTarget, false);
   verifyCleanup();
+});
+
+test("EncodeRGBAPopulatesRawPagesWithoutDuplicateBase64", async () => {
+  const { raster, verifyCleanup } = documentFixture(() => 40);
+  let callCount = 0;
+  const result = await raster.rasterizePdfToJpegs(
+    "snapshot",
+    10_000,
+    undefined,
+    "10MB",
+    {
+      async encodeRGBA() {
+        callCount++;
+        if (callCount === 3) {
+          throw new Error("simulate single-page encoder fallback");
+        }
+        return new Uint8Array([0xff, 0xd8, callCount, 0xff, 0xd9]);
+      },
+    },
+  );
+  assert.equal(callCount, 4);
+  assert.equal(result.pages.length, 0, "must not duplicate base64 strings when rawPages is used");
+  assert.equal(result.rawPages.length, 4, "all pages including fallback page must be in rawPages");
+  assert.deepEqual(Array.from(result.rawPages[0]), [0xff, 0xd8, 1, 0xff, 0xd9]);
+  assert.equal(result.rawPages[2].byteLength, 40, "fallback page must be decoded into rawPages");
+  assert.equal(result.estimatedBytes, 5 + 5 + 40 + 5);
+  verifyCleanup();
+});
+
+test("LargeDocRasterUsesSamplePredictionAndReusesSamplePages", async () => {
+  // 24-page document whose JPEG byte size scales quadratically with DPI:
+  // at 120 DPI each page is 400B -> 9600B total > 4000B budget.
+  // Sample prediction should probe 4 pages, jump directly to ~70 DPI, and finish
+  // with <= 32 total page renders instead of 24*3 = 72+ sequential full renders!
+  const fix = documentFixture((_attempt, curDpi) => Math.max(40, Math.round(400 * (curDpi / 120) ** 2)), 0, 24);
+  const res = await fix.raster.rasterizePdfToJpegs("snapshot", 4000);
+  assert.equal(res.overTarget, false);
+  assert.equal(res.pages.length, 24);
+  assert.equal(res.pageDims.length, 24);
+  // Page dimensions must be in exact 1..24 order after splicing sample + rest!
+  for (let i = 0; i < 24; i++) {
+    assert.equal(res.pageDims[i].widthPt, 72 + (i + 1));
+  }
+  assert.ok(fix.requested.length <= 32, `expected <=32 total page renders via sampling, got ${fix.requested.length}`);
+  fix.verifyCleanup();
+});
+
+test("LargeDocSkewedSampleContinuesRetriesUntilUnderBudget", async () => {
+  // 24-page doc where sample pages (indices 3, 9, 15, 21 -> pages 4, 10, 16, 22) are tiny,
+  // while non-sample pages are heavy so pass 1 and pass 2 both exceed target; must continue
+  // to pass 3/4 instead of stopping after a single full retry!
+  const samplePages = new Set([4, 10, 16, 22]);
+  let pageCursor = 0;
+  const fix = documentFixture((_attempt, curDpi, curQ) => {
+    const p = fix.requested[pageCursor++] ?? 1;
+    if (samplePages.has(p)) return 30;
+    return Math.max(40, Math.round(900 * (curDpi / 120) ** 2 * (curQ / 0.68)));
+  }, 0, 24);
+  const res = await fix.raster.rasterizePdfToJpegs("snapshot", 2500);
+  assert.equal(res.overTarget, false, `expected retries to converge under 2500B, got ${res.estimatedBytes}B`);
+  assert.ok(res.estimatedBytes <= 2500);
+  assert.equal(res.pages.length, 24);
+  fix.verifyCleanup();
 });

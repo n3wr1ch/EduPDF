@@ -5,6 +5,7 @@ import {
   orderIndicesForNativePass,
   planBatchOutputNames,
   planOverflowRasterOrder,
+  resolveMinFileFloorBytes,
   type BatchInputItem,
 } from "./batchBudget";
 
@@ -211,6 +212,7 @@ export async function runSeparateBatchCompression(
 
   try {
     const nativeOrder = orderIndicesForNativePass(files);
+    const effectiveMinFloor = resolveMinFileFloorBytes(totalSafeBytes, files.length, MIN_FILE_FLOOR_BYTES);
     let usedBytesSoFar = 0;
     let remainingOriginalSum = files.reduce((sum, file) => sum + file.size, 0);
 
@@ -219,12 +221,13 @@ export async function runSeparateBatchCompression(
       const idx = nativeOrder[step];
       const st = states[idx];
       const remainingCount = nativeOrder.length - step;
-      const remainingBudget = Math.max(MIN_FILE_FLOOR_BYTES, totalSafeBytes - usedBytesSoFar);
+      const remainingBudget = Math.max(effectiveMinFloor, totalSafeBytes - usedBytesSoFar);
       const fileBudget = allocateNativeBudget({
         itemSize: st.file.size,
         remainingBudget,
         remainingOriginalSum,
         remainingCount,
+        minFileFloorBytes: effectiveMinFloor,
       });
 
       const stage1Percent = 5 + Math.round((step / nativeOrder.length) * 55);
@@ -237,7 +240,7 @@ export async function runSeparateBatchCompression(
       st.outputPath = res.outputPath || st.outputPath;
       st.targetBytes = fileBudget;
       st.pendingCandidate = Boolean(res.needsRasterFallback);
-      usedBytesSoFar += res.compressedSize;
+      usedBytesSoFar += Math.min(res.compressedSize, fileBudget);
       remainingOriginalSum = Math.max(0, remainingOriginalSum - st.file.size);
       throwIfAborted(signal);
     }
@@ -264,7 +267,7 @@ export async function runSeparateBatchCompression(
 
         const idx = overflowOrder[pos];
         const st = states[idx];
-        if (st.compressedSize <= MIN_FILE_FLOOR_BYTES) continue;
+        if (st.compressedSize <= effectiveMinFloor) continue;
 
         let remainingGroupCurrentSum = 0;
         for (let k = pos; k < overflowOrder.length; k++) {
@@ -279,6 +282,7 @@ export async function runSeparateBatchCompression(
           totalTargetBytes: totalSafeBytes,
           remainingGroupCount,
           rasterSafetyRatio,
+          minFileFloorBytes: effectiveMinFloor,
         });
 
         const basePercent = 60 + Math.round((pos / overflowOrder.length) * 35);

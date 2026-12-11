@@ -246,11 +246,20 @@ func rasterPageLinks(ctx *model.Context, page types.Dict, rotate int, box *types
 // pdfcpu also writes Resources on inner Pages nodes, even when all their leaves
 // shadow them. Only inspect those ancestors affected by these replacements.
 func supersededPageResources(ctx *model.Context, selected types.IntSet) (map[int]types.Dict, types.IntSet, error) {
+	pageIndex, indexErr := collectPageIndex(ctx)
 	stale := make(map[int]types.Dict)
 	for n := range selected {
-		page, _, _, err := ctx.PageDict(context.Background(), n, false)
-		if err != nil {
-			return nil, nil, err
+		var (
+			page types.Dict
+			err  error
+		)
+		if indexErr == nil && n >= 1 && n <= len(pageIndex) {
+			page = pageIndex[n-1].dict
+		} else {
+			page, _, _, err = ctx.PageDict(context.Background(), n, false)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 		seen := types.IntSet{}
 		for parent := page.IndirectRefEntry("Parent"); parent != nil; parent = page.IndirectRefEntry("Parent") {
@@ -274,9 +283,20 @@ func supersededPageResources(ctx *model.Context, selected types.IntSet) (map[int
 	// An unselected leaf protects the nearest Resources it inherits.
 	owners := make(map[int]int)
 	for n := 1; n <= ctx.PageCount; n++ {
-		page, ref, _, err := ctx.PageDict(context.Background(), n, false)
-		if err != nil {
-			return nil, nil, err
+		var (
+			page types.Dict
+			ref  *types.IndirectRef
+			err  error
+		)
+		if indexErr == nil {
+			page = pageIndex[n-1].dict
+			r := pageIndex[n-1].ref
+			ref = &r
+		} else {
+			page, ref, _, err = ctx.PageDict(context.Background(), n, false)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 		objects, err := pageReachableObjects(ctx, page, nil)
 		if err != nil {

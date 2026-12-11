@@ -20,11 +20,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
-	xdraw "golang.org/x/image/draw"
 )
 
 const (
@@ -96,8 +96,9 @@ type CompressResult struct {
 }
 
 type passSpec struct {
-	DPI     int
-	Quality int
+	DPI         int
+	Quality     int
+	TargetBytes int64
 }
 
 func newRelaxedConfig() *model.Configuration {
@@ -181,15 +182,15 @@ func countPagesBytesRelaxed(data []byte) (int, error) {
 
 func passScheduleForTarget(targetBytes int64) []passSpec {
 	passes := []passSpec{
-		{DPI: 0, Quality: 85},
-		{DPI: 200, Quality: 82},
-		{DPI: 150, Quality: 74},
-		{DPI: 120, Quality: 62},
-		{DPI: 95, Quality: 50},
-		{DPI: 75, Quality: 38},
+		{DPI: 0, Quality: 85, TargetBytes: targetBytes},
+		{DPI: 200, Quality: 82, TargetBytes: targetBytes},
+		{DPI: 150, Quality: 74, TargetBytes: targetBytes},
+		{DPI: 120, Quality: 62, TargetBytes: targetBytes},
+		{DPI: 95, Quality: 50, TargetBytes: targetBytes},
+		{DPI: 75, Quality: 38, TargetBytes: targetBytes},
 	}
 	if targetBytes <= TargetPoomuiBytes {
-		passes = append(passes, passSpec{DPI: 60, Quality: 32})
+		passes = append(passes, passSpec{DPI: 60, Quality: 32, TargetBytes: targetBytes})
 	}
 	return passes
 }
@@ -264,33 +265,46 @@ func CompressAndMergeWithTarget(inputPaths []string, outputPath string, targetBy
 		return nil, fmt.Errorf("원본 확인 실패: %w", err)
 	}
 
+	var srcPageCount int
 	best, passesRun := optimizePDFPasses(
 		srcStat.Size(),
 		targetBytes,
 		onProgress,
 		func() (*model.Context, error) {
-			return readPDFContext(srcPath)
+			c, err := readPDFContext(srcPath)
+			if err == nil && c != nil && srcPageCount == 0 {
+				srcPageCount = c.PageCount
+			}
+			return c, err
 		},
 		func(name string, ctx *model.Context) (int64, int, string, []byte, error) {
 			out := filepath.Join(workDir, name)
+			spWrite := startProf()
 			if err := api.WriteContextFile(context.Background(), ctx, out); err != nil {
+				spWrite.add(func(p *CompressProfile) *atomic.Int64 { return &p.WriteOutNs })
 				return 0, 0, "", nil, err
 			}
-			pages, err := countPagesRelaxed(out)
-			if err != nil {
-				return 0, 0, "", nil, err
-			}
+			spWrite.add(func(p *CompressProfile) *atomic.Int64 { return &p.WriteOutNs })
 			st, err := os.Stat(out)
 			if err != nil {
 				return 0, 0, "", nil, err
 			}
-			return st.Size(), pages, out, nil, nil
+			return st.Size(), 0, out, nil, nil
 		},
 	)
 
 	// Never produce a larger file than the merged/original PDF source.
 	if best.path == "" || best.size > srcStat.Size() || (len(inputPaths) == 1 && !singleImageInput && best.size == srcStat.Size()) {
 		best = passCandidate{path: srcPath, size: srcStat.Size()}
+	}
+
+	// Validate the winning candidate BEFORE copying to outputPath; fall back to srcPath on error or page-count mismatch.
+	if best.path != srcPath {
+		if pages, err := countPagesRelaxed(best.path); err != nil || (srcPageCount > 0 && pages != srcPageCount) {
+			best = passCandidate{path: srcPath, size: srcStat.Size()}
+		} else {
+			best.pages = pages
+		}
 	}
 
 	reportProgress(onProgress, 92, "최종 PDF 파일 저장 중...")
@@ -376,6 +390,7 @@ const (
 	decodeDCT imageDecodeMode = iota
 	decodeFlateDCT
 	decodeRawOrFlate
+	decodeCCITT
 )
 
 type imageJob struct {
@@ -388,19 +403,26 @@ type imageJob struct {
 	displayWPt            float64
 	displayHPt            float64
 	hasDisplaySize        bool
+	pageNr                int
 	hasSMask              bool
 	isStrip               bool
+	stripForceColor       bool
+	stripGroupMaxLongEdge int
 	mode                  imageDecodeMode
 	rawBytes              []byte
 	isGray                bool
 	colorComp             int
 	decodeInverted        bool
 	dctColorTransformZero bool
+	ccittParms            ccittDecodeParms
 	sdForDecode           types.StreamDict
 	decodeTried           bool
 	decodeOK              bool
+	decodeFailed          bool
 	decoded               image.Image
 	decodedGray           bool
+	visualGrayChecked     bool
+	visualGray            bool
 	bilevel               bilevelCache
 	mrc                   mrcCache
 	mrcEligible           bool
@@ -461,6 +483,22 @@ func optimizePDFPasses(
 	openCtx func() (*model.Context, error),
 	writeOut contextWriterFunc,
 ) (passCandidate, int) {
+	if onProgress != nil {
+		origProgress := onProgress
+		var mu sync.Mutex
+		highWater := 0
+		onProgress = func(percent int, message string) {
+			mu.Lock()
+			if percent < highWater {
+				percent = highWater
+			} else {
+				highWater = percent
+			}
+			origProgress(percent, message)
+			mu.Unlock()
+		}
+	}
+
 	margin := int64(estimateMarginBytes)
 	if capMargin := targetBytes / 20; capMargin < margin {
 		margin = capMargin
@@ -469,15 +507,25 @@ func optimizePDFPasses(
 	var best passCandidate
 	passesRun := 0
 
+	spOpen := startProf()
 	ctx, err := openCtx()
+	spOpen.add(func(p *CompressProfile) *atomic.Int64 { return &p.OpenCtxNs })
 	if err != nil {
 		return best, 0
 	}
 
+	spCollect := startProf()
 	jobs, totalImageRawBytes, totalDecodedBytes, hasDuplicateCandidates := collectImageJobs(ctx)
+	spCollect.add(func(p *CompressProfile) *atomic.Int64 { return &p.CollectJobsNs })
 	defer func() {
 		for i := range jobs {
 			jobs[i].decoded = nil
+			jobs[i].bilevel.g4 = nil
+			jobs[i].mrc.bg = nil
+			jobs[i].mrc.maskG4 = nil
+			jobs[i].mrc.sealCrops = nil
+			jobs[i].mrc.lastBgJPEG = nil
+			jobs[i].mrc.lastSealPatches = nil
 		}
 	}()
 
@@ -490,15 +538,20 @@ func optimizePDFPasses(
 	ctxDirty := false
 	writePass := func(name string, spec passSpec, results []encodedImageResult) (passCandidate, bool) {
 		if ctxDirty {
+			spOpen := startProf()
 			ctx, err = openCtx()
+			spOpen.add(func(p *CompressProfile) *atomic.Int64 { return &p.OpenCtxNs })
 			if err != nil {
 				return passCandidate{}, false
 			}
 		}
 		ctxDirty = true // Optimization mutates the context even if the write fails.
+		spApply := startProf()
 		if err := applyEncodedResultsToContext(ctx, jobs, results); err != nil {
+			spApply.add(func(p *CompressProfile) *atomic.Int64 { return &p.ApplyContextNs })
 			return passCandidate{}, false
 		}
+		spApply.add(func(p *CompressProfile) *atomic.Int64 { return &p.ApplyContextNs })
 		size, pages, path, data, err := writeOut(name, ctx)
 		if err != nil {
 			return passCandidate{}, false
@@ -514,17 +567,68 @@ func optimizePDFPasses(
 		return best, passesRun
 	}
 
+	alignPageStripGroups(jobs, useDecodedCache)
+
+	extendPureImageIfOver := func(curBest passCandidate, curPasses int) (passCandidate, int) {
+		if !curBest.hasResult || curBest.size <= targetBytes {
+			return curBest, curPasses
+		}
+		// Only extend the native ladder for genuine pure-image PDFs with realistic budgets.
+		// Vector/font-heavy or masked PDFs still fall back cleanly to pdf.js.
+		if targetBytes < 64<<10 || len(jobs) == 0 || totalImageRawBytes < srcSize*70/100 || nonImageOverhead >= targetBytes/3 {
+			return curBest, curPasses
+		}
+		var extras []passSpec
+		if curBest.spec.DPI == 0 || curBest.spec.DPI > 60 {
+			extras = append(extras, passSpec{DPI: 60, Quality: 32, TargetBytes: targetBytes})
+		}
+		extras = append(extras,
+			passSpec{DPI: 48, Quality: 28, TargetBytes: targetBytes},
+			passSpec{DPI: 40, Quality: 25, TargetBytes: targetBytes},
+		)
+		for ei, extra := range extras {
+			curPasses++
+			extStart := 88 + ei
+			extEnd := min(91, extStart+1)
+			label := fmt.Sprintf("초고압축 단계 진행 중 (해상도 %d DPI · 품질 %d", extra.DPI, extra.Quality)
+			reportProgress(onProgress, extStart, label+")...")
+			onJobDone := makeThrottledImageProgress(onProgress, len(jobs), extStart, extEnd, label)
+			results, _ := encodePassParallelWithProgress(jobs, extra, useDecodedCache, onJobDone)
+			if measured, ok := writePass(fmt.Sprintf("pass_ext_%d.pdf", extra.DPI), extra, results); ok {
+				if measured.size < curBest.size {
+					curBest = measured
+				}
+				if curBest.size <= targetBytes {
+					break
+				}
+			}
+		}
+		return curBest, curPasses
+	}
+
+	if !useDecodedCache && len(jobs) >= samplePlanMinJobs && nonImageOverhead <= targetBytes/2 {
+		if sampledBest, sampledPasses, handled := optimizePDFPassesSampled(
+			jobs, passes, &nonImageOverhead, targetBytes, margin, onProgress, writePass,
+		); handled {
+			return extendPureImageIfOver(sampledBest, sampledPasses)
+		}
+	}
+
 	fitIdx := -1
 	for idx, spec := range passes {
 		passesRun = idx + 1
-		pct := 18 + int(float64(idx+1)/float64(len(passes))*68)
+		passStartPct := 18 + int(float64(idx)/float64(len(passes))*68)
+		passEndPct := 18 + int(float64(idx+1)/float64(len(passes))*68)
+		var passLabel string
 		if spec.DPI == 0 {
-			reportProgress(onProgress, pct, fmt.Sprintf("최적화 %d/%d단계 진행 중 (원본 해상도 보존 · 고화질 압축)...", idx+1, len(passes)))
+			passLabel = fmt.Sprintf("최적화 %d/%d단계 진행 중 (원본 해상도 보존 · 고화질 압축", idx+1, len(passes))
 		} else {
-			reportProgress(onProgress, pct, fmt.Sprintf("최적화 %d/%d단계 진행 중 (해상도 %d DPI · 품질 %d)...", idx+1, len(passes), spec.DPI, spec.Quality))
+			passLabel = fmt.Sprintf("최적화 %d/%d단계 진행 중 (해상도 %d DPI · 품질 %d", idx+1, len(passes), spec.DPI, spec.Quality)
 		}
+		reportProgress(onProgress, passStartPct, passLabel+")...")
 
-		results, totalImgBytes := encodePassParallel(jobs, spec, useDecodedCache)
+		onJobDone := makeThrottledImageProgress(onProgress, len(jobs), passStartPct, passEndPct, passLabel)
+		results, totalImgBytes := encodePassParallelWithProgress(jobs, spec, useDecodedCache, onJobDone)
 		estimatedSize := nonImageOverhead + totalImgBytes
 		isFinalPass := idx == len(passes)-1
 		measureFirst := idx == 0 && (totalImgBytes <= targetBytes || nonImageOverhead > targetBytes/2 ||
@@ -583,7 +687,7 @@ func optimizePDFPasses(
 					}
 				}
 				tried[mid] = true
-				spec := passSpec{DPI: dpi, Quality: mid}
+				spec := passSpec{DPI: dpi, Quality: mid, TargetBytes: targetBytes}
 				results, imgBytes := encodePassParallel(jobs, spec, true)
 				estimate := nonImageOverhead + imgBytes
 				if measureAll || estimate-targetBytes <= margin || hasDuplicateCandidates || hasDuplicateEncodedResults(jobs, results) {
@@ -610,7 +714,7 @@ func optimizePDFPasses(
 			refine(fit.DPI, fit.Quality+1, min(85, prev.Quality), true, fit.Quality, best.size)
 		}
 	}
-	return best, passesRun
+	return extendPureImageIfOver(best, passesRun)
 }
 
 func readPDFContext(srcPath string) (*model.Context, error) {
@@ -699,6 +803,23 @@ func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64, bool) {
 			job.mode = decodeFlateDCT
 			job.rawBytes = sd.Raw
 			job.dctColorTransformZero = hasDCTColorTransformZero(ctx, &sd)
+		case len(fpl) == 1 && fpl[0].Name == "CCITTFaxDecode":
+			if !isGray || comp != 1 {
+				continue
+			}
+			if obj, found := sd.Dict.Find("BitsPerComponent"); found {
+				value, err := ctx.DereferenceInteger(obj)
+				if err != nil || value == nil || *value != 1 {
+					continue
+				}
+			}
+			parms, ok := parseCCITTDecodeParms(ctx, &sd, &fpl[0], w, h)
+			if !ok {
+				continue
+			}
+			job.mode = decodeCCITT
+			job.rawBytes = sd.Raw
+			job.ccittParms = parms
 		case len(fpl) == 0 || (len(fpl) == 1 && fpl[0].Name == "FlateDecode"):
 			if obj, found := sd.Dict.Find("BitsPerComponent"); found {
 				value, err := ctx.DereferenceInteger(obj)
@@ -733,16 +854,21 @@ func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64, bool) {
 	}
 
 	if len(jobs) > 0 {
-		sizes := collectImageDisplaySizes(ctx)
+		spCTM := startProf()
+		sizes, pages := collectImageDisplaySizesAndPages(ctx)
+		spCTM.add(func(p *CompressProfile) *atomic.Int64 { return &p.DisplaySizesNs })
 		var xobjectOnly map[int]bool
 		for i := range jobs {
 			job := &jobs[i]
 			size, ok := sizes[job.objNr]
 			job.displayWPt, job.displayHPt = size.wPt, size.hPt
 			job.hasDisplaySize = ok
+			job.pageNr = pages[job.objNr]
 			if enableMRC && !job.isGray && job.scanResolutionEligible() {
 				if xobjectOnly == nil {
+					spXObj := startProf()
 					xobjectOnly = collectImageXObjectOnlyRefs(ctx)
+					spXObj.add(func(p *CompressProfile) *atomic.Int64 { return &p.XObjectRefsNs })
 				}
 				sd := ctx.Table[job.objNr].Object.(types.StreamDict)
 				job.mrcEligible = mrcStructureEligible(job, sd.Dict, xobjectOnly[job.objNr])
@@ -791,6 +917,12 @@ func decodeJobImage(job *imageJob) (image.Image, bool, bool) {
 			return nil, false, false
 		}
 		return decodeJPEGBytes(jpegBytes, job.w, job.h, job.colorComp, job.decodeInverted, job.dctColorTransformZero)
+	case decodeCCITT:
+		img, ok := decodeCCITTImage(job.rawBytes, job.w, job.h, job.ccittParms, job.decodeInverted)
+		if !ok {
+			return nil, false, false
+		}
+		return img, true, true
 	case decodeRawOrFlate:
 		sdCopy := job.sdForDecode
 		sdCopy.Content = nil
@@ -858,6 +990,19 @@ func (job *imageJob) targetLongEdge(dpi int) int {
 	if dpi <= 0 || job.hasSMask {
 		return 0
 	}
+	if job.isStrip && job.stripGroupMaxLongEdge > 0 {
+		groupTarget := int(math.Round(11.69 * float64(dpi)))
+		if groupTarget >= job.stripGroupMaxLongEdge {
+			return 0
+		}
+		scale := float64(groupTarget) / float64(job.stripGroupMaxLongEdge)
+		longEdge := max(job.w, job.h)
+		desired := max(1, int(math.Round(float64(longEdge)*scale)))
+		if desired >= longEdge {
+			return 0
+		}
+		return desired
+	}
 	if !job.hasDisplaySize || job.isStrip || job.displayWPt <= 0 || job.displayHPt <= 0 {
 		return int(math.Round(11.69 * float64(dpi)))
 	}
@@ -880,6 +1025,12 @@ func (job *imageJob) targetLongEdge(dpi int) int {
 }
 
 func encodeOneJob(job *imageJob, spec passSpec, useDecodedCache bool) encodedImageResult {
+	if p := activeProfile.Load(); p != nil {
+		p.TotalJobEncodes.Add(1)
+	}
+	if job.decodeFailed {
+		return encodedImageResult{}
+	}
 	var img image.Image
 	var isGray bool
 	var ok bool
@@ -887,9 +1038,29 @@ func encodeOneJob(job *imageJob, spec passSpec, useDecodedCache bool) encodedIma
 	if useDecodedCache && job.decodeTried {
 		img, isGray, ok = job.decoded, job.decodedGray, job.decodeOK
 	} else {
+		spDecode := startProf()
+		if spDecode.p != nil {
+			spDecode.p.TotalImageDecodes.Add(1)
+		}
 		img, isGray, ok = decodeJobImage(job)
 		if ok && !isGray {
-			img, isGray = convertIfVisuallyGrayscale(img)
+			if job.stripForceColor {
+				job.visualGrayChecked = true
+				job.visualGray = false
+			} else if job.visualGrayChecked {
+				if job.visualGray {
+					img = toGrayscaleImage(img)
+					isGray = true
+				}
+			} else {
+				img, isGray = convertIfVisuallyGrayscale(img)
+				job.visualGrayChecked = true
+				job.visualGray = isGray
+			}
+		}
+		spDecode.add(func(p *CompressProfile) *atomic.Int64 { return &p.DecodeNs })
+		if !ok {
+			job.decodeFailed = true
 		}
 		if useDecodedCache {
 			job.decoded, job.decodedGray, job.decodeOK = img, isGray, ok
@@ -901,37 +1072,79 @@ func encodeOneJob(job *imageJob, spec passSpec, useDecodedCache bool) encodedIma
 	}
 
 	if !job.contentAnalyzed {
+		spAnalyze := startProf()
 		job.qualityOffset = classifyImageQualityOffset(img, isGray)
+		spAnalyze.add(func(p *CompressProfile) *atomic.Int64 { return &p.DecodeNs })
 		job.contentAnalyzed = true
 	}
 
+	spResize := startProf()
 	resized := resizeIfNeeded(img, job.targetLongEdge(spec.DPI), isGray, job.isStrip)
+	spResize.add(func(p *CompressProfile) *atomic.Int64 { return &p.ResizeNs })
 	bounds := resized.Bounds()
 	newW, newH := bounds.Dx(), bounds.Dy()
 
 	jpegQ := effectiveJobQuality(spec.Quality, job.qualityOffset)
+	spJPEG := startProf()
+	if spJPEG.p != nil {
+		spJPEG.p.JpegEncodeCalls.Add(1)
+	}
 	jpegBytes, err := encodeJPEG(resized, jpegQ)
+	spJPEG.add(func(p *CompressProfile) *atomic.Int64 { return &p.JpegEncodeNs })
 	if err != nil {
 		return encodedImageResult{}
 	}
 
 	if enableBilevelG4 && isGray && job.scanResolutionEligible() {
-		if !job.bilevel.tried {
+		maxMaskDPI := maskMaxDPIForPass(spec.TargetBytes, spec.DPI)
+		effMaskDPI := min(job.sourceDPI(), maxMaskDPI)
+		tierBit := maskTierBit(maxMaskDPI)
+		needEval := !job.bilevel.tried || len(job.bilevel.g4) == 0 && job.bilevel.ok ||
+			(job.bilevel.lastMaskDPI != effMaskDPI && (job.bilevel.failedTiers&tierBit == 0))
+		if needEval {
 			if gray, ok := img.(*image.Gray); ok {
-				job.bilevel = prepareBilevel(gray, job.sourceDPI())
+				spBi := startProf()
+				if spBi.p != nil {
+					spBi.p.BilevelCalls.Add(1)
+				}
+				nb := prepareBilevelWithMaxDPI(gray, job.sourceDPI(), maxMaskDPI)
+				nb.lastMaskDPI = effMaskDPI
+				spBi.add(func(p *CompressProfile) *atomic.Int64 { return &p.BilevelNs })
+				steppingDown := job.bilevel.ok && effMaskDPI < job.bilevel.lastMaskDPI
+				if nb.ok && len(nb.g4) > 0 && (!steppingDown || len(nb.g4) < len(job.bilevel.g4)) {
+					nb.qualified = job.bilevel.qualified
+					nb.failedTiers = job.bilevel.failedTiers
+					job.bilevel = nb
+				} else {
+					failed := job.bilevel.failedTiers | tierBit
+					if job.bilevel.ok && len(job.bilevel.g4) > 0 {
+						// Preserve previous valid higher-tier G4 when lower tier fails or is larger!
+						job.bilevel.failedTiers = failed
+					} else {
+						nb.failedTiers = failed
+						job.bilevel = nb
+					}
+				}
 			}
 		}
 		b := &job.bilevel
 		jpegFraction := 0.70
-		if spec.DPI > 0 && spec.DPI <= 150 {
+		if b.qualified || (spec.DPI > 0 && spec.DPI <= 150) {
 			jpegFraction = 1
 		}
-		if b.ok && len(b.g4)+512 < job.origRawLen && float64(len(b.g4)) <= jpegFraction*float64(len(jpegBytes)) {
+		if b.ok && len(b.g4) > 0 && len(b.g4)+512 < job.origRawLen && float64(len(b.g4)) <= jpegFraction*float64(len(jpegBytes)) {
+			b.qualified = true
 			return encodedImageResult{changed: true, kind: kindG4, jpegBytes: b.g4, newW: b.w, newH: b.h, isGray: true}
 		}
 	}
 	if enableMRC && !isGray && job.mrcEligible {
-		if r := job.encodeMRC(img, job.sourceDPI(), spec.Quality, len(jpegBytes), useDecodedCache); r.changed {
+		spMRC := startProf()
+		if spMRC.p != nil {
+			spMRC.p.MrcCalls.Add(1)
+		}
+		r := job.encodeMRCForPass(img, job.sourceDPI(), spec, len(jpegBytes), useDecodedCache)
+		spMRC.add(func(p *CompressProfile) *atomic.Int64 { return &p.MrcTotalNs })
+		if r.changed {
 			return r
 		}
 	}
@@ -973,17 +1186,56 @@ func effectiveParallelWorkers(jobCount int) int {
 	return workers
 }
 
+func makeThrottledImageProgress(onProgress ProgressFunc, totalJobs, startPct, endPct int, passLabel string) func(done, total int) {
+	if onProgress == nil || totalJobs <= 1 {
+		return nil
+	}
+	var progressMu sync.Mutex
+	lastEmit := time.Now()
+	maxDone := 0
+	return func(done, total int) {
+		progressMu.Lock()
+		if done > maxDone {
+			maxDone = done
+		} else {
+			done = maxDone
+		}
+		now := time.Now()
+		if done < total && now.Sub(lastEmit) < 200*time.Millisecond {
+			progressMu.Unlock()
+			return
+		}
+		lastEmit = now
+		pct := startPct + int(float64(done)/float64(total)*float64(endPct-startPct))
+		msg := fmt.Sprintf("%s · %d/%d 이미지)...", passLabel, done, total)
+		reportProgress(onProgress, pct, msg)
+		progressMu.Unlock()
+	}
+}
+
 func encodePassParallel(jobs []imageJob, spec passSpec, useDecodedCache bool) ([]encodedImageResult, int64) {
-	return encodePassParallelWithEncoder(jobs, spec, useDecodedCache, encodeOneJob)
+	return encodePassParallelWithProgress(jobs, spec, useDecodedCache, nil)
+}
+
+func encodePassParallelWithProgress(jobs []imageJob, spec passSpec, useDecodedCache bool, onJobDone func(done, total int)) ([]encodedImageResult, int64) {
+	return encodePassParallelWithEncoderAndProgress(jobs, spec, useDecodedCache, encodeOneJob, onJobDone)
 }
 
 func encodePassParallelWithEncoder(jobs []imageJob, spec passSpec, useDecodedCache bool, encode func(*imageJob, passSpec, bool) encodedImageResult) ([]encodedImageResult, int64) {
+	return encodePassParallelWithEncoderAndProgress(jobs, spec, useDecodedCache, encode, nil)
+}
+
+func encodePassParallelWithEncoderAndProgress(jobs []imageJob, spec passSpec, useDecodedCache bool, encode func(*imageJob, passSpec, bool) encodedImageResult, onJobDone func(done, total int)) ([]encodedImageResult, int64) {
 	results := make([]encodedImageResult, len(jobs))
 	workers := effectiveParallelWorkers(len(jobs))
+	total := len(jobs)
 
 	if workers <= 1 {
 		for i := range jobs {
 			results[i] = encode(&jobs[i], spec, useDecodedCache)
+			if onJobDone != nil {
+				onJobDone(i+1, total)
+			}
 		}
 	} else {
 		// A job larger than the budget runs alone.
@@ -991,6 +1243,7 @@ func encodePassParallelWithEncoder(jobs []imageJob, spec passSpec, useDecodedCac
 		available := limit
 		budget := sync.NewCond(&sync.Mutex{})
 		var nextIdx atomic.Int64
+		var completed atomic.Int64
 		var wg sync.WaitGroup
 		wg.Add(workers)
 		for w := 0; w < workers; w++ {
@@ -1009,12 +1262,17 @@ func encodePassParallelWithEncoder(jobs []imageJob, spec passSpec, useDecodedCac
 					available -= weight
 					budget.L.Unlock()
 					func() {
+						pw := profEnterWorker()
 						defer func() {
+							profLeaveWorker(pw)
 							_ = recover()
 							budget.L.Lock()
 							available += weight
 							budget.Broadcast()
 							budget.L.Unlock()
+							if onJobDone != nil {
+								onJobDone(int(completed.Add(1)), total)
+							}
 						}()
 						results[idx] = encode(&jobs[idx], spec, useDecodedCache)
 					}()
@@ -1170,13 +1428,20 @@ func applyEncodedResultsToContext(ctx *model.Context, jobs []imageJob, results [
 		}
 	}
 
-	pruneAndNormalizePDF(ctx, skipStreamObjs)
+	spSubset := startProf()
 	subsetEmbeddedFonts(ctx)
+	spSubset.add(func(p *CompressProfile) *atomic.Int64 { return &p.SubsetFontsNs })
+	spPrune := startProf()
+	pruneAndNormalizePDF(ctx, skipStreamObjs)
+	spPrune.add(func(p *CompressProfile) *atomic.Int64 { return &p.PruneNs })
 
 	c := context.Background()
+	spOpt := startProf()
 	if err := api.OptimizeContext(c, ctx); err != nil {
+		spOpt.add(func(p *CompressProfile) *atomic.Int64 { return &p.OptimizeCtxNs })
 		return err
 	}
+	spOpt.add(func(p *CompressProfile) *atomic.Int64 { return &p.OptimizeCtxNs })
 	for i := range jobs {
 		if results[i].kind != kindMRC {
 			jobs[i].duplicate = ctx.Optimize != nil && ctx.Optimize.DuplicateImages[jobs[i].objNr] != nil
@@ -1647,20 +1912,15 @@ func resizeIfNeeded(src image.Image, maxLongEdge int, isGray bool, isStrip bool)
 		return src
 	}
 
-	scaler := xdraw.CatmullRom
+	k := kernelCatmullRom
 	if isStrip {
-		scaler = xdraw.BiLinear
+		k = kernelBiLinear
 	}
 
-	dstRect := image.Rect(0, 0, newW, newH)
 	if isGray {
-		dst := image.NewGray(dstRect)
-		scaler.Scale(dst, dstRect, src, b, xdraw.Src, nil)
-		return dst
+		return resampleGray(src, newW, newH, k)
 	}
-	dst := image.NewRGBA(dstRect)
-	scaler.Scale(dst, dstRect, src, b, xdraw.Src, nil)
-	return dst
+	return resampleRGBA(src, newW, newH, k)
 }
 
 type PageDim struct {

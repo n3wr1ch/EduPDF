@@ -3,15 +3,27 @@ package pdfcomp
 import (
 	"image"
 	"math"
-
-	xdraw "golang.org/x/image/draw"
 )
 
 type bilevelCache struct {
-	tried, ok bool
-	g4        []byte
-	w, h      int
-	reason    string
+	tried, ok   bool
+	qualified   bool
+	lastMaskDPI float64
+	failedTiers uint8
+	g4          []byte
+	w, h        int
+	reason      string
+}
+
+func maskTierBit(maxDPI float64) uint8 {
+	switch {
+	case maxDPI <= 150:
+		return 1 << 2
+	case maxDPI <= 200:
+		return 1 << 1
+	default:
+		return 1 << 0
+	}
 }
 
 type grayStats struct {
@@ -207,11 +219,38 @@ func scanTileGuards(gray *image.Gray, low, high float64, colorScan bool) string 
 }
 
 func scanMaskDimensions(w, h int, srcDPI float64) (int, int, float64) {
-	if srcDPI <= 300 {
+	return scanMaskDimensionsWithMaxDPI(w, h, srcDPI, 300)
+}
+
+func scanMaskDimensionsWithMaxDPI(w, h int, srcDPI, maxDPI float64) (int, int, float64) {
+	if maxDPI <= 0 {
+		maxDPI = 300
+	}
+	if srcDPI <= maxDPI {
 		return w, h, srcDPI
 	}
-	scale := 300 / srcDPI
-	return max(1, int(math.Round(float64(w)*scale))), max(1, int(math.Round(float64(h)*scale))), 300
+	scale := maxDPI / srcDPI
+	return max(1, int(math.Round(float64(w)*scale))), max(1, int(math.Round(float64(h)*scale))), maxDPI
+}
+
+// maskMaxDPIForPass selects the 1-bit mask DPI cap for MRC and bilevel G4.
+// For 5MB 품의용 targets, high passes preserve 300 DPI, mid/low passes step to the
+// 200 DPI default floor, and only extreme overflow passes (<=75 DPI) allow 150 DPI.
+func maskMaxDPIForPass(targetBytes int64, passDPI int) float64 {
+	if targetBytes > 0 && targetBytes <= TargetPoomuiBytes {
+		switch {
+		case passDPI > 0 && passDPI <= 75:
+			return 150
+		case passDPI > 0 && passDPI <= 120:
+			return 200
+		default:
+			return 300
+		}
+	}
+	if passDPI > 0 && passDPI <= 95 {
+		return 200
+	}
+	return 300
 }
 
 func tileLuminance(gray *image.Gray, tile image.Rectangle) (mean, variance float64) {
@@ -255,26 +294,29 @@ func hasNewShadedTile(src, scaled *image.Gray) bool {
 }
 
 func prepareBilevel(gray *image.Gray, srcDPI float64) bilevelCache {
+	return prepareBilevelWithMaxDPI(gray, srcDPI, 300)
+}
+
+func prepareBilevelWithMaxDPI(gray *image.Gray, srcDPI, maxMaskDPI float64) bilevelCache {
 	stats, reason := classifyBilevel(gray)
 	if reason != "" {
-		return bilevelCache{tried: true, reason: reason}
+		return bilevelCache{tried: true, lastMaskDPI: maxMaskDPI, reason: reason}
 	}
-	w, h, dpi := scanMaskDimensions(gray.Rect.Dx(), gray.Rect.Dy(), srcDPI)
+	w, h, dpi := scanMaskDimensionsWithMaxDPI(gray.Rect.Dx(), gray.Rect.Dy(), srcDPI, maxMaskDPI)
 	if w != gray.Rect.Dx() || h != gray.Rect.Dy() {
 		if hasSourceHalftone(gray, stats) {
-			return bilevelCache{tried: true, reason: "halftone"}
+			return bilevelCache{tried: true, lastMaskDPI: maxMaskDPI, reason: "halftone"}
 		}
-		scaled := image.NewGray(image.Rect(0, 0, w, h))
-		xdraw.CatmullRom.Scale(scaled, scaled.Rect, gray, gray.Rect, xdraw.Src, nil)
+		scaled := resampleGray(gray, w, h, kernelCatmullRom)
 		if hasNewShadedTile(gray, scaled) {
-			return bilevelCache{tried: true, reason: "shaded"}
+			return bilevelCache{tried: true, lastMaskDPI: maxMaskDPI, reason: "shaded"}
 		}
 		gray = scaled
 	}
 	bits, before, after, localHalftone := sauvolaWithInkCounts(gray, dpi, stats)
 	// Isolated dots can carry printed tone even on a page with plenty of text.
 	if localHalftone || before-after > before/10 || float64(after) < minBilevelBlackFraction*float64(w*h) {
-		return bilevelCache{tried: true, reason: "halftone"}
+		return bilevelCache{tried: true, lastMaskDPI: maxMaskDPI, reason: "halftone"}
 	}
-	return bilevelCache{tried: true, ok: true, w: w, h: h, g4: encodeG4(bits, w, h, (w+7)/8)}
+	return bilevelCache{tried: true, ok: true, lastMaskDPI: maxMaskDPI, w: w, h: h, g4: encodeG4(bits, w, h, (w+7)/8)}
 }

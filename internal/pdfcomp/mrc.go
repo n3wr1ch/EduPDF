@@ -8,6 +8,7 @@ import (
 	"image/color"
 	"math"
 	"sort"
+	"sync/atomic"
 
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
@@ -36,12 +37,22 @@ type mrcSealPatch struct {
 
 type mrcCache struct {
 	tried, ok            bool
+	qualified            bool
 	stats                mrcStats
+	baseBgDPI            float64
+	lastMaskDPI          float64
+	lastBgFactor         int
+	failedTiers          uint8
 	factor, maskW, maskH int
 	maskG4               []byte
 	bg                   *image.RGBA
 	sealROIs             []image.Rectangle
 	sealCrops            []*image.RGBA
+	lastBgQ              int
+	lastBgW, lastBgH     int
+	lastBgJPEG           []byte
+	lastPatchQ           int
+	lastSealPatches      []mrcSealPatch
 }
 
 // Track the context of each reference. The same indirect dictionary can be
@@ -164,7 +175,7 @@ func mrcFactor(w, h int, srcDPI, bgDPI float64) int {
 
 func (job *imageJob) mrcWorkBytes() int64 {
 	weight := job.decodedBytes()
-	if !job.mrcEligible {
+	if !job.mrcEligible || (job.mrc.tried && !job.mrc.ok) {
 		return weight
 	}
 	f := max(2, mrcFactor(job.w, job.h, job.sourceDPI(), 150))
@@ -172,20 +183,20 @@ func (job *imageJob) mrcWorkBytes() int64 {
 }
 
 func (job *imageJob) parallelWorkBytes(dpi int) int64 {
-	var scratchWidth int
+	var resizeWork int64
 	if w, h := resizeDimensions(job.w, job.h, job.targetLongEdge(dpi)); w != job.w || h != job.h {
-		scratchWidth = w
+		resizeWork = resamplerWorkBytes(job.w, job.h, w, h, job.isGray, job.isStrip)
 	}
 	// An RGB scan may become gray after decoding and take the bilevel path.
 	if (enableBilevelG4 || job.mrcEligible) && job.scanResolutionEligible() {
 		w, h, _ := scanMaskDimensions(job.w, job.h, job.sourceDPI())
 		if w != job.w || h != job.h {
-			scratchWidth = max(scratchWidth, w)
+			resizeWork = max(resizeWork, resamplerWorkBytes(job.w, job.h, w, h, true, false))
 		}
 	}
-	// The JPEG and mask resizes run in sequence. Each x/image kernel scaler
-	// uses one [4]float64 per destination column and source row.
-	return job.mrcWorkBytes() + int64(scratchWidth)*int64(job.h)*32
+	// Streaming separable resampling keeps only a small ring buffer of source rows
+	// plus the destination image rather than a full [dstW*srcH][4]float64 scratch.
+	return job.mrcWorkBytes() + resizeWork
 }
 
 func mrcLuminance(r, g, b uint8) uint8 {
@@ -483,6 +494,16 @@ func acceptMRC(payload int64, jpegLen, origRawLen int) bool {
 	return payload*4 <= int64(jpegLen)*3 && payload+1024 < int64(origRawLen)
 }
 
+func mrcAcceptsForPass(payload int64, jpegLen, origRawLen int, qualified bool, dpi int) bool {
+	if payload+1024 >= int64(origRawLen) {
+		return false
+	}
+	if qualified || (dpi > 0 && dpi <= 150) {
+		return payload <= int64(jpegLen)
+	}
+	return acceptMRC(payload, jpegLen, origRawLen)
+}
+
 const (
 	sealMaxPatches       = 6
 	sealMaxPatchLongEdge = 480
@@ -659,130 +680,261 @@ func cropSealRGBA(img image.Image, roi image.Rectangle, maxLongEdge int) *image.
 		scale := float64(maxLongEdge) / float64(longEdge)
 		sw := max(1, int(math.Round(float64(rw)*scale)))
 		sh := max(1, int(math.Round(float64(rh)*scale)))
-		scaled := image.NewRGBA(image.Rect(0, 0, sw, sh))
-		xdraw.CatmullRom.Scale(scaled, scaled.Rect, cropped, cropped.Rect, xdraw.Src, nil)
-		return scaled
+		return resampleRGBA(cropped, sw, sh, kernelCatmullRom)
 	}
 	return cropped
 }
 
 func (job *imageJob) encodeMRC(img image.Image, srcDPI float64, quality, jpegLen int, useDecodedCache bool) encodedImageResult {
+	return job.encodeMRCForPass(img, srcDPI, passSpec{Quality: quality}, jpegLen, useDecodedCache)
+}
+
+func (job *imageJob) encodeMRCForPass(img image.Image, srcDPI float64, spec passSpec, jpegLen int, useDecodedCache bool) encodedImageResult {
 	cache := &job.mrc
 	if cache.tried && !cache.ok {
 		return encodedImageResult{}
 	}
-	bg := cache.bg
-	if bg == nil {
-		var luma *image.Gray
-		stats := cache.stats
-		first := !cache.tried
-		if first {
-			var chroma float64
-			var ok bool
-			cache.tried = true
-			luma, stats, chroma, ok = classifyMRC(img)
+	dpi := spec.DPI
+	quality := spec.Quality
+	bgQ := max(45, min(80, quality-6))
+	patchQ := max(82, min(92, quality+8))
+	maxMaskDPI := maskMaxDPIForPass(spec.TargetBytes, dpi)
+	effMaskDPI := min(srcDPI, maxMaskDPI)
+	tierBit := maskTierBit(maxMaskDPI)
+
+	effectiveBgDPIFor := func(baseDPI, maskCap float64) float64 {
+		bgDPI := baseDPI
+		if bgDPI <= 0 {
+			bgDPI = 100
+		}
+		if maskCap <= 150 && bgDPI > 75 {
+			bgDPI = 75
+		} else if maskCap <= 200 && dpi > 0 && dpi <= 95 && bgDPI > 100 {
+			bgDPI = 100
+		}
+		return bgDPI
+	}
+
+	// Determine whether mask DPI tier or background downscale factor changed before reusing cache.
+	wantMaskTierChange := cache.tried && effMaskDPI != cache.lastMaskDPI && (cache.failedTiers&tierBit == 0)
+	var wantBgFactor int
+	var bgFactorChanged bool
+	if cache.tried {
+		effMaskForBg := maxMaskDPI
+		if cache.failedTiers&tierBit != 0 && cache.lastMaskDPI > 0 {
+			effMaskForBg = cache.lastMaskDPI
+		}
+		wantBgFactor = max(2, mrcFactor(job.w, job.h, srcDPI, effectiveBgDPIFor(cache.baseBgDPI, effMaskForBg)))
+		bgFactorChanged = wantBgFactor != cache.lastBgFactor
+	}
+
+	bgJPEG := cache.lastBgJPEG
+	bgW, bgH := cache.lastBgW, cache.lastBgH
+	needBgJPEG := !cache.tried || wantMaskTierChange || bgFactorChanged || cache.lastBgQ != bgQ || len(bgJPEG) == 0
+
+	if needBgJPEG {
+		// Only reuse cached bg RGBA when neither mask tier nor background factor changed.
+		var bg *image.RGBA
+		if cache.tried && !wantMaskTierChange && !bgFactorChanged {
+			bg = cache.bg
+		}
+		if bg == nil {
+			var luma *image.Gray
+			stats := cache.stats
+			first := !cache.tried
+			if first {
+				var chroma float64
+				var ok bool
+				cache.tried = true
+				luma, stats, chroma, ok = classifyMRC(img)
+				if !ok {
+					return encodedImageResult{}
+				}
+				bgDPI := 100.
+				if chroma >= 0.002 || len(stats.mildInkTiles) > 0 {
+					bgDPI = 150
+				}
+				cache.baseBgDPI = bgDPI
+				cache.factor = mrcFactor(job.w, job.h, srcDPI, bgDPI)
+				if cache.factor < 2 {
+					return encodedImageResult{}
+				}
+				cache.sealROIs = detectSealROIs(img, stats)
+				if useDecodedCache && len(cache.sealROIs) > 0 {
+					cache.sealCrops = make([]*image.RGBA, len(cache.sealROIs))
+					for i, roi := range cache.sealROIs {
+						cache.sealCrops[i] = cropSealRGBA(img, roi, sealMaxPatchLongEdge)
+					}
+				}
+			}
+
+			buildLuma := func(mw, mh int) *image.Gray {
+				l := luma
+				if l == nil {
+					l = image.NewGray(image.Rect(0, 0, job.w, job.h))
+					rgb := grayscaleRGBReader(img)
+					o := img.Bounds().Min
+					for y := range job.h {
+						for x := range job.w {
+							l.Pix[y*l.Stride+x] = mrcLuminance(rgb(x+o.X, y+o.Y))
+						}
+					}
+				}
+				if mw != job.w || mh != job.h {
+					l = resampleGray(l, mw, mh, kernelCatmullRom)
+				}
+				return l
+			}
+
+			targetMaskCap := maxMaskDPI
+			if !first && !wantMaskTierChange && cache.lastMaskDPI > 0 {
+				targetMaskCap = cache.lastMaskDPI
+			}
+			mw, mh, maskDPI := scanMaskDimensionsWithMaxDPI(job.w, job.h, srcDPI, targetMaskCap)
+			mask, ok := mrcForeground(img, buildLuma(mw, mh), maskDPI, stats)
 			if !ok {
-				return encodedImageResult{}
-			}
-			bgDPI := 100.
-			if chroma >= 0.002 || len(stats.mildInkTiles) > 0 {
-				bgDPI = 150
-			}
-			cache.factor = mrcFactor(job.w, job.h, srcDPI, bgDPI)
-			if cache.factor < 2 {
-				return encodedImageResult{}
-			}
-			cache.sealROIs = detectSealROIs(img, stats)
-			if useDecodedCache && len(cache.sealROIs) > 0 {
-				cache.sealCrops = make([]*image.RGBA, len(cache.sealROIs))
-				for i, roi := range cache.sealROIs {
-					cache.sealCrops[i] = cropSealRGBA(img, roi, sealMaxPatchLongEdge)
+				if first {
+					return encodedImageResult{}
+				}
+				// Transactional fallback: preserve previous valid tier when a lower tier fails.
+				if wantMaskTierChange {
+					cache.failedTiers |= tierBit
+				}
+				if !cache.ok {
+					return encodedImageResult{}
+				}
+				prevMaskCap := cache.lastMaskDPI
+				prevFactor := max(2, mrcFactor(job.w, job.h, srcDPI, effectiveBgDPIFor(cache.baseBgDPI, prevMaskCap)))
+				if cache.bg != nil && cache.lastBgFactor == prevFactor {
+					bg = cache.bg
+				} else if cache.lastBgQ == bgQ && cache.lastBgFactor == prevFactor && len(cache.lastBgJPEG) > 0 {
+					bgJPEG = cache.lastBgJPEG
+					bgW, bgH = cache.lastBgW, cache.lastBgH
+					goto sealsStage
+				} else {
+					pmw, pmh, pMaskDPI := scanMaskDimensionsWithMaxDPI(job.w, job.h, srcDPI, prevMaskCap)
+					pMask, pok := mrcForeground(img, buildLuma(pmw, pmh), pMaskDPI, stats)
+					if !pok {
+						return encodedImageResult{}
+					}
+					bg = mrcBackground(img, pMask, pmw, pmh, prevFactor)
+					if useDecodedCache {
+						cache.bg = bg
+					}
+					cache.lastBgFactor = prevFactor
+				}
+			} else {
+				factor := max(2, mrcFactor(job.w, job.h, srcDPI, effectiveBgDPIFor(cache.baseBgDPI, targetMaskCap)))
+				newBg := mrcBackground(img, mask, mw, mh, factor)
+				if first || wantMaskTierChange {
+					cache.maskG4 = encodeG4(mask, mw, mh, (mw+7)/8)
+					cache.maskW, cache.maskH, cache.ok = mw, mh, true
+					cache.lastMaskDPI = maskDPI
+				}
+				cache.factor = factor
+				cache.lastBgFactor = factor
+				bg = newBg
+				if useDecodedCache {
+					cache.bg = bg
+				} else {
+					cache.bg = nil
+				}
+				if first {
+					cache.stats = stats
 				}
 			}
 		}
-		mw, mh, dpi := scanMaskDimensions(job.w, job.h, srcDPI)
-		if luma == nil {
-			luma = image.NewGray(image.Rect(0, 0, job.w, job.h))
-			rgb := grayscaleRGBReader(img)
-			o := img.Bounds().Min
-			for y := range job.h {
-				for x := range job.w {
-					luma.Pix[y*luma.Stride+x] = mrcLuminance(rgb(x+o.X, y+o.Y))
-				}
-			}
+		spBgJPEG := startProf()
+		if spBgJPEG.p != nil {
+			spBgJPEG.p.JpegEncodeCalls.Add(1)
 		}
-		if mw != job.w || mh != job.h {
-			scaled := image.NewGray(image.Rect(0, 0, mw, mh))
-			xdraw.CatmullRom.Scale(scaled, scaled.Rect, luma, luma.Rect, xdraw.Src, nil)
-			luma = scaled
-		}
-		mask, ok := mrcForeground(img, luma, dpi, stats)
-		if !ok {
+		var err error
+		bgJPEG, err = encodeJPEG(bg, bgQ)
+		spBgJPEG.add(func(p *CompressProfile) *atomic.Int64 { return &p.MrcJpegNs })
+		if err != nil {
 			return encodedImageResult{}
 		}
-		if first {
-			cache.maskG4 = encodeG4(mask, mw, mh, (mw+7)/8)
-			cache.maskW, cache.maskH, cache.ok = mw, mh, true
+		bgW, bgH = bg.Rect.Dx(), bg.Rect.Dy()
+		// Retain compressed bg JPEG across passes when cached or in the Q50/38/32 clamp zone.
+		if useDecodedCache || bgQ == 45 {
+			cache.lastBgQ = bgQ
+			cache.lastBgW, cache.lastBgH = bgW, bgH
+			cache.lastBgJPEG = bgJPEG
+		} else {
+			cache.lastBgQ = 0
+			cache.lastBgJPEG = nil
 		}
-		bg = mrcBackground(img, mask, mw, mh, cache.factor)
-		if useDecodedCache {
-			cache.bg = bg
-		} else if first {
-			cache.stats = stats
-		}
-	}
-	jpeg, err := encodeJPEG(bg, max(45, min(80, quality-6)))
-	if err != nil {
-		return encodedImageResult{}
 	}
 
+sealsStage:
 	var sealPatches []mrcSealPatch
 	if len(cache.sealROIs) > 0 {
-		patchQ := max(82, min(92, quality+8))
-		sealPatches = make([]mrcSealPatch, 0, len(cache.sealROIs))
-		for i, roi := range cache.sealROIs {
-			var crop *image.RGBA
-			if i < len(cache.sealCrops) && cache.sealCrops[i] != nil {
-				crop = cache.sealCrops[i]
-			} else if img != nil {
-				crop = cropSealRGBA(img, roi, sealMaxPatchLongEdge)
+		if cache.lastPatchQ == patchQ && cache.lastSealPatches != nil {
+			sealPatches = cache.lastSealPatches
+		} else {
+			allSealsOK := true
+			sealPatches = make([]mrcSealPatch, 0, len(cache.sealROIs))
+			for i, roi := range cache.sealROIs {
+				var crop *image.RGBA
+				if i < len(cache.sealCrops) && cache.sealCrops[i] != nil {
+					crop = cache.sealCrops[i]
+				} else if img != nil {
+					crop = cropSealRGBA(img, roi, sealMaxPatchLongEdge)
+				}
+				if crop == nil {
+					allSealsOK = false
+					continue
+				}
+				spPatch := startProf()
+				if spPatch.p != nil {
+					spPatch.p.JpegEncodeCalls.Add(1)
+				}
+				patchJPEG, err := encodeJPEG444(crop, patchQ)
+				spPatch.add(func(p *CompressProfile) *atomic.Int64 { return &p.MrcJpegNs })
+				if err != nil {
+					allSealsOK = false
+					continue
+				}
+				sealPatches = append(sealPatches, mrcSealPatch{
+					x:      roi.Min.X,
+					y:      roi.Min.Y,
+					w:      roi.Dx(),
+					h:      roi.Dy(),
+					srcW:   job.w,
+					srcH:   job.h,
+					patchW: crop.Rect.Dx(),
+					patchH: crop.Rect.Dy(),
+					jpeg:   patchJPEG,
+				})
 			}
-			if crop == nil {
-				continue
+			// Only cache seal patches when all ROIs encoded cleanly (transient failures retry next pass).
+			if allSealsOK && (useDecodedCache || patchQ == 82) {
+				cache.lastPatchQ = patchQ
+				cache.lastSealPatches = sealPatches
 			}
-			patchJPEG, err := encodeJPEG444(crop, patchQ)
-			if err != nil {
-				continue
-			}
-			sealPatches = append(sealPatches, mrcSealPatch{
-				x:      roi.Min.X,
-				y:      roi.Min.Y,
-				w:      roi.Dx(),
-				h:      roi.Dy(),
-				srcW:   job.w,
-				srcH:   job.h,
-				patchW: crop.Rect.Dx(),
-				patchH: crop.Rect.Dy(),
-				jpeg:   patchJPEG,
-			})
 		}
 	}
 
+	if len(cache.maskG4) == 0 || len(bgJPEG) == 0 {
+		return encodedImageResult{}
+	}
 	res := encodedImageResult{
 		kind: kindMRC, changed: true,
-		jpegBytes: jpeg, newW: bg.Rect.Dx(), newH: bg.Rect.Dy(),
+		jpegBytes: bgJPEG, newW: bgW, newH: bgH,
 		maskG4: cache.maskG4, maskW: cache.maskW, maskH: cache.maskH,
 		sealPatches: sealPatches,
 	}
-	if !acceptMRC(res.payloadBytes(), jpegLen, job.origRawLen) {
+	if !mrcAcceptsForPass(res.payloadBytes(), jpegLen, job.origRawLen, cache.qualified, dpi) {
 		if len(res.sealPatches) > 0 {
 			res.sealPatches = nil
-			if acceptMRC(res.payloadBytes(), jpegLen, job.origRawLen) {
+			if mrcAcceptsForPass(res.payloadBytes(), jpegLen, job.origRawLen, cache.qualified, dpi) {
+				cache.qualified = true
 				return res
 			}
 		}
 		return encodedImageResult{}
 	}
+	cache.qualified = true
 	return res
 }
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
@@ -119,30 +120,43 @@ func CompressBytesWithTarget(inputs []MemoryInput, targetBytes int64, onProgress
 	}
 
 	srcSize := int64(len(srcBytes))
+	var srcPageCount int
 	best, passesRun := optimizePDFPasses(
 		srcSize,
 		targetBytes,
 		onProgress,
 		func() (*model.Context, error) {
-			return readPDFContextBytes(srcBytes)
+			c, err := readPDFContextBytes(srcBytes)
+			if err == nil && c != nil && srcPageCount == 0 {
+				srcPageCount = c.PageCount
+			}
+			return c, err
 		},
 		func(_ string, ctx *model.Context) (int64, int, string, []byte, error) {
 			var out bytes.Buffer
+			spWrite := startProf()
 			if err := api.WriteContext(context.Background(), ctx, &out); err != nil {
+				spWrite.add(func(p *CompressProfile) *atomic.Int64 { return &p.WriteOutNs })
 				return 0, 0, "", nil, err
 			}
+			spWrite.add(func(p *CompressProfile) *atomic.Int64 { return &p.WriteOutNs })
 			outBytes := out.Bytes()
-			pages, err := countPagesBytesRelaxed(outBytes)
-			if err != nil {
-				return 0, 0, "", nil, err
-			}
-			return int64(len(outBytes)), pages, "", outBytes, nil
+			return int64(len(outBytes)), 0, "", outBytes, nil
 		},
 	)
 
 	// Never produce a larger file than the merged/original PDF source.
 	if !best.hasResult || best.size > srcSize || (len(inputs) == 1 && !singleImageInput && best.size == srcSize) {
 		best = passCandidate{hasResult: true, data: srcBytes, size: srcSize}
+	}
+
+	// Validate candidate before returning; fall back to srcBytes on error or page-count mismatch.
+	if len(best.data) > 0 && (len(srcBytes) == 0 || &best.data[0] != &srcBytes[0]) {
+		if pages, err := countPagesBytesRelaxed(best.data); err != nil || (srcPageCount > 0 && pages != srcPageCount) {
+			best = passCandidate{hasResult: true, data: srcBytes, size: srcSize}
+		} else {
+			best.pages = pages
+		}
 	}
 
 	reportProgress(onProgress, 92, "최종 PDF 데이터 마무리 중...")

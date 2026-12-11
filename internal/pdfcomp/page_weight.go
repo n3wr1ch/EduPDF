@@ -250,13 +250,24 @@ func analyzePageWeightsContext(ctx *model.Context, fileSize int64) *PageWeightRe
 	sets := make([]types.IntSet, ctx.PageCount)
 	refPages := make(map[int]int)
 	sizes := make(map[int]int64)
+	pageIndex, indexErr := collectPageIndex(ctx)
 	for i := range report.Pages {
 		weight := &report.Pages[i]
 		weight.PageNr = i + 1
-		page, _, attrs, err := ctx.PageDict(context.Background(), i+1, false)
-		if err != nil {
-			weight.IneligibleWhy = err.Error()
-			continue
+		var (
+			page  types.Dict
+			attrs *model.InheritedPageAttrs
+			err   error
+		)
+		if indexErr == nil {
+			page = pageIndex[i].dict
+			attrs = &pageIndex[i].attrs
+		} else {
+			page, _, attrs, err = ctx.PageDict(context.Background(), i+1, false)
+			if err != nil {
+				weight.IneligibleWhy = err.Error()
+				continue
+			}
 		}
 		sets[i], err = pageReachableObjects(ctx, page, sizes)
 		for n := range sets[i] {

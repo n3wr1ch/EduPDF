@@ -941,3 +941,119 @@ test("Web backend batch flow compresses, commits pending candidate, downloads cl
   assert.deepEqual(zipEntries[0].bytes, pdf1Bytes);
   assert.deepEqual(zipEntries[1].bytes, pdf2Bytes);
 });
+
+test("resolveMinFileFloorBytes avoids 64KiB collision for 80 files under 4.75MiB", async () => {
+  const totalSafeBytes = 4_980_736; // TargetPoomuiBytes (4.75 MiB)
+  const floor = batchBudget.resolveMinFileFloorBytes(totalSafeBytes, 80);
+  assert.ok(floor < batchBudget.MIN_FILE_FLOOR_BYTES, `expected floor < 64KiB, got ${floor}`);
+  assert.ok(floor * 80 <= totalSafeBytes, "80 * floor must fit within totalSafeBytes");
+  const rasterBudget = batchBudget.allocateRasterBudgetForItem({
+    itemCurrentSize: 100 * KB,
+    remainingGroupCurrentSum: 80 * 100 * KB,
+    totalCurrentSize: 80 * 100 * KB,
+    totalTargetBytes: totalSafeBytes,
+    remainingGroupCount: 80,
+    rasterSafetyRatio: 4_450_000 / 4_980_736,
+    minFileFloorBytes: floor,
+  });
+  assert.equal(rasterBudget.safeTargetBytes, floor);
+  assert.ok(
+    rasterBudget.rasterTargetBytes < rasterBudget.safeTargetBytes,
+    `rasterTargetBytes (${rasterBudget.rasterTargetBytes}) must preserve safety headroom below safeTargetBytes (${rasterBudget.safeTargetBytes})`,
+  );
+
+  const files = Array.from({ length: 80 }, (_, i) =>
+    makeItem(`f${i}`, `doc_${i + 1}.pdf`, 200 * KB, "pdf", 1),
+  );
+  const budgets = [];
+  const { rasterizer } = createFakeRasterizer();
+  await batchRunner.runSeparateBatchCompression({
+    files,
+    outputDir: "/out",
+    resolveOutputPath: (name) => `/out/${name}`,
+    totalSafeBytes,
+    backend: {
+      async compressSingle(_inputPath, savePath, targetBytes) {
+        budgets.push(targetBytes);
+        return {
+          outputPath: savePath,
+          originalSize: 200 * KB,
+          compressedSize: targetBytes,
+          targetBytes,
+          pageCount: 1,
+          needsRasterFallback: false,
+        };
+      },
+      async planRasterPages() { return null; },
+      async prepareMergedForRaster() { return "blob:src"; },
+      async saveSelectiveRasterPDF() { return { saved: false }; },
+      async saveRasterizedPDF() { throw new Error("unexpected"); },
+      async commitCandidate() {},
+      async discardCandidate() {},
+    },
+    rasterizer,
+  });
+  const totalAllocated = budgets.reduce((sum, b) => sum + b, 0);
+  assert.ok(totalAllocated <= totalSafeBytes, `allocated ${totalAllocated} exceeded ${totalSafeBytes}`);
+});
+
+test("runSeparateBatchCompression: early overflow does not starve subsequent files in Stage 1", async () => {
+  const files = [
+    makeItem("f1", "고정1.pdf", 4 * MB, "pdf", 4),
+    makeItem("f2", "사진2.pdf", 6 * MB, "pdf", 6),
+    makeItem("f3", "사진3.pdf", 6 * MB, "pdf", 6),
+  ];
+  const stage1Budgets = new Map();
+  const { rasterizer } = createFakeRasterizer();
+  await batchRunner.runSeparateBatchCompression({
+    files,
+    outputDir: "/out",
+    resolveOutputPath: (name) => `/out/${name}`,
+    totalSafeBytes: 9.5 * MB,
+    backend: {
+      async compressSingle(inputPath, savePath, targetBytes) {
+        if (!stage1Budgets.has(savePath)) {
+          stage1Budgets.set(savePath, targetBytes);
+        }
+        const item = files.find((f) => f.path === inputPath);
+        if (item.id === "f1") {
+          return {
+            outputPath: savePath,
+            originalSize: item.size,
+            compressedSize: 7.5 * MB, // massively overflows its ~2.375MB budget
+            targetBytes,
+            pageCount: 4,
+            needsRasterFallback: true,
+          };
+        }
+        return {
+          outputPath: savePath,
+          originalSize: item.size,
+          compressedSize: Math.min(item.size, targetBytes),
+          targetBytes,
+          pageCount: 6,
+          needsRasterFallback: false,
+        };
+      },
+      async planRasterPages() { return null; },
+      async prepareMergedForRaster() { return "blob:src"; },
+      async saveSelectiveRasterPDF() { return { saved: false }; },
+      async saveRasterizedPDF(_r, savePath, orig, targetBytes) {
+        return {
+          outputPath: savePath,
+          originalSize: orig,
+          compressedSize: targetBytes,
+          targetBytes,
+          pageCount: 4,
+          needsRasterFallback: false,
+        };
+      },
+      async commitCandidate() {},
+      async discardCandidate() {},
+    },
+    rasterizer,
+  });
+  // f2 and f3 should each receive ~3.5MB (fair split of remaining ~7.1MB), NOT be starved to ~1MB.
+  assert.ok(stage1Budgets.get("/out/사진2.pdf") > 3 * MB, `f2 was starved: ${stage1Budgets.get("/out/사진2.pdf")}`);
+  assert.ok(stage1Budgets.get("/out/사진3.pdf") > 3 * MB, `f3 was starved: ${stage1Budgets.get("/out/사진3.pdf")}`);
+});

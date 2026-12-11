@@ -36,7 +36,9 @@ const (
 
 type displaySizeCollector struct {
 	ctx         *model.Context
+	curPageNr   int
 	sizes       map[int]imageDisplaySize
+	pages       map[int]int
 	unknown     map[int]bool
 	activeForms map[int]bool
 	badForms    map[int]bool
@@ -68,13 +70,24 @@ type resourceWalk struct {
 }
 
 func collectImageDisplaySizes(ctx *model.Context) map[int]imageDisplaySize {
-	return collectDisplaySizesWithFormBudget(ctx, maxStreamDecodeBytes)
+	sizes, _ := collectDisplaySizesAndPagesWithFormBudget(ctx, maxStreamDecodeBytes)
+	return sizes
+}
+
+func collectImageDisplaySizesAndPages(ctx *model.Context) (map[int]imageDisplaySize, map[int]int) {
+	return collectDisplaySizesAndPagesWithFormBudget(ctx, maxStreamDecodeBytes)
 }
 
 func collectDisplaySizesWithFormBudget(ctx *model.Context, formBudget int) map[int]imageDisplaySize {
+	sizes, _ := collectDisplaySizesAndPagesWithFormBudget(ctx, formBudget)
+	return sizes
+}
+
+func collectDisplaySizesAndPagesWithFormBudget(ctx *model.Context, formBudget int) (map[int]imageDisplaySize, map[int]int) {
 	c := displaySizeCollector{
 		ctx:           ctx,
 		sizes:         make(map[int]imageDisplaySize),
+		pages:         make(map[int]int),
 		unknown:       make(map[int]bool),
 		activeForms:   make(map[int]bool),
 		badForms:      make(map[int]bool),
@@ -82,10 +95,22 @@ func collectDisplaySizesWithFormBudget(ctx *model.Context, formBudget int) map[i
 		activeFonts:   make(map[type3Scope]bool),
 		fontHeights:   make(map[type3Scope]int),
 	}
+	pageIndex, indexErr := collectPageIndex(ctx)
 	for pageNr := 1; pageNr <= ctx.PageCount && !c.abortAll; pageNr++ {
-		page, _, attrs, err := ctx.PageDict(context.Background(), pageNr, false)
-		if err != nil || attrs == nil {
-			return nil
+		c.curPageNr = pageNr
+		var (
+			page  types.Dict
+			attrs *model.InheritedPageAttrs
+			err   error
+		)
+		if indexErr == nil {
+			page = pageIndex[pageNr-1].dict
+			attrs = &pageIndex[pageNr-1].attrs
+		} else {
+			page, _, attrs, err = ctx.PageDict(context.Background(), pageNr, false)
+			if err != nil || attrs == nil {
+				return nil, nil
+			}
 		}
 		xObjects := c.dictEntry(attrs.Resources, "XObject")
 		c.markAuxiliary(attrs.Resources, xObjects, c.appearanceStreams(page))
@@ -113,12 +138,13 @@ func collectDisplaySizesWithFormBudget(ctx *model.Context, formBudget int) map[i
 		}
 	}
 	if c.abortAll {
-		return nil
+		return nil, nil
 	}
 	for n := range c.unknown {
 		delete(c.sizes, n)
+		delete(c.pages, n)
 	}
-	return c.sizes
+	return c.sizes, c.pages
 }
 
 func (c *displaySizeCollector) dict(obj types.Object) types.Dict {
@@ -426,6 +452,11 @@ func (c *displaySizeCollector) draw(name string, xObjects types.Dict, ctm pdfMat
 		} else if w > 0 && h > 0 {
 			prev := c.sizes[n]
 			c.sizes[n] = imageDisplaySize{max(prev.wPt, w), max(prev.hPt, h)}
+			if prevPage, had := c.pages[n]; !had {
+				c.pages[n] = c.curPageNr
+			} else if prevPage != c.curPageNr {
+				c.pages[n] = -1
+			}
 		}
 	case "Form":
 		if obj, found := sd.Dict.Find("Resources"); found {

@@ -318,9 +318,19 @@ func subsetEmbeddedFonts(ctx *model.Context) {
 	callStack := make(map[int]bool)
 	visitedForms := make(map[string]bool)
 	scannedResSub := make(map[int]bool)
+	pageIndex, indexErr := collectPageIndex(ctx)
 	for p := 1; p <= ctx.PageCount; p++ {
-		pageDict, _, _, err := ctx.PageDict(c, p, false)
-		if err != nil || pageDict == nil {
+		var pageDict types.Dict
+		if indexErr == nil {
+			pageDict = pageIndex[p-1].dict
+		} else {
+			var err error
+			pageDict, _, _, err = ctx.PageDict(c, p, false)
+			if err != nil || pageDict == nil {
+				continue
+			}
+		}
+		if pageDict == nil {
 			continue
 		}
 		pageRes := mergedPageResources(ctx, pageDict)

@@ -65,7 +65,10 @@ function base64DataUrlToBytes(dataUrl: string): Uint8Array {
 }
 
 function rasterResultToBytePages(raster: RasterizeResult): Uint8Array[] {
-  if (raster.rawPages && raster.rawPages.length === raster.pages.length) {
+  if (raster.rawPages && raster.rawPages.length > 0) {
+    if (raster.pageDims.length > 0 && raster.rawPages.length !== raster.pageDims.length) {
+      throw new Error(`래스터 페이지 수 불일치 (${raster.rawPages.length}/${raster.pageDims.length})`);
+    }
     return raster.rawPages;
   }
   return raster.pages.map(base64DataUrlToBytes);

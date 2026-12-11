@@ -414,13 +414,15 @@ function estimateBase64Bytes(dataUrl: string): number {
 
 type RasterDocument = Awaited<ReturnType<typeof pdfjs.getDocument>['promise']>;
 
-function bytesToJpegDataUrl(bytes: Uint8Array): string {
-  let binary = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+function base64DataUrlToBytes(dataUrl: string): Uint8Array {
+  const comma = dataUrl.indexOf(',');
+  const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
   }
-  return 'data:image/jpeg;base64,' + btoa(binary);
+  return out;
 }
 
 async function renderPages(
@@ -500,14 +502,19 @@ async function renderPages(
       if (encodedBytes && encodedBytes.byteLength > 0) {
         estimatedBytes += encodedBytes.byteLength;
         rawPages!.push(encodedBytes);
-        pages.push(bytesToJpegDataUrl(encodedBytes));
       } else {
         const dataUrl = canvas.toDataURL('image/jpeg', quality);
         if (!dataUrl || dataUrl.length < 32 || !dataUrl.startsWith('data:image/jpeg;base64,')) {
           throw new Error(`${pageNumber}페이지를 JPEG로 변환하지 못했습니다.`);
         }
-        estimatedBytes += estimateBase64Bytes(dataUrl);
-        pages.push(dataUrl);
+        if (rawPages) {
+          const fallbackBytes = base64DataUrlToBytes(dataUrl);
+          estimatedBytes += fallbackBytes.byteLength;
+          rawPages.push(fallbackBytes);
+        } else {
+          estimatedBytes += estimateBase64Bytes(dataUrl);
+          pages.push(dataUrl);
+        }
       }
     } finally {
       canvas.width = canvas.height = 0;
@@ -515,6 +522,71 @@ async function renderPages(
     }
   }
   return { pages, rawPages, pageDims, estimatedBytes };
+}
+
+const SAMPLE_RASTER_MIN_PAGES = 12;
+
+function pickEvenSampleIndices(count: number): number[] {
+  const sampleCount = Math.min(8, Math.max(4, Math.round(count / 8)));
+  const indices: number[] = [];
+  for (let i = 0; i < sampleCount; i++) {
+    const idx = Math.min(count - 1, Math.floor(((i + 0.5) * count) / sampleCount));
+    if (indices.length === 0 || indices[indices.length - 1] !== idx) {
+      indices.push(idx);
+    }
+  }
+  return indices;
+}
+
+function stepRasterParams(
+  dpi: number,
+  quality: number,
+  targetBytes: number,
+  estimatedBytes: number,
+  selective: boolean,
+  safetyRatio: number,
+): { nextDpi: number; nextQuality: number } {
+  const ratio = Math.sqrt(targetBytes / estimatedBytes) * safetyRatio;
+  const nextDpi = Math.max(selective ? 96 : 40, Math.floor(dpi * ratio));
+  const nextQuality = Math.max(selective ? 0.4 : 0.25, quality * Math.max(0.65, ratio));
+  return { nextDpi, nextQuality };
+}
+
+function mergeSampleAndRest(
+  total: number,
+  sampleIndices: number[],
+  sample: Omit<RasterizeResult, 'overTarget'>,
+  rest: Omit<RasterizeResult, 'overTarget'>,
+): Omit<RasterizeResult, 'overTarget'> {
+  const hasRaw = Boolean(sample.rawPages && rest.rawPages);
+  const pages: string[] = hasRaw ? [] : new Array<string>(total);
+  const rawPages: Uint8Array[] | undefined = hasRaw ? new Array<Uint8Array>(total) : undefined;
+  const pageDims = new Array<pdfcomp.PageDim>(total);
+
+  const samplePos = new Map<number, number>();
+  for (let s = 0; s < sampleIndices.length; s++) {
+    samplePos.set(sampleIndices[s], s);
+  }
+  let restCursor = 0;
+  for (let i = 0; i < total; i++) {
+    const s = samplePos.get(i);
+    if (s !== undefined) {
+      pageDims[i] = sample.pageDims[s];
+      if (hasRaw) rawPages![i] = sample.rawPages![s];
+      else pages[i] = sample.pages[s];
+    } else {
+      pageDims[i] = rest.pageDims[restCursor];
+      if (hasRaw) rawPages![i] = rest.rawPages![restCursor];
+      else pages[i] = rest.pages[restCursor];
+      restCursor++;
+    }
+  }
+  return {
+    pages,
+    rawPages,
+    pageDims,
+    estimatedBytes: sample.estimatedBytes + rest.estimatedBytes,
+  };
 }
 
 async function renderToBudget(
@@ -529,15 +601,119 @@ async function renderToBudget(
   let dpi = selective ? 150 : 120;
   let quality = selective ? 0.72 : 0.68;
   const maxPasses = selective ? 3 : 4;
+
+  // For larger documents (>=12 pages), probe a small evenly-spaced sample first
+  // so we jump straight to the right (dpi, quality) in 1-2 passes instead of
+  // rendering all pages 3-4 times sequentially.
+  if (pageNumbers.length >= SAMPLE_RASTER_MIN_PAGES) {
+    const sampleIndices = pickEvenSampleIndices(pageNumbers.length);
+    const samplePageNumbers = sampleIndices.map((idx) => pageNumbers[idx]);
+    const sampleIndexSet = new Set(sampleIndices);
+    const restPageNumbers = pageNumbers.filter((_, idx) => !sampleIndexSet.has(idx));
+
+    let cachedSample: Omit<RasterizeResult, 'overTarget'> | null = null;
+    const probeMax = selective ? 2 : 3;
+    for (let probe = 1; probe <= probeMax; probe++) {
+      throwIfAborted(options?.signal);
+      const sampleRes = await renderPages(
+        pdfDoc,
+        samplePageNumbers,
+        dpi,
+        quality,
+        probe,
+        targetLabel,
+        onProgress,
+        15 + (probe - 1) * 5,
+        5,
+        selective,
+        options,
+      );
+      const predictedTotal = Math.round(
+        sampleRes.estimatedBytes * (pageNumbers.length / samplePageNumbers.length),
+      );
+      if (predictedTotal <= targetBytes * 0.96 || probe === probeMax) {
+        cachedSample = sampleRes;
+        break;
+      }
+      const { nextDpi, nextQuality } = stepRasterParams(dpi, quality, targetBytes, predictedTotal, selective, 0.94);
+      if (nextDpi === dpi && nextQuality === quality) {
+        cachedSample = sampleRes;
+        break;
+      }
+      sampleRes.pages.length = 0;
+      if (sampleRes.rawPages) sampleRes.rawPages.length = 0;
+      dpi = nextDpi;
+      quality = nextQuality;
+    }
+
+    // Full pass #1 (reuses the already-rendered sample pages!)
+    let result: Omit<RasterizeResult, 'overTarget'>;
+    if (cachedSample) {
+      const restRes = await renderPages(
+        pdfDoc,
+        restPageNumbers,
+        dpi,
+        quality,
+        1,
+        targetLabel,
+        onProgress,
+        30,
+        45,
+        selective,
+        options,
+      );
+      result = mergeSampleAndRest(pageNumbers.length, sampleIndices, cachedSample, restRes);
+    } else {
+      result = await renderPages(pdfDoc, pageNumbers, dpi, quality, 1, targetLabel, onProgress, 30, 45, selective, options);
+    }
+
+    let overTarget = result.estimatedBytes > targetBytes;
+    if (!overTarget) {
+      return { ...result, overTarget: false };
+    }
+
+    // Continue full calibrated retries up to maxPasses (matching the <12-page loop)
+    // so skewed documents still converge within targetBytes.
+    for (let pass = 2; pass <= maxPasses; pass++) {
+      throwIfAborted(options?.signal);
+      const { nextDpi, nextQuality } = stepRasterParams(dpi, quality, targetBytes, result.estimatedBytes, selective, 0.92);
+      if (nextDpi === dpi && nextQuality === quality) {
+        return { ...result, overTarget: true };
+      }
+      result.pages.length = 0;
+      if (result.rawPages) result.rawPages.length = 0;
+      dpi = nextDpi;
+      quality = nextQuality;
+      const retrySpan = Math.max(4, Math.floor(17 / Math.max(1, maxPasses - 1)));
+      const retryBase = Math.min(91, 75 + (pass - 2) * retrySpan);
+      result = await renderPages(
+        pdfDoc,
+        pageNumbers,
+        dpi,
+        quality,
+        pass,
+        targetLabel,
+        onProgress,
+        retryBase,
+        retrySpan,
+        selective,
+        options,
+      );
+      overTarget = result.estimatedBytes > targetBytes;
+      if (!overTarget) {
+        return { ...result, overTarget: false };
+      }
+    }
+    return { ...result, overTarget: true };
+  }
+
   for (let pass = 1; ; pass++) {
     throwIfAborted(options?.signal);
     const result = await renderPages(pdfDoc, pageNumbers, dpi, quality, pass, targetLabel,
       onProgress, 15 + (pass - 1) * 18, 18, selective, options);
     const overTarget = result.estimatedBytes > targetBytes;
     if (!overTarget || pass === maxPasses) return { ...result, overTarget };
-    const ratio = Math.sqrt(targetBytes / result.estimatedBytes) * 0.92;
-    const nextDpi = Math.max(selective ? 96 : 40, Math.floor(dpi * ratio));
-    const nextQuality = Math.max(selective ? 0.4 : 0.25, quality * Math.max(0.65, ratio));
+    const { nextDpi, nextQuality } = stepRasterParams(dpi, quality, targetBytes, result.estimatedBytes, selective, 0.92);
     if (nextDpi === dpi && nextQuality === quality) return { ...result, overTarget: true };
     result.pages.length = 0;
     if (result.rawPages) result.rawPages.length = 0;

@@ -12,6 +12,22 @@ export interface BatchInputItem {
 export const MIN_FILE_FLOOR_BYTES = 64 * 1024;
 export const SMALL_FILE_CAP_BYTES = 384 * 1024;
 
+export function resolveMinFileFloorBytes(
+  totalTargetBytes: number,
+  fileCount: number,
+  baseFloor: number = MIN_FILE_FLOOR_BYTES,
+): number {
+  const count = Math.floor(fileCount);
+  const total = Math.floor(totalTargetBytes);
+  if (count <= 0 || total <= 0) {
+    return baseFloor;
+  }
+  if (baseFloor * count <= total) {
+    return baseFloor;
+  }
+  return Math.max(1, Math.floor(total / count));
+}
+
 const OVERFLOW_NON_PENDING_MIN_BYTES = 256 * 1024;
 const KNOWN_INPUT_EXT_RE = /\.(pdf|jpe?g|jfif|jp2|png|gif|bmp|webp|tiff?|heic|heif|avif|svg|ico)$/i;
 const ILLEGAL_FILENAME_CHARS_RE = /[<>:"/\\|?*\x00-\x1f]/g;
@@ -141,6 +157,7 @@ export interface AllocateRasterBudgetParams {
   totalTargetBytes: number;
   remainingGroupCount: number;
   rasterSafetyRatio?: number;
+  minFileFloorBytes?: number;
 }
 
 export interface AllocatedRasterBudget {
@@ -151,6 +168,7 @@ export interface AllocatedRasterBudget {
 export function allocateRasterBudgetForItem(
   params: AllocateRasterBudgetParams,
 ): AllocatedRasterBudget {
+  const minFloor = params.minFileFloorBytes ?? MIN_FILE_FLOOR_BYTES;
   const safetyRatio = params.rasterSafetyRatio ?? 0.92;
   const deficit = Math.max(0, params.totalCurrentSize - params.totalTargetBytes);
 
@@ -164,11 +182,12 @@ export function allocateRasterBudgetForItem(
   }
 
   const safeTargetBytes = Math.max(
-    MIN_FILE_FLOOR_BYTES,
+    minFloor,
     Math.floor(params.itemCurrentSize - reductionShare),
   );
+  const rasterFloor = Math.max(1, Math.floor(minFloor * safetyRatio));
   const rasterTargetBytes = Math.max(
-    MIN_FILE_FLOOR_BYTES,
+    rasterFloor,
     Math.floor(safeTargetBytes * safetyRatio),
   );
   return { safeTargetBytes, rasterTargetBytes };

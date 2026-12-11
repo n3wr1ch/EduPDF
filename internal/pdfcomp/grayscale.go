@@ -73,6 +73,15 @@ func convertIfVisuallyGrayscale(img image.Image) (image.Image, bool) {
 	}
 
 	// Allocate a gray plane only after the image passes both color limits.
+	return toGrayscaleImage(img), true
+}
+
+func toGrayscaleImage(img image.Image) *image.Gray {
+	if gray, ok := img.(*image.Gray); ok {
+		return gray
+	}
+	bounds := img.Bounds()
+	rgbAt := grayscaleRGBReader(img)
 	gray := image.NewGray(bounds)
 	i := 0
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
@@ -82,7 +91,7 @@ func convertIfVisuallyGrayscale(img image.Image) (image.Image, bool) {
 			i++
 		}
 	}
-	return gray, true
+	return gray
 }
 
 func tileKey(tx, ty int) uint64 {
