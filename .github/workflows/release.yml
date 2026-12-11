@@ -87,12 +87,84 @@ jobs:
           $goBin = Join-Path (go env GOPATH) "bin"
           $goBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Build Windows executable and package ZIP
+      - name: Build Windows executable
         run: |
           wails build -clean -s -ldflags "-X main.buildVersion=$env:APP_VERSION"
           if (-not (Test-Path "build\bin\에듀PDF.exe")) {
             throw "Expected executable build\bin\에듀PDF.exe was not generated."
           }
+
+      - name: Detect SignPath configuration
+        id: signpath_config
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          $hasToken = -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)
+          $hasOrg = -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)
+          if ($hasToken -and $hasOrg) {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Host "SignPath code signing is enabled."
+          } else {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Host "SignPath secrets (SIGNPATH_API_TOKEN / SIGNPATH_ORGANIZATION_ID) are not configured; skipping code signing."
+          }
+
+      - name: Upload unsigned Windows executable for SignPath
+        id: upload_unsigned
+        if: steps.signpath_config.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: edupdf-unsigned-windows-x64
+          path: build/bin/에듀PDF.exe
+          retention-days: 7
+
+      - name: Submit SignPath signing request
+        if: steps.signpath_config.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'edupdf' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.upload_unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 900
+          output-artifact-directory: ${{ runner.temp }}\signpath-signed
+
+      - name: Apply and verify signed Windows executable
+        if: steps.signpath_config.outputs.enabled == 'true'
+        run: |
+          $signedDir = Join-Path $env:RUNNER_TEMP "signpath-signed"
+          $signedExe = Get-ChildItem -Path $signedDir -Filter "*.exe" -Recurse -File | Select-Object -First 1
+          if (-not $signedExe) {
+            $signedZip = Get-ChildItem -Path $signedDir -Filter "*.zip" -Recurse -File | Select-Object -First 1
+            if ($signedZip) {
+              $extractDir = Join-Path $env:RUNNER_TEMP "signpath-extracted"
+              if (Test-Path $extractDir) {
+                Remove-Item -Path $extractDir -Recurse -Force
+              }
+              Expand-Archive -Path $signedZip.FullName -DestinationPath $extractDir -Force
+              $signedExe = Get-ChildItem -Path $extractDir -Filter "*.exe" -Recurse -File | Select-Object -First 1
+            }
+          }
+          if (-not $signedExe) {
+            throw "No signed executable found in $signedDir."
+          }
+
+          Copy-Item -Path $signedExe.FullName -Destination "build\bin\에듀PDF.exe" -Force
+          $sig = Get-AuthenticodeSignature "build\bin\에듀PDF.exe"
+          Write-Host "Signature Status: $($sig.Status)"
+          if ($sig.SignerCertificate) {
+            Write-Host "Signer Subject: $($sig.SignerCertificate.Subject)"
+          }
+          if ($sig.Status -ne 'Valid') {
+            throw "Authenticode signature verification failed with status: $($sig.Status)"
+          }
+
+      - name: Package Windows release ZIP
+        run: |
           Compress-Archive -Path "build\bin\에듀PDF.exe" -DestinationPath "build\bin\EduPDF-windows-x64.zip" -Force
           Get-Item "build\bin\에듀PDF.exe", "build\bin\EduPDF-windows-x64.zip" | Select-Object Name, Length
 

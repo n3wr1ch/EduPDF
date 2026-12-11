@@ -55,6 +55,7 @@
 EduPDF/
 ├─ .github/workflows/release.yml # 태그 푸시 시 자동 테스트·빌드·ZIP·GitHub Release 배포
 ├─ CHANGELOG.md                  # 버전별 사용자용 업데이트 내역 (릴리스 노트 자동 연동)
+├─ CODE_SIGNING.md               # 오픈소스 코드 서명(SignPath Foundation) 및 개인정보 처리 정책
 ├─ main.go                       # Wails v2 앱 진입점, 버전 주입 & /api/pdf/ AssetServer 핸들러
 ├─ app.go                        # 파일 선택·드롭 검사·미리보기·압축·폴더 열기 바인딩
 ├─ app_update.go                 # 자동 업데이트 확인·적용·재시작 Wails 바인딩
@@ -105,6 +106,14 @@ git tag v1.3.0
 git push origin main --tags
 ```
 - 또는 GitHub 저장소 **Actions → Release → Run workflow** 버튼으로도 새 버전 릴리스를 바로 생성할 수 있습니다.
+
+---
+
+## 코드 서명 및 개인정보 처리 안내
+
+- **오픈소스 코드 서명:** Free code signing provided by SignPath.io, certificate by SignPath Foundation. 공식 Windows 릴리스(`에듀PDF.exe`)는 GitHub Actions([`.github/workflows/release.yml`](.github/workflows/release.yml))를 통해 빌드 및 서명됩니다.
+- **100% 오프라인 처리 및 무텔레메트리:** 모든 PDF·이미지 병합 및 압축은 사용자 PC 내부에서만 처리되며, 문서·사진·사용 통계는 외부 서버로 전송되지 않습니다. 네트워크 접속은 자동 업데이트 확인 시 GitHub Releases 조회 용도로만 사용됩니다.
+- 상세 정책, 1인 메인테이너 거버넌스, 디지털 서명 확인 방법은 [CODE_SIGNING.md](CODE_SIGNING.md)에서 확인할 수 있습니다.
 
 ---
 
