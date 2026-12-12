@@ -1,12 +1,15 @@
+import { DesktopCapacity, DesktopResult, displaySize, sizeChange } from "./DesktopPanels";
+import filesIcon from "./files.svg";
 import { useState, useEffect, useMemo, useRef } from "react";
 import {
+  Check,
   FileUp,
   FileText,
   Trash2,
   ArrowUp,
   ArrowDown,
   ArrowLeft,
-  FolderOpen,
+  GripVertical, Info, RefreshCw, Save,
   Download,
   CheckCircle2,
   AlertCircle,
@@ -123,9 +126,10 @@ interface ProgressState {
 
 type TargetMode = "general" | "poomui";
 
-type CompressionOutcome =
+export type CompressionOutcome = { excludedCount: number } & (
   | { kind: "single"; mode: TargetMode; inputPaths: string[]; result: pdfcomp.CompressResult }
-  | { kind: "batch"; mode: TargetMode; inputPaths: string[]; result: BatchCompressionResult };
+  | { kind: "batch"; mode: TargetMode; inputPaths: string[]; result: BatchCompressionResult }
+);
 
 const OUTPUT_MODE_STORAGE_KEY = "edupdf.outputMode";
 
@@ -146,18 +150,15 @@ function outcomeOutputPaths(outcome: CompressionOutcome | null): string[] {
     : outcome.result.items.map((item) => item.outputPath);
 }
 
-interface TargetPreset {
+export interface TargetPreset {
   mode: TargetMode;
   label: string;
   badgeLabel: string;
-  toggleLabel: string;
   limitLabel: string;
   safeLabel: string;
   limitBytes: number;
   safeBytes: number;
   rasterTargetBytes: number;
-  saveButtonLabel: string;
-  separateSaveButtonLabel: string;
   fileSuffix: string;
   mergedDefaultName: string;
   batchZipName: string;
@@ -168,14 +169,11 @@ const TARGET_PRESETS: Record<TargetMode, TargetPreset> = {
     mode: "general",
     label: "일반 첨부",
     badgeLabel: "10MB 미만",
-    toggleLabel: "일반 · 10MB",
     limitLabel: "10MB",
     safeLabel: "9.5MiB",
     limitBytes: 10_000_000,
     safeBytes: 9_961_472,
     rasterTargetBytes: 9_200_000,
-    saveButtonLabel: "에듀파인용(10MB 미만) 압축 저장",
-    separateSaveButtonLabel: "개별 파일 총합(10MB 미만) 압축 저장",
     fileSuffix: "_에듀PDF.pdf",
     mergedDefaultName: "에듀PDF_병합최적화.pdf",
     batchZipName: "에듀PDF_개별최적화.zip",
@@ -184,14 +182,11 @@ const TARGET_PRESETS: Record<TargetMode, TargetPreset> = {
     mode: "poomui",
     label: "품의용",
     badgeLabel: "5MB 미만",
-    toggleLabel: "품의 · 5MB",
     limitLabel: "5MB",
     safeLabel: "4.75MiB",
     limitBytes: 5_000_000,
     safeBytes: 4_980_736,
     rasterTargetBytes: 4_450_000,
-    saveButtonLabel: "품의용(5MB 미만) 압축 저장",
-    separateSaveButtonLabel: "품의용 개별 총합(5MB 미만) 압축 저장",
     fileSuffix: "_품의용.pdf",
     mergedDefaultName: "에듀PDF_품의용_병합.pdf",
     batchZipName: "에듀PDF_품의용_개별최적화.zip",
@@ -231,8 +226,9 @@ export default function App() {
   const [isUpdateBannerDismissed, setIsUpdateBannerDismissed] = useState(false);
 
   const [webEngineState, setWebEngineState] = useState<"idle" | "loading" | "ready" | "error">("idle");
-  const [engineToast, setEngineToast] = useState<"ready" | "error" | null>(null);
-  const prevWebEngineStateRef = useRef<"idle" | "loading" | "ready" | "error">("idle");
+  const studioRef = useRef<HTMLElement>(null);
+  const dragId = useRef<string | null>(null);
+  const [loadingExamples, setLoadingExamples] = useState(false);
   const webEngineStateRef = useRef<"idle" | "loading" | "ready" | "error">("idle");
   const backendRef = useRef<EduPDFBackend | null>(getSyncDesktopBackendIfAvailable());
   const [isDesktop, setIsDesktop] = useState(() => backendRef.current?.isDesktop ?? false);
@@ -263,17 +259,8 @@ export default function App() {
   };
 
   const applyWebEngineState = (next: "idle" | "loading" | "ready" | "error") => {
-    const prev = prevWebEngineStateRef.current;
-    prevWebEngineStateRef.current = next;
     webEngineStateRef.current = next;
     setWebEngineState(next);
-    if (next === "ready" && prev !== "ready") {
-      setEngineToast("ready");
-    } else if (next === "error" && prev !== "error") {
-      setEngineToast("error");
-    } else if (next === "loading") {
-      setEngineToast((curr) => (curr === "error" ? null : curr));
-    }
   };
 
   const ensureBackend = async (): Promise<EduPDFBackend> => {
@@ -665,6 +652,32 @@ export default function App() {
     input.click();
   };
 
+  const loadExamples = async () => {
+    if (loadingExamples || pendingInspectionsRef.current.length || filesRef.current.length) return;
+    setLoadingExamples(true);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 20000);
+    try {
+      await runInspection(async () => {
+        const backend = await ensureBackend();
+        if (!backend.inspectBrowserFiles) return null;
+        const samples = [["seal", "공문"], ["photo", "사진"], ["scan", "스캔"]];
+        const inputs = await Promise.all(samples.map(async ([key, name]) => {
+          const response = await fetch(`../examples/${key}-before.webp`, { signal: controller.signal });
+          if (!response.ok || !response.headers.get("content-type")?.startsWith("image/")) {
+            throw new Error("예시 이미지를 찾지 못했습니다.");
+          }
+          return new File([await response.blob()], `예시_${name}.webp`, { type: "image/webp" });
+        }));
+        return backend.inspectBrowserFiles(inputs);
+      }, "예시를 불러오지 못했습니다. 인터넷 연결을 확인하고 다시 시도해 주세요. ");
+    } finally {
+      window.clearTimeout(timer);
+      controller.abort();
+      setLoadingExamples(false);
+    }
+  };
+
   const handleSelectFiles = () => {
     if (!backendRef.current?.isDesktop) {
       openWebFilePicker();
@@ -705,7 +718,7 @@ export default function App() {
     replacedExclusionKeysRef.current.clear();
   };
 
-  const moveFile = (index: number, delta: -1 | 1) => {
+  const moveFile = (index: number, delta: number) => {
     invalidatePreview();
     setFiles((prev) => {
       const target = index + delta;
@@ -725,6 +738,9 @@ export default function App() {
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
   };
+
+  const formatPreviewSize = (bytes: number) =>
+    isDesktop ? displaySize(bytes, { preset: previewPreset, formatSize }) : formatSize(bytes);
 
   const calcSavingsPercent = (orig: number, comp: number) => {
     if (orig <= 0) return 0;
@@ -823,6 +839,7 @@ export default function App() {
         if (runId !== compressionRunIdRef.current || controller.signal.aborted) return;
         setInspectWarnings([]);
         updateLastOutcome({
+          excludedCount: inspectWarnings.length,
           kind: "batch",
           mode: preset.mode,
           inputPaths,
@@ -916,6 +933,7 @@ export default function App() {
       if (runId !== compressionRunIdRef.current || controller.signal.aborted) return;
       setInspectWarnings([]);
       updateLastOutcome({
+        excludedCount: inspectWarnings.length,
         kind: "single",
         mode: preset.mode,
         inputPaths,
@@ -1084,14 +1102,6 @@ export default function App() {
   const containerWidthClass = isStandaloneWeb ? "max-w-[860px]" : "max-w-[720px]";
 
   useEffect(() => {
-    if (engineToast !== "ready") return;
-    const timer = window.setTimeout(() => {
-      setEngineToast((curr) => (curr === "ready" ? null : curr));
-    }, 4000);
-    return () => window.clearTimeout?.(timer);
-  }, [engineToast]);
-
-  useEffect(() => {
     if (!isEmbed || typeof window === "undefined" || window.parent === window) return;
     window.parent.postMessage(
       { type: "edupdf-embed-preview", open: isPreviewOpen },
@@ -1109,15 +1119,39 @@ export default function App() {
 
   useEffect(() => {
     if (!isEmbed || typeof window === "undefined") return;
+    const studio = studioRef.current;
+    if (!studio || window.parent === window) return;
+    const reportLayout = () => {
+      window.parent.postMessage({
+        type: "edupdf-layout",
+        height: studio.getBoundingClientRect().height,
+        active: Boolean(filesRef.current.length || lastOutcomeRef.current || loadingExamples),
+      }, window.location.origin);
+    };
+    const observer = new ResizeObserver(reportLayout);
+    observer.observe(studio);
+    reportLayout();
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !previewVisibleRef.current && !event.defaultPrevented) {
+        window.parent.postMessage({ type: "edupdf-embed-escape" }, window.location.origin);
+      }
+    };
     const onMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
+      if (event.source !== window.parent || event.origin !== window.location.origin) return;
       const data = event.data as { type?: string } | null;
       if (!data) return;
       if (data.type === "edupdf-embed-preview-close") {
         invalidatePreview();
       } else if (data.type === "edupdf-engine-retry") {
         handleRetryOfflineEngine();
-      } else if (data.type === "edupdf-embed-hello" && window.parent !== window) {
+      } else if (data.type === "edupdf-embed-poomui") {
+        if (!filesRef.current.length && !lastOutcomeRef.current && !pendingInspectionsRef.current.length
+            && !isCompressingRef.current && !previewBusyRef.current && !loadingExamples) {
+          setTargetMode("poomui");
+        }
+        (studio.querySelector<HTMLElement>(".web-drop") ?? studio).focus({ preventScroll: true });
+      } else if (data.type === "edupdf-embed-hello") {
+        reportLayout();
         window.parent.postMessage(
           { type: "edupdf-engine-state", state: webEngineStateRef.current },
           window.location.origin,
@@ -1125,8 +1159,13 @@ export default function App() {
       }
     };
     window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, [isEmbed]);
+    window.addEventListener("keydown", onEscape);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("message", onMessage);
+      window.removeEventListener("keydown", onEscape);
+    };
+  }, [isEmbed, loadingExamples, files.length]);
 
   const warningMessage = useMemo(() => formatInspectionWarnings(inspectWarnings), [inspectWarnings]);
   const alertMessage = [errorMsg, warningMessage].filter(Boolean).join("\n");
@@ -1135,10 +1174,10 @@ export default function App() {
     <div
       className={
         isEmbed
-          ? "relative h-screen w-full overflow-hidden flex flex-col bg-white p-0"
+          ? "web-app web-embed relative w-full bg-white"
           : isStandaloneWeb
-            ? "relative h-screen w-full overflow-hidden flex flex-col px-6 pt-5 pb-4"
-            : "relative h-screen w-full overflow-hidden flex flex-col justify-between px-6 py-4"
+            ? "web-app web-standalone relative w-full"
+            : "desktop-app"
       }
     >
       {/* Full-Window Frosted Drop Overlay */}
@@ -1176,38 +1215,15 @@ export default function App() {
             <div>
               <div className="flex items-center gap-2">
                 <h1 className="text-xl font-extrabold tracking-tight text-slate-900 group-hover:text-indigo-700 transition-colors">에듀PDF</h1>
-                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70">
-                  에듀파인 10MB · 품의 5MB
-                </span>
-                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/80">
-                  웹 로컬 변환
-                </span>
               </div>
-              <p className="text-xs text-slate-500 mt-0.5">
-                화질은 선명하게, 용량은 일반 10MB · 품의 5MB 미만으로 자동 최적화
-              </p>
             </div>
           </a>
         ) : (
-        <div className="flex items-center gap-3">
-          <img
-            src="appicon.png"
-            alt="에듀PDF"
-            className="w-10 h-10 rounded-xl shadow-md shadow-indigo-500/20"
-            draggable={false}
-          />
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-xl font-extrabold tracking-tight text-slate-900">에듀PDF</h1>
-              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/70">
-                에듀파인 10MB · 품의 5MB
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 mt-0.5">
-              화질은 선명하게, 용량은 일반 10MB · 품의 5MB 미만으로 자동 최적화
-            </p>
+          <div className="desktop-brand">
+            <img src="appicon.png" alt="" draggable={false} />
+            <h1>에듀PDF</h1>
+            <span>PDF 병합 · 용량 줄이기</span>
           </div>
-        </div>
         )}
 
         <div className="flex items-center gap-2 shrink-0">
@@ -1246,33 +1262,25 @@ export default function App() {
             </div>
           )}
 
-          {files.length > 0 && !lastOutcome && (
-            <div
-              className={`px-3 py-1.5 rounded-full text-xs font-semibold tabular-nums border ${
-                isOverSafeTarget
-                  ? "bg-amber-50 text-amber-700 border-amber-200"
-                  : "bg-emerald-50 text-emerald-700 border-emerald-200"
-              }`}
-            >
-              {files.length}개 · {formatSize(totalOriginalSize)}
-            </div>
+          {isDesktop && (
+            <span className="desktop-local"><ShieldCheck size={18} />내 PC에서만 처리</span>
           )}
         </div>
       </header>
       )}
 
       {/* Main Content Studio */}
-      <main
+      <main ref={studioRef} tabIndex={isDesktop ? undefined : -1}
         className={
           isEmbed
-            ? "w-full flex-1 min-h-0 flex flex-col justify-center p-0"
+            ? "w-full flex flex-col p-0"
             : isStandaloneWeb
               ? `w-full ${containerWidthClass} mx-auto flex-1 min-h-0 flex flex-col justify-start pt-4 pb-3`
-              : `w-full ${containerWidthClass} mx-auto flex-1 min-h-0 flex flex-col justify-center py-3`
+              : "desktop-main"
         }
       >
         {alertMessage && (
-          <div className={`${isEmbed ? "mx-4 mt-3 mb-0" : "mb-3"} px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 flex items-center justify-between text-xs shrink-0`}>
+          <div className={`desktop-alert ${isEmbed ? "mb-2" : "mb-3"} px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 flex items-center justify-between text-xs shrink-0`}>
             <div className="flex items-center gap-2 min-w-0">
               <AlertCircle className="w-4 h-4 shrink-0" />
               <span role="alert" className="max-h-24 overflow-y-auto whitespace-pre-line break-words">{alertMessage}</span>
@@ -1282,6 +1290,7 @@ export default function App() {
                 setErrorMsg(null);
                 setInspectWarnings([]);
               }}
+              aria-label="안내 닫기"
               className="p-1 hover:bg-red-100 rounded-md shrink-0 ml-2"
             >
               <X className="w-3.5 h-3.5" />
@@ -1290,15 +1299,15 @@ export default function App() {
         )}
 
         <div
-          className={`${
+          className={isDesktop ? "desktop-panel" : `${
             isEmbed
-              ? "bg-white px-4 py-3 flex flex-col flex-1 min-h-0 max-h-full"
+              ? "bg-white flex flex-col"
               : "bg-white/95 backdrop-blur-xl rounded-3xl border border-slate-200/80 shadow-[0_20px_50px_-15px_rgba(79,70,229,0.12)] p-5 flex flex-col max-h-full"
           } ${isFileQueueView ? "overflow-hidden" : "overflow-y-auto custom-scrollbar"}`}
         >
           {/* STATE 1: Processing */}
           {isCompressing ? (
-            <div className="py-12 px-4 flex flex-col items-center text-center">
+            <div role="status" className="studio-processing py-12 px-4 flex flex-col items-center text-center">
               <div className="relative mb-5">
                 <div className="w-16 h-16 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center">
                   <Loader2 className="w-8 h-8 animate-spin text-indigo-600" />
@@ -1315,7 +1324,7 @@ export default function App() {
                 <Progress value={progress.percent} className="w-full" />
               </div>
               <p className="text-[11px] text-slate-400 mt-4">
-                원본 화질 보호를 위해 무리사이즈 고화질 압축부터 단계적으로 적용됩니다
+                먼저 원본 해상도를 유지한 채 압축합니다.
               </p>
               {!isDesktop && (
                 <Button
@@ -1329,8 +1338,25 @@ export default function App() {
                 </Button>
               )}
             </div>
+          ) : isDesktop && lastOutcome ? (
+            <DesktopResult
+              outcome={lastOutcome}
+              preset={resultPreset}
+              formatSize={formatSize}
+              previewBusy={isPreviewLoading}
+              onPreview={item => item ? handlePreviewBatchItem(item) : handlePreview()}
+              onOpen={path => ensureBackend()
+                .then(b => b.openOrSaveOutput(path))
+                .catch(err => setErrorMsg(`폴더를 열지 못했습니다: ${String(err)}`))}
+              onReset={clearFiles}
+              onEdit={() => {
+                invalidatePreview();
+                setErrorMsg(null);
+                updateLastOutcome(null);
+              }}
+            />
           ) : singleResult ? (
-            <div className="py-2 flex flex-col">
+            <div role="region" aria-label="변환 결과" className="web-result py-2 flex flex-col">
               <div className="flex items-center justify-between mb-5">
                 <div className="flex items-center gap-2.5">
                   <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${isPassed ? "bg-emerald-100 text-emerald-600" : "bg-amber-100 text-amber-700"}`}>
@@ -1389,22 +1415,22 @@ export default function App() {
               </div>
 
               <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/60 text-xs text-slate-500 mb-5 flex items-center justify-between gap-2">
-                <span className="truncate">{isDesktop ? "저장 위치: " : "파일명: "}{singleResult.outputPath}</span>
+                <span className="truncate">파일명: {singleResult.outputPath}</span>
               </div>
 
-              <div className="flex items-center gap-2.5">
+              <div className="result-actions flex items-center gap-2.5">
                 <Button
                   className="flex-1 h-11 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white shadow-lg shadow-indigo-500/25 gap-2 font-semibold"
                   onClick={() =>
                     ensureBackend()
                       .then((b) => b.openOrSaveOutput(singleResult.outputPath))
                       .catch((err) =>
-                        setErrorMsg(`${isDesktop ? "폴더를 열지" : "파일을 저장하지"} 못했습니다: ${String(err)}`),
+                        setErrorMsg(`파일을 저장하지 못했습니다: ${String(err)}`),
                       )
                   }
                 >
-                  {isDesktop ? <FolderOpen className="w-4 h-4" /> : <Download className="w-4 h-4" />}
-                  {isDesktop ? "폴더에서 파일 보기" : "PDF 파일 저장 (다운로드)"}
+                  <Download className="w-4 h-4" />
+                  PDF 다운로드
                 </Button>
                 <Button
                   variant="outline"
@@ -1426,14 +1452,14 @@ export default function App() {
                 onClick={clearFiles}
               >
                 <RotateCcw className="w-4 h-4" />
-                다른 파일 변환하기 (새 작업)
+                다른 파일 변환하기
               </Button>
               <p className="mt-2 text-center text-[11px] text-slate-400">
-                또는 새 PDF·이미지를 창 아무 곳에나 바로 끌어다 놓으세요
+                새 작업을 시작하기 전에 결과를 다운로드하세요.
               </p>
             </div>
           ) : batchResult ? (
-            <div className="py-1.5 flex flex-col">
+            <div role="region" aria-label="변환 결과" className="web-result py-1.5 flex flex-col">
               <div className="flex items-center justify-between mb-4">
                 <div className="flex items-center gap-2.5">
                   <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${isBatchPassed ? "bg-emerald-100 text-emerald-600" : "bg-amber-100 text-amber-700"}`}>
@@ -1492,18 +1518,7 @@ export default function App() {
                 </div>
               </div>
 
-              {isDesktop && batchResult.outputDir && (
-                <div className="px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200/60 text-xs text-slate-500 mb-3 flex items-center justify-between gap-2">
-                  <span className="truncate">저장 폴더: {batchResult.outputDir}</span>
-                  {batchResult.usedSubfolder && (
-                    <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
-                      원본 보호 · 새 폴더 저장
-                    </span>
-                  )}
-                </div>
-              )}
-
-              <div className="max-h-[240px] overflow-y-auto space-y-1.5 pr-1 custom-scrollbar mb-4">
+              <div className="batch-list max-h-[240px] overflow-y-auto space-y-1.5 pr-1 custom-scrollbar mb-4">
                 {batchResult.items.map((item) => (
                   <div
                     key={item.outputPath}
@@ -1531,38 +1546,20 @@ export default function App() {
                         <Eye className="w-3 h-3" />
                         품질 비교
                       </Button>
-                      {isDesktop ? (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon"
-                          className="h-7 w-7 rounded-lg text-slate-500 hover:text-indigo-700 hover:bg-indigo-50"
-                          title="폴더에서 보기"
-                          aria-label={`${item.outputName} 폴더에서 보기`}
-                          onClick={() =>
-                            ensureBackend()
-                              .then((b) => b.openOrSaveOutput(item.outputPath))
-                              .catch((err) => setErrorMsg(`폴더를 열지 못했습니다: ${String(err)}`))
-                          }
-                        >
-                          <FolderOpen className="w-3.5 h-3.5" />
-                        </Button>
-                      ) : (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          className="h-7 px-2.5 rounded-lg border-indigo-200 bg-indigo-50/70 text-indigo-700 hover:bg-indigo-100 text-[11px] font-semibold gap-1"
-                          onClick={() =>
-                            ensureBackend()
-                              .then((b) => b.openOrSaveOutput(item.outputPath))
-                              .catch((err) => setErrorMsg(`파일을 저장하지 못했습니다: ${String(err)}`))
-                          }
-                        >
-                          <Download className="w-3 h-3" />
-                          저장
-                        </Button>
-                      )}
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2.5 rounded-lg border-indigo-200 bg-indigo-50/70 text-indigo-700 hover:bg-indigo-100 text-[11px] font-semibold gap-1"
+                        onClick={() =>
+                          ensureBackend()
+                            .then((b) => b.openOrSaveOutput(item.outputPath))
+                            .catch((err) => setErrorMsg(`파일을 저장하지 못했습니다: ${String(err)}`))
+                        }
+                      >
+                        <Download className="w-3 h-3" />
+                        저장
+                      </Button>
                     </div>
                   </div>
                 ))}
@@ -1573,24 +1570,16 @@ export default function App() {
                 onClick={() =>
                   ensureBackend()
                     .then((b) =>
-                      isDesktop
-                        ? b.openOrSaveOutput(batchResult.outputDir)
-                        : b.saveBatchZip?.(
-                            batchResult.items.map((item) => item.outputPath),
-                            resultPreset.batchZipName,
-                          ),
-                    )
-                    .catch((err) =>
-                      setErrorMsg(
-                        `${isDesktop ? "저장 폴더를 열지" : "ZIP 파일을 저장하지"} 못했습니다: ${String(err)}`,
+                      b.saveBatchZip?.(
+                        batchResult.items.map((item) => item.outputPath),
+                        resultPreset.batchZipName,
                       ),
                     )
+                    .catch((err) => setErrorMsg(`ZIP 파일을 저장하지 못했습니다: ${String(err)}`))
                 }
               >
-                {isDesktop ? <FolderOpen className="w-4 h-4" /> : <Download className="w-4 h-4" />}
-                {isDesktop
-                  ? "저장 폴더 열기"
-                  : `전체 ZIP 다운로드 (${batchResult.items.length}개)`}
+                <Download className="w-4 h-4" />
+                {`전체 ZIP 다운로드 (${batchResult.items.length}개)`}
               </Button>
               <Button
                 variant="outline"
@@ -1598,356 +1587,290 @@ export default function App() {
                 onClick={clearFiles}
               >
                 <RotateCcw className="w-4 h-4" />
-                다른 파일 변환하기 (새 작업)
+                다른 파일 변환하기
               </Button>
               <p className="mt-2 text-center text-[11px] text-slate-400">
-                또는 새 PDF·이미지를 창 아무 곳에나 바로 끌어다 놓으세요
+                새 작업을 시작하기 전에 결과를 다운로드하세요.
               </p>
             </div>
           ) : (
-            <div className={isEmbed ? "flex flex-col flex-1 min-h-0" : "flex flex-col min-h-0"}>
-              <div
-                className={`${
-                  isEmbed ? "mb-2.5 pb-2 gap-x-2 gap-y-1.5" : "mb-3 pb-2.5 gap-x-3 gap-y-2"
-                } border-b border-slate-200/80 flex flex-wrap items-center justify-between shrink-0`}
-              >
-                <div className={`flex items-center ${isEmbed ? "gap-1.5" : "gap-2"} shrink-0`}>
-                  <span
-                    className={`${
-                      isEmbed ? "text-[11px]" : "text-xs"
-                    } font-bold text-slate-700 whitespace-nowrap`}
-                  >
-                    압축 기준
-                  </span>
-                  <div
-                    role="radiogroup"
-                    aria-label="목표 용량 선택"
-                    className="relative grid grid-cols-2 p-0.5 rounded-lg bg-slate-100 border border-slate-200/80 shrink-0"
-                  >
-                    <div
-                      aria-hidden="true"
-                      className={`absolute top-0.5 bottom-0.5 left-0.5 w-[calc(50%-2px)] rounded-md bg-white shadow-xs pointer-events-none transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
-                        targetMode === "poomui" ? "translate-x-full" : "translate-x-0"
-                      }`}
-                    />
-                    {(["general", "poomui"] as TargetMode[]).map((mode) => {
-                      const preset = TARGET_PRESETS[mode];
-                      const selected = targetMode === mode;
-                      const activeColor =
-                        mode === "poomui" ? "text-violet-700" : "text-indigo-700";
-                      return (
-                        <button
-                          key={mode}
-                          type="button"
-                          role="radio"
-                          aria-checked={selected}
-                          onClick={() => {
-                            if (selected) return;
-                            invalidatePreview();
-                            setTargetMode(mode);
-                          }}
-                          className={`relative z-10 ${
-                            isEmbed ? "px-2 py-1 text-[11px]" : "px-2.5 py-1 text-xs"
-                          } rounded-md font-semibold tabular-nums whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none ${
-                            selected ? activeColor : "text-slate-500 hover:text-slate-900"
-                          }`}
-                        >
-                          {preset.toggleLabel}
-                        </button>
-                      );
-                    })}
+            <div className={isDesktop ? "desktop-form" : isEmbed ? "flex flex-col flex-1 min-h-0" : "flex flex-col min-h-0"}>
+              <div className="web-options">
+                <fieldset>
+                  <legend>첨부 용량</legend>
+                  <div>
+                    {(["general", "poomui"] as const).map(mode => (
+                      <label key={mode}>
+                        <input type="radio" name="limit" value={mode} checked={targetMode === mode}
+                          onChange={() => { invalidatePreview(); setTargetMode(mode); }} />
+                        <span><Check />{mode === "general" ? "일반" : "품의"} {TARGET_PRESETS[mode].limitLabel}</span>
+                      </label>
+                    ))}
                   </div>
-                </div>
-
-                <div className={`flex items-center ${isEmbed ? "gap-1.5" : "gap-2"} shrink-0`}>
-                  <span
-                    className={`${
-                      isEmbed ? "text-[11px]" : "text-xs"
-                    } font-bold text-slate-700 whitespace-nowrap`}
-                  >
-                    출력 방식
-                  </span>
-                  <div
-                    role="radiogroup"
-                    aria-label="출력 방식 선택"
-                    className="relative grid grid-cols-2 p-0.5 rounded-lg bg-slate-100 border border-slate-200/80 shrink-0"
-                  >
-                    <div
-                      aria-hidden="true"
-                      className={`absolute top-0.5 bottom-0.5 left-0.5 w-[calc(50%-2px)] rounded-md bg-white shadow-xs pointer-events-none transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
-                        outputMode === "separate" ? "translate-x-full" : "translate-x-0"
-                      }`}
-                    />
-                    {(
-                      [
-                        { mode: "merge" as OutputMode, label: "하나로 병합" },
-                        { mode: "separate" as OutputMode, label: "개별 유지" },
-                      ]
-                    ).map(({ mode, label }) => {
-                      const selected = outputMode === mode;
-                      return (
-                        <button
-                          key={mode}
-                          type="button"
-                          role="radio"
-                          aria-checked={selected}
-                          onClick={() => handleSelectOutputMode(mode)}
-                          className={`relative z-10 ${
-                            isEmbed ? "px-2 py-1 text-[11px]" : "px-2.5 py-1 text-xs"
-                          } rounded-md font-semibold whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none ${
-                            selected ? "text-indigo-700" : "text-slate-500 hover:text-slate-900"
-                          }`}
-                        >
-                          {label}
-                        </button>
-                      );
-                    })}
+                </fieldset>
+                <fieldset>
+                  <legend>저장 방식</legend>
+                  <div>
+                    {(["merge", "separate"] as const).map(mode => (
+                      <label key={mode}>
+                        <input type="radio" name="output" value={mode} checked={outputMode === mode}
+                          onChange={() => handleSelectOutputMode(mode)} />
+                        <span><Check />{mode === "merge" ? "하나로 합치기" : "개별 유지"}</span>
+                      </label>
+                    ))}
                   </div>
-                </div>
+                </fieldset>
               </div>
-
-              {files.length === 0 ? (
-            /* STATE 3: Empty Dropzone */
-            <div
-              onClick={handleSelectFiles}
-              className={`rounded-2xl border-2 border-dashed border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/25 transition-all duration-200 ${
-                isEmbed ? "py-4 px-4 flex-1" : "py-5 px-6"
-              } flex flex-col items-center justify-center text-center cursor-pointer group`}
-            >
-              <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-indigo-50 to-violet-50 border border-indigo-100 text-indigo-600 flex items-center justify-center mb-3 group-hover:scale-105 group-hover:shadow-md group-hover:shadow-indigo-500/10 transition-all">
-                <FileUp className="w-7 h-7" />
-              </div>
-
-              <h2 className="text-lg font-bold text-slate-900 mb-1.5">
-                PDF 또는 이미지를 끌어다 놓거나 선택하세요
-              </h2>
-              <p className="text-xs text-slate-500 max-w-md leading-relaxed mb-4">
-                {outputMode === "separate" ? (
-                  <>
-                    여러 PDF와 이미지(JPG·PNG·WebP·BMP·TIFF·GIF)의 파일명을 그대로 유지한 채,
-                    <br />
-                    전체 파일 총합을 에듀파인 {activePreset.label} 기준(
-                    {activePreset.limitLabel} 미만)으로 맞춰드립니다.
-                  </>
-                ) : (
-                  <>
-                    여러 PDF와 이미지(JPG·PNG·WebP·BMP·TIFF·GIF)를 순서대로 하나의 PDF로 합친 뒤,
-                    <br />
-                    사진 가로줄이나 깨짐 없이 에듀파인 {activePreset.label} 기준(
-                    {activePreset.limitLabel} 미만)으로 맞춰드립니다.
-                  </>
-                )}
-              </p>
-
-              <Button
-                type="button"
-                className="h-11 px-6 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white shadow-lg shadow-indigo-500/25 font-semibold gap-2 pointer-events-none"
-              >
-                <Plus className="w-4 h-4" />
-                PDF · 이미지 선택하기
-              </Button>
-
-              <div className="flex flex-wrap items-center justify-center gap-2 mt-4">
-                {(outputMode === "separate"
-                  ? [
-                      `${activePreset.limitLabel} 미만 총합 맞춤`,
-                      "원본 파일명 유지",
-                      "PDF · 이미지 개별 변환",
-                    ]
-                  : [
-                      `${activePreset.limitLabel} 미만 자동 맞춤`,
-                      "사진 화질 최대 보존",
-                      "PDF · 이미지 혼합 병합",
-                    ]
-                ).map((label) => (
-                  <span
-                    key={label}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600"
-                  >
-                    <Sparkles className="w-3 h-3 text-indigo-500" />
-                    {label}
-                  </span>
-                ))}
-              </div>
-            </div>
-          ) : (
-            /* STATE 4: File Queue Ready */
-            <div className={isEmbed ? "flex flex-col flex-1 min-h-0" : "flex flex-col min-h-0"}>
-              <div className={`flex items-center justify-between ${isEmbed ? "mb-2" : "mb-3"} shrink-0`}>
-                <button
-                  type="button"
-                  onClick={handleSelectFiles}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200/70 transition"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  파일 추가 (PDF · 이미지 드래그 가능)
-                </button>
-                <button
-                  type="button"
-                  onClick={clearFiles}
-                  className="text-xs text-slate-400 hover:text-red-500 transition px-2 py-1"
-                >
-                  전체 비우기
-                </button>
-              </div>
-
-              <div className={`min-h-0 ${isEmbed ? "flex-1 space-y-1.5" : "space-y-2"} overflow-y-auto pr-1 custom-scrollbar`}>
-                {files.map((fileObj, idx) => (
-                  <div
-                    key={fileObj.id}
-                    className={`group flex items-center justify-between ${isEmbed ? "px-3 py-2" : "p-3"} rounded-xl border border-slate-200/70 bg-slate-50/60 hover:bg-white hover:border-indigo-200 hover:shadow-xs transition-all`}
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <span className="w-6 h-6 rounded-lg bg-slate-200/80 text-slate-700 text-xs font-bold flex items-center justify-center shrink-0 tabular-nums">
-                        {idx + 1}
-                      </span>
-                      <div
-                        className={`p-2 rounded-lg shrink-0 ${
-                          fileObj.kind === "image"
-                            ? "bg-violet-50 text-violet-600"
-                            : "bg-indigo-50 text-indigo-600"
-                        }`}
-                      >
-                        {fileObj.kind === "image" ? (
-                          <ImageIcon className="w-4 h-4" />
-                        ) : (
-                          <FileText className="w-4 h-4" />
-                        )}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <p className="text-sm font-semibold text-slate-800 truncate">
-                            {fileObj.name}
-                          </p>
-                          {isSeparateMulti && plannedBatchNames[idx] && plannedBatchNames[idx] !== fileObj.name && (
-                            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/60 text-[11px] font-medium shrink-0">
-                              → {plannedBatchNames[idx]}
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-xs text-slate-500 tabular-nums">
-                          {formatSize(fileObj.size)} ·{" "}
-                          {fileObj.kind === "image"
-                            ? "이미지 (A4 1페이지)"
-                            : `${fileObj.pageCount}페이지`}
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1 shrink-0 ml-2">
-                      {files.length > 1 && !isSeparateMulti && (
-                        <>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-7 w-7 text-slate-400 hover:text-slate-700"
-                            disabled={idx === 0}
-                            onClick={() => moveFile(idx, -1)}
-                            title="위로 이동"
-                          >
-                            <ArrowUp className="w-3.5 h-3.5" />
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-7 w-7 text-slate-400 hover:text-slate-700"
-                            disabled={idx === files.length - 1}
-                            onClick={() => moveFile(idx, 1)}
-                            title="아래로 이동"
-                          >
-                            <ArrowDown className="w-3.5 h-3.5" />
-                          </Button>
-                        </>
-                      )}
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-7 w-7 text-slate-400 hover:text-red-500 hover:bg-red-50"
-                        onClick={() => removeFile(fileObj.id)}
-                        title="목록에서 제거"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </Button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              {/* Edufine Target Bar */}
-              <div className={`${isEmbed ? "mt-2.5 px-3 py-2.5" : "mt-4 p-3.5"} rounded-xl bg-slate-50 border border-slate-200/70 flex items-center justify-between gap-3 shrink-0`}>
-                <div className="text-xs text-slate-600 tabular-nums">
-                  {isSeparateMulti ? (
-                    <>
-                      총 <span className="font-bold text-slate-800">{files.length}개 파일</span> ({totalPages}페이지) · 원본{" "}
-                      <span className="font-bold text-slate-800">{formatSize(totalOriginalSize)}</span>
-                    </>
+              {!files.length ? (
+                <div className="web-start">
+                  <button type="button" className="web-drop" onClick={handleSelectFiles} disabled={loadingExamples}>
+                    <img src={filesIcon} width="138" height="90" alt="" draggable={false} />
+                    <strong>
+                      <span>{!isDesktop && outputMode === "separate" ? "파일은 따로 두고 총용량을 줄여요" : "PDF와 사진을 여기에 놓으세요"}</span>
+                      <span>PDF나 사진을 선택하세요</span>
+                    </strong>
+                    <span>PDF · JPG · PNG · WebP · BMP · TIFF · GIF</span>
+                    <b><Plus size={18} />파일 선택하기</b>
+                  </button>
+                  {isDesktop ? (
+                    <p className="desktop-hint">
+                      <Info size={16} />
+                      {outputMode === "separate"
+                        ? `파일마다 PDF로 저장하고 총합 ${activePreset.limitLabel} 미만을 목표로 압축합니다.`
+                        : `여러 파일을 목록 순서대로 합쳐 ${activePreset.limitLabel} 미만을 목표로 압축합니다.`}
+                    </p>
                   ) : (
-                    <>
-                      총 <span className="font-bold text-slate-800">{totalPages}페이지</span> · 원본{" "}
-                      <span className="font-bold text-slate-800">{formatSize(totalOriginalSize)}</span>
-                    </>
+                    <button type="button" onClick={loadExamples} disabled={loadingExamples} className="web-example"
+                      title="예시 PDF에서 잘라낸 이미지 3장을 불러옵니다">
+                      {loadingExamples ? <Loader2 className="animate-spin" /> : <FileText />}
+                      {loadingExamples ? "예시 이미지 3장 불러오는 중…" : "예시 파일로 체험하기"}
+                      <ArrowRight />
+                    </button>
                   )}
                 </div>
-                <span
-                  className={`text-xs font-semibold px-2.5 py-1 rounded-full ${
-                    isOverSafeTarget
-                      ? "bg-amber-100/80 text-amber-800"
-                      : "bg-emerald-100/80 text-emerald-800"
-                  }`}
-                >
-                  {isSeparateMulti
-                    ? isOverHardLimit
-                      ? `총합 ${activePreset.limitLabel} 초과 → 개별 파일 총합 ${activePreset.safeLabel} 이하로 자동 압축`
-                      : isOverSafeTarget
-                        ? `총합 ${activePreset.limitLabel} 근접 → 개별 파일 총합 ${activePreset.safeLabel} 이하로 안전 압축`
-                        : `총합 ${activePreset.limitLabel} 미만 · 파일명 유지 경량 최적화`
-                    : isOverHardLimit
-                      ? `${activePreset.limitLabel} 초과 → ${activePreset.safeLabel} 이하로 자동 압축`
-                      : isOverSafeTarget
-                        ? `${activePreset.limitLabel} 근접 → ${activePreset.safeLabel} 이하로 안전 압축`
-                        : `이미 ${activePreset.limitLabel} 미만 · 병합 및 경량 최적화`}
-                </span>
-              </div>
+              ) : (
+                /* STATE 4: File Queue Ready */
+                <div className={isDesktop ? "desktop-queue" : isEmbed ? "flex flex-col flex-1 min-h-0" : "flex flex-col min-h-0"}>
+                  <div className={`queue-head flex items-center justify-between ${isEmbed ? "mb-2" : "mb-3"} shrink-0`}>
+                    {isDesktop && (
+                      <>
+                        <h2>선택한 파일 {files.length}개</h2>
+                        <span>파일을 끌어 추가할 수 있어요</span>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleSelectFiles}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200/70 transition"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      파일 추가
+                    </button>
+                    <button
+                      type="button"
+                      onClick={clearFiles}
+                      className="text-xs text-slate-400 hover:text-red-500 transition px-2 py-1"
+                    >
+                      전체 비우기
+                    </button>
+                  </div>
 
-              {!isDesktop && totalOriginalSize > 100_000_000 && (
-                <div className="mt-2.5 px-3 py-2 rounded-xl bg-amber-50/80 border border-amber-200/70 text-[11px] text-amber-800 shrink-0">
-                  100MB 이상 대용량 문서는 브라우저 메모리 한계로 느릴 수 있습니다. 대용량·다중 작업은 Windows 앱을 권장합니다.
+                  <div className={`file-list min-h-0 ${isDesktop ? "" : isEmbed ? "flex-1 space-y-1.5" : "space-y-2"} overflow-y-auto pr-1 custom-scrollbar`}>
+                    {files.map((fileObj, idx) => (
+                      <div
+                        key={fileObj.id}
+                        draggable={!isSeparateMulti && files.length > 1}
+                        onDragStart={event => {
+                          if (isSeparateMulti) return;
+                          dragId.current = fileObj.id;
+                          event.dataTransfer.effectAllowed = "move";
+                          event.dataTransfer.setData("text/plain", String(idx + 1));
+                        }}
+                        onDragEnd={() => { dragId.current = null; }}
+                        onDragOver={event => {
+                          if (!dragId.current || event.dataTransfer.types.includes("Files")) return;
+                          event.preventDefault();
+                          if (dragId.current !== fileObj.id) event.currentTarget.dataset.drop = "true";
+                        }}
+                        onDragLeave={event => { delete event.currentTarget.dataset.drop; }}
+                        onDrop={event => {
+                          delete event.currentTarget.dataset.drop;
+                          if (!dragId.current || isSeparateMulti || event.dataTransfer.types.includes("Files")) return;
+                          event.preventDefault();
+                          const from = files.findIndex(file => file.id === dragId.current);
+                          dragId.current = null;
+                          if (from >= 0 && from !== idx) moveFile(from, idx - from);
+                        }}
+                        className={`group flex items-center justify-between ${isEmbed ? "px-3 py-2" : "p-3"} rounded-xl border border-slate-200/70 bg-slate-50/60 hover:bg-white hover:border-indigo-200 hover:shadow-xs transition-all`}
+                      >
+                        <div className="file-info flex items-center gap-3 min-w-0">
+                          {isDesktop && !isSeparateMulti && files.length > 1 && <GripVertical size={18} className="grip" />}
+                          <span className="w-6 h-6 rounded-lg bg-slate-200/80 text-slate-700 text-xs font-bold flex items-center justify-center shrink-0 tabular-nums">
+                            {idx + 1}
+                          </span>
+                          <div data-type={fileObj.kind === "image" ? "IMG" : "PDF"}
+                            className={`file-type p-2 rounded-lg shrink-0 ${
+                              fileObj.kind === "image"
+                                ? "bg-violet-50 text-violet-600"
+                                : "bg-indigo-50 text-indigo-600"
+                            }`}
+                          >
+                            {fileObj.kind === "image" ? (
+                              <ImageIcon className="w-4 h-4" />
+                            ) : (
+                              <FileText className="w-4 h-4" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="file-name flex items-center gap-1.5 min-w-0">
+                              <p title={isDesktop ? fileObj.path : undefined} className="text-sm font-semibold text-slate-800 truncate">
+                                {fileObj.name}
+                              </p>
+                              {isSeparateMulti && plannedBatchNames[idx] && plannedBatchNames[idx] !== fileObj.name && (
+                                <span title={plannedBatchNames[idx]} className="inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/60 text-[11px] font-medium shrink-0">
+                                  → {plannedBatchNames[idx]}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs text-slate-500 tabular-nums">
+                              {isDesktop ? (fileObj.kind === "image" ? "사진 · A4 1쪽" : `PDF · ${fileObj.pageCount}쪽`) : (
+                                <>
+                                  {formatSize(fileObj.size)} ·{" "}
+                                  {fileObj.kind === "image" ? "이미지 (A4 1페이지)" : `${fileObj.pageCount}페이지`}
+                                </>
+                              )}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="file-controls flex items-center gap-1 shrink-0 ml-2">
+                          {isDesktop && (
+                            <span className="desktop-bytes">{displaySize(fileObj.size, { preset: activePreset, formatSize })}</span>
+                          )}
+                          {files.length > 1 && !isSeparateMulti && (
+                            <>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="h-7 w-7 text-slate-400 hover:text-slate-700"
+                                disabled={idx === 0}
+                                onClick={() => moveFile(idx, -1)}
+                                title="위로 이동" aria-label={`${fileObj.name} 위로 이동`}
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="h-7 w-7 text-slate-400 hover:text-slate-700"
+                                disabled={idx === files.length - 1}
+                                onClick={() => moveFile(idx, 1)}
+                                title="아래로 이동" aria-label={`${fileObj.name} 아래로 이동`}
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </Button>
+                            </>
+                          )}
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 text-slate-400 hover:text-red-500 hover:bg-red-50"
+                            onClick={() => removeFile(fileObj.id)}
+                            title="목록에서 제거" aria-label={`${fileObj.name} 목록에서 제거`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </Button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {isDesktop ? (
+                    <DesktopCapacity bytes={totalOriginalSize} preset={activePreset} formatSize={formatSize} separate={isSeparateMulti} />
+                  ) : (
+                    <>
+                      <div className={`file-total ${isEmbed ? "mt-2.5 px-3 py-2.5" : "mt-4 p-3.5"} rounded-xl bg-slate-50 border border-slate-200/70 flex items-center justify-between gap-3 shrink-0`}>
+                        <div className="text-xs text-slate-600 tabular-nums">
+                          {isSeparateMulti ? (
+                            <>
+                              총 <span className="font-bold text-slate-800">{files.length}개 파일</span> ({totalPages}페이지) · 원본{" "}
+                              <span className="font-bold text-slate-800">{formatSize(totalOriginalSize)}</span>
+                            </>
+                          ) : (
+                            <>
+                              총 <span className="font-bold text-slate-800">{totalPages}페이지</span> · 원본{" "}
+                              <span className="font-bold text-slate-800">{formatSize(totalOriginalSize)}</span>
+                            </>
+                          )}
+                        </div>
+                        <span
+                          className={`text-xs font-semibold px-2.5 py-1 rounded-full ${
+                            isOverSafeTarget
+                              ? "bg-amber-100/80 text-amber-800"
+                              : "bg-emerald-100/80 text-emerald-800"
+                          }`}
+                        >
+                          {isSeparateMulti
+                            ? isOverHardLimit
+                              ? `총합 ${activePreset.limitLabel} 초과 → 개별 파일 총합 ${activePreset.safeLabel} 이하로 자동 압축`
+                              : isOverSafeTarget
+                                ? `총합 ${activePreset.limitLabel} 근접 → 개별 파일 총합 ${activePreset.safeLabel} 이하로 안전 압축`
+                                : `총합 ${activePreset.limitLabel} 미만 · 파일명 유지 경량 최적화`
+                            : isOverHardLimit
+                              ? `${activePreset.limitLabel} 초과 → ${activePreset.safeLabel} 이하로 자동 압축`
+                              : isOverSafeTarget
+                                ? `${activePreset.limitLabel} 근접 → ${activePreset.safeLabel} 이하로 안전 압축`
+                                : `이미 ${activePreset.limitLabel} 미만 · 병합 및 경량 최적화`}
+                        </span>
+                      </div>
+
+                      <div className="file-meter" aria-hidden="true">
+                        <div style={{ width: `${Math.min(100, totalOriginalSize / activePreset.limitBytes * 100)}%`,
+                          background: isOverSafeTarget ? "#bc670e" : "#4a49da" }} />
+                      </div>
+                    </>
+                  )}
+                  {!isDesktop && totalOriginalSize > 100_000_000 && (
+                    <div className="mt-2.5 px-3 py-2 rounded-xl bg-amber-50/80 border border-amber-200/70 text-[11px] text-amber-800 shrink-0">
+                      100MB 이상 대용량 문서는 브라우저 메모리 한계로 느릴 수 있습니다. 대용량·다중 작업은 Windows 앱을 권장합니다.
+                    </div>
+                  )}
+
+                  {/* Action Buttons */}
+                  <div className={`queue-actions ${isEmbed ? "mt-2.5" : "mt-4"} flex gap-3 shrink-0`}>
+                    {!isSeparateMulti && (
+                      <Button
+                        variant="outline"
+                        className={`${isEmbed ? "h-11" : "h-12"} px-5 rounded-xl border-slate-200 hover:bg-slate-50 text-slate-700 gap-2 font-medium`}
+                        disabled={isPreviewLoading || isCompressing}
+                        onClick={handlePreview}
+                      >
+                        {isPreviewLoading ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                        {isDesktop ? "품질 미리보기" : "내 문서 미리보기"}
+                      </Button>
+                    )}
+
+                    <Button
+                      className={`flex-1 ${isEmbed ? "h-11" : "h-12"} rounded-xl text-white shadow-lg font-semibold gap-2 text-sm ${
+                        targetMode === "poomui"
+                          ? "bg-gradient-to-r from-violet-600 to-purple-600 hover:from-violet-700 hover:to-purple-700 shadow-violet-500/25"
+                          : "bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 shadow-indigo-500/25"
+                      }`}
+                      disabled={isPreviewLoading || isCompressing}
+                      onClick={startCompression}
+                    >
+                      {isDesktop ? <Save /> : <Sparkles className="w-4 h-4" />}
+                      {isDesktop
+                        ? (isSeparateMulti ? `PDF ${files.length}개로 압축 저장` : "PDF로 압축 저장")
+                        : `${isSeparateMulti ? "총합 " : ""}${activePreset.limitLabel} 미만으로 압축하기`}
+                    </Button>
+                  </div>
                 </div>
               )}
-
-              {/* Action Buttons */}
-              <div className={`${isEmbed ? "mt-2.5" : "mt-4"} flex gap-3 shrink-0`}>
-                {!isSeparateMulti && (
-                  <Button
-                    variant="outline"
-                    className={`${isEmbed ? "h-11" : "h-12"} px-5 rounded-xl border-slate-200 hover:bg-slate-50 text-slate-700 gap-2 font-medium`}
-                    disabled={isPreviewLoading || isCompressing}
-                    onClick={handlePreview}
-                  >
-                    {isPreviewLoading ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Eye className="w-4 h-4" />
-                    )}
-                    품질 미리보기
-                  </Button>
-                )}
-
-                <Button
-                  className={`flex-1 ${isEmbed ? "h-11" : "h-12"} rounded-xl text-white shadow-lg font-semibold gap-2 text-sm ${
-                    targetMode === "poomui"
-                      ? "bg-gradient-to-r from-violet-600 to-purple-600 hover:from-violet-700 hover:to-purple-700 shadow-violet-500/25"
-                      : "bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 shadow-indigo-500/25"
-                  }`}
-                  disabled={isPreviewLoading || isCompressing}
-                  onClick={startCompression}
-                >
-                  <Sparkles className="w-4 h-4" />
-                  {isSeparateMulti ? activePreset.separateSaveButtonLabel : activePreset.saveButtonLabel}
-                </Button>
-              </div>
-            </div>
-          )}
             </div>
           )}
         </div>
@@ -1997,12 +1920,12 @@ export default function App() {
       {/* Footer */}
       {!isEmbed && (
       <footer className={`w-full ${containerWidthClass} mx-auto flex items-center justify-between text-[11px] text-slate-400 shrink-0 pt-1`}>
-        <span className="inline-flex items-center gap-1.5">
+        {!isDesktop && <span className="inline-flex items-center gap-1.5">
           <ShieldCheck className="w-3.5 h-3.5 text-slate-400" />
-          {isDesktop ? "100% 오프라인 로컬 처리 · 문서 외부 전송 없음" : "100% 브라우저 로컬 처리 · 문서 외부 전송 없음"}
-        </span>
+          100% 브라우저 로컬 처리 · 문서 외부 전송 없음
+        </span>}
         {isDesktop ? (
-          <span className="flex items-center gap-3">
+          <span className="desktop-links">
             {updateInfo?.available ? (
               <button
                 type="button"
@@ -2015,7 +1938,7 @@ export default function App() {
                 className="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:text-indigo-700 hover:underline transition tabular-nums"
               >
                 <ArrowUpCircle className="w-3 h-3" />
-                v{appVersion || "1.0.0"} · v{updateInfo.latestVersion} 업데이트
+                {appVersion && `v${appVersion} · `}v{updateInfo.latestVersion} 업데이트
               </button>
             ) : (
               <button
@@ -2023,10 +1946,9 @@ export default function App() {
                 onClick={() => runUpdateCheck(true)}
                 className="inline-flex items-center gap-1 font-medium text-slate-500 hover:text-slate-800 hover:underline transition tabular-nums"
               >
-                v{appVersion || "1.0.0"} · 업데이트 확인
+                <RefreshCw size={14} />{appVersion && `v${appVersion} · `}업데이트 확인
               </button>
             )}
-            <span className="text-slate-300">·</span>
             <button
               type="button"
               onClick={() => void ensureBackend().then((b) => b.openExternalUrl("https://n3wr1ch.github.io/EduPDF/"))}
@@ -2035,7 +1957,6 @@ export default function App() {
               <Globe className="w-3 h-3" />
               홈페이지
             </button>
-            <span className="text-slate-300">·</span>
             <button
               type="button"
               onClick={() => void ensureBackend().then((b) => b.openExternalUrl("https://github.com/n3wr1ch/EduPDF"))}
@@ -2083,52 +2004,6 @@ export default function App() {
         onOpenReleasePage={handleOpenReleasePage}
       />
 
-      {/* Offline Engine Toast Notification */}
-      {!isDesktop && engineToast && !isPreviewOpen && (
-        <div
-          role="status"
-          aria-live="polite"
-          className={`fixed bottom-4 right-4 z-40 max-w-sm rounded-2xl border shadow-lg backdrop-blur-md px-3.5 py-2.5 flex items-start gap-2.5 animate-in fade-in slide-in-from-bottom-2 duration-200 ${
-            engineToast === "ready"
-              ? "bg-emerald-50/95 border-emerald-200 text-emerald-900"
-              : "bg-amber-50/95 border-amber-200 text-amber-900"
-          }`}
-        >
-          {engineToast === "ready" ? (
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-          ) : (
-            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-          )}
-          <div className="min-w-0 flex-1">
-            <p className="text-xs font-bold leading-tight">
-              {engineToast === "ready" ? "오프라인 변환 준비 완료" : "오프라인 준비 실패"}
-            </p>
-            <p className="text-[11px] opacity-85 mt-0.5 leading-snug">
-              {engineToast === "ready"
-                ? "이제 인터넷을 끊어도 내 PC에서 그대로 변환됩니다."
-                : "네트워크를 확인한 뒤 다시 시도해 주세요."}
-            </p>
-            {engineToast === "error" && (
-              <button
-                type="button"
-                onClick={handleRetryOfflineEngine}
-                className="mt-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 transition"
-              >
-                다시 시도
-              </button>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => setEngineToast(null)}
-            aria-label="알림 닫기"
-            className="p-0.5 rounded-md opacity-60 hover:opacity-100 transition shrink-0"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
-
       {/* Preview Dialog */}
       <Dialog open={isPreviewOpen} onOpenChange={(open) => { if (!open) invalidatePreview(); }}>
         <DialogContent
@@ -2139,24 +2014,27 @@ export default function App() {
           }
         >
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              {previewTitle ? `품질 비교 · ${previewTitle}` : "품질 비교 미리보기"}
+            <DialogTitle className="flex flex-wrap items-center gap-2 pr-7 break-all text-left">
+              <span className="truncate" title={previewTitle || undefined}>{previewTitle ? `품질 비교 · ${previewTitle}` : "품질 비교 미리보기"}</span>
               {previewData && (
-                <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 tabular-nums">
-                  -{calcSavingsPercent(previewData.origSize, previewData.compSize)}% 절감
+                <span className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border tabular-nums ${
+                  isDesktop ? "bg-indigo-50 text-indigo-700 border-indigo-200" : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                }`}>
+                  {isDesktop ? sizeChange(previewData.origSize, previewData.compSize)
+                    : `-${calcSavingsPercent(previewData.origSize, previewData.compSize)}% 절감`}
                 </span>
               )}
             </DialogTitle>
             <DialogDescription>
               {previewData && (
                 <span className="tabular-nums">
-                  원본 {formatSize(previewData.origSize)} → 최적화{" "}
-                  <strong className="text-indigo-600">{formatSize(previewData.compSize)}</strong> (
+                  원본 {formatPreviewSize(previewData.origSize)} → 최적화{" "}
+                  <strong className="text-indigo-600">{formatPreviewSize(previewData.compSize)}</strong> (
                   {previewData.pageCount}페이지)
                   {lastOutcome?.kind === "batch"
                     ? (!isBatchPassed ? " · 전체 합계가 목표 용량을 초과합니다" : null)
                     : previewData.needsRasterFallback && (lastOutcome
-                        ? " · 저장된 파일이 목표 용량을 초과합니다"
+                        ? (isDesktop ? " · 저장된 파일의 용량을 확인해 주세요" : " · 저장된 파일이 목표 용량을 초과합니다")
                         : ` · 저장 시 ${previewPreset.limitLabel} 목표에 맞춰 고강도 변환이 자동 적용됩니다`)}
                 </span>
               )}

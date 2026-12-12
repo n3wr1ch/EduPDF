@@ -760,12 +760,12 @@ test("App UI separate mode compresses multiple files individually and previews p
   });
   await dropTask;
 
-  app.click("개별 유지");
+  app.choose("output", "separate");
   const queueText = app.text();
   assert.ok(queueText.includes("현장사진.pdf"), "image output filename badge should be shown");
   assert.ok(!queueText.includes("품질 미리보기"), "pre-save preview button should be hidden in multi-file separate mode");
 
-  await app.click("개별 파일 총합(10MB 미만) 압축 저장");
+  await app.click("PDF 2개로 압축 저장");
 
   assert.equal(dirSelections.length, 1);
   assert.deepEqual(batchPlans, [
@@ -783,7 +783,8 @@ test("App UI separate mode compresses multiple files individually and previews p
   );
 
   const doneText = app.text();
-  assert.ok(doneText.includes("일반 첨부 개별 파일 준비 완료"));
+  assert.ok(doneText.includes("PDF 2개를 저장했습니다"));
+  assert.match(doneText, /일반 첨부[\s\S]*총합\s*10MB\s*미만 충족/);
   assert.ok(doneText.includes("원본 보호 · 새 폴더 저장"));
   assert.ok(doneText.includes("1. 기안서.pdf"));
   assert.ok(doneText.includes("현장사진.pdf"));
@@ -821,7 +822,7 @@ test("App UI single file in separate mode preserves exact filename without suffi
   await app.save();
   assert.equal(defaultNames[0], "기안서_에듀PDF.pdf");
 
-  app.click("개별 유지");
+  app.choose("output", "separate");
   await app.save();
   assert.equal(defaultNames[1], "기안서.pdf");
 });

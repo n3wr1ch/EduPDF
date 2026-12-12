@@ -12,6 +12,7 @@ function compileTS(relPath, importMeta = "({})") {
   });
   return compileFunction(outputText, ["require", "exports", "window"]);
 }
+const loadDesktopPanels = compileTS("../src/DesktopPanels.tsx");
 const loadApp = compileTS("../src/App.tsx");
 const loadBackend = compileTS("../src/lib/backend.ts");
 const loadBackendDesktop = compileTS("../src/lib/backendDesktop.ts");
@@ -114,8 +115,11 @@ function mount(ipcOverrides = {}, raster = {}, backendOverrides = {}, options = 
     return {};
   }, backendExports, winStub);
 
+  const panels = {};
+  loadDesktopPanels(id => id === "react/jsx-runtime" ? { jsx, jsxs: jsx } : {}, panels, winStub);
   const app = {};
   loadApp(id => {
+    if (id === "./DesktopPanels") return panels;
     if (id === "react") return hooksReact;
     if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
     if (id === "./lib/backend" || id.endsWith("/lib/backend")) return backendExports;
@@ -134,6 +138,7 @@ function mount(ipcOverrides = {}, raster = {}, backendOverrides = {}, options = 
     function visit(node) {
       if (Array.isArray(node)) return node.forEach(visit);
       if (!node?.props) return;
+      if (node.type === panels.DesktopResult || node.type === panels.DesktopCapacity) return visit(node.type(node.props));
       elements.push(node);
       visit(node.props.children);
     }
@@ -148,14 +153,20 @@ function mount(ipcOverrides = {}, raster = {}, backendOverrides = {}, options = 
   render();
   return {
     click,
+    choose(name, value) {
+      const radio = render().find(n => n.type === "input" && n.props.name === name && n.props.value === value);
+      assert.ok(radio, name + " = " + value);
+      radio.props.onChange();
+    },
     outputPath: () => render().find(n => n.type === "span" && n.props.children?.[0] === "저장 위치: ")?.props.children[1],
     drop: (...paths) => drop(0, 0, paths),
     // A browser drop of File objects on the window (web build).
     webDrop: files => winListeners.drop({ dataTransfer: { files, types: ["Files"] }, preventDefault() {} }),
     finish: (key, value) => pending.get(key).resolve(value),
     fail: (key, err) => pending.get(key).reject(err),
-    pick: () => click("파일 추가 (PDF · 이미지 드래그 가능)"),
-    save: () => click("에듀파인용(10MB 미만) 압축 저장"),
+    pick: () => click("파일 추가"),
+    save: () => click(options.webBackendLoader || backendOverrides.isDesktop === false
+      ? "10MB 미만으로 압축하기" : "PDF로 압축 저장"),
     closeSave: path => saveDialog.resolve(path),
     closeSaveDir: dir => saveDirDialog.resolve(dir),
     names: () => render().filter(n => n.type === "p" && typeof n.props.children === "string"

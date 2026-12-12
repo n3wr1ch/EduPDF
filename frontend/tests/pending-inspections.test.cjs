@@ -248,8 +248,8 @@ test("SelectiveFallbackUsesSnapshotAndSavesOnlyFinalResult", async t => {
       app.finish(source, inspection(source));
       await input;
       const smallTarget = scenario === "over budget";
-      if (smallTarget) app.click("품의 · 5MB");
-      const saving = smallTarget ? app.click("품의용(5MB 미만) 압축 저장") : app.save();
+      if (smallTarget) app.choose("limit", "poomui");
+      const saving = app.save();
       app.closeSave(source);
       await saving;
 

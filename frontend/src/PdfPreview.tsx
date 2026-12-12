@@ -36,6 +36,7 @@ function PreviewPages({ originalUrl, compressedUrl }: PdfPreviewProps) {
   const [compLoaded, setCompLoaded] = useState(false);
   const [origError, setOrigError] = useState<string | null>(null);
   const [compError, setCompError] = useState<string | null>(null);
+  const [showResult, setShowResult] = useState(false);
   const [zoom, setZoom] = useState<number>(1);
   const [syncScroll, setSyncScroll] = useState<boolean>(true);
   const [paneWidth, setPaneWidth] = useState<number>(DEFAULT_PANE_WIDTH);
@@ -49,7 +50,7 @@ function PreviewPages({ originalUrl, compressedUrl }: PdfPreviewProps) {
     const el = origPaneRef.current;
     if (!el) return;
     const measure = () => {
-      const next = Math.max(200, Math.floor(el.clientWidth - 20));
+      const next = Math.max(120, Math.floor(el.clientWidth - 20));
       if (next > 0) setPaneWidth(next);
     };
     measure();
@@ -144,13 +145,22 @@ function PreviewPages({ originalUrl, compressedUrl }: PdfPreviewProps) {
     }
   };
 
-  const pageWidth = Math.max(200, Math.round(paneWidth * zoom));
+  const pageWidth = Math.max(120, Math.round(paneWidth * zoom));
   const zoomPercent = Math.round(zoom * 100);
 
   return (
     <div className="flex flex-col w-full h-full min-h-0">
       <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5 px-1 shrink-0">
-        <div className="flex items-center gap-2">
+        <div className="flex gap-1 sm:hidden">
+          {['원본 PDF', '압축 후'].map((label, i) => (
+            <button key={label} type="button" aria-pressed={showResult === (i === 1)}
+              className="rounded-lg px-3 py-2 text-sm font-semibold text-slate-600 aria-pressed:bg-indigo-100 aria-pressed:text-indigo-800"
+              onClick={() => setShowResult(i === 1)}>
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="hidden sm:flex items-center gap-2">
           <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-full bg-slate-200/80 text-slate-700">
             원본 PDF
           </span>
@@ -160,7 +170,7 @@ function PreviewPages({ originalUrl, compressedUrl }: PdfPreviewProps) {
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={() => setSyncScroll((prev) => !prev)}
@@ -183,7 +193,7 @@ function PreviewPages({ originalUrl, compressedUrl }: PdfPreviewProps) {
               disabled={zoom <= ZOOM_MIN}
               title="축소"
               aria-label="축소"
-              className="p-1.5 text-slate-600 hover:bg-slate-50 disabled:opacity-40 transition"
+              className="p-2.5 sm:p-1.5 text-slate-600 hover:bg-slate-50 disabled:opacity-40 transition"
             >
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
@@ -191,7 +201,7 @@ function PreviewPages({ originalUrl, compressedUrl }: PdfPreviewProps) {
               type="button"
               onClick={() => setZoom(1)}
               title="칸 너비에 맞춤 (100%)"
-              className="px-2 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 tabular-nums border-x border-slate-200 min-w-[3.25rem]"
+              className="px-2 py-2 sm:py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 tabular-nums border-x border-slate-200 min-w-[3.25rem]"
             >
               {zoomPercent}%
             </button>
@@ -201,7 +211,7 @@ function PreviewPages({ originalUrl, compressedUrl }: PdfPreviewProps) {
               disabled={zoom >= ZOOM_MAX}
               title="확대"
               aria-label="확대"
-              className="p-1.5 text-slate-600 hover:bg-slate-50 disabled:opacity-40 transition"
+              className="p-2.5 sm:p-1.5 text-slate-600 hover:bg-slate-50 disabled:opacity-40 transition"
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
@@ -211,7 +221,7 @@ function PreviewPages({ originalUrl, compressedUrl }: PdfPreviewProps) {
                 onClick={() => setZoom(1)}
                 title="화면 맞춤으로 초기화"
                 aria-label="화면 맞춤으로 초기화"
-                className="p-1.5 text-indigo-600 hover:bg-indigo-50 border-l border-slate-200 transition"
+                className="p-2.5 sm:p-1.5 text-indigo-600 hover:bg-indigo-50 border-l border-slate-200 transition"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
               </button>
@@ -220,12 +230,12 @@ function PreviewPages({ originalUrl, compressedUrl }: PdfPreviewProps) {
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 grid grid-cols-2 gap-3 sm:gap-4 overflow-hidden bg-slate-100/80 rounded-2xl p-2.5 sm:p-3 border border-slate-200/80">
+      <div className="flex-1 min-h-0 grid grid-cols-1 grid-rows-1 sm:grid-cols-2 gap-3 sm:gap-4 overflow-hidden bg-slate-100/80 rounded-2xl p-2.5 sm:p-3 border border-slate-200/80">
         {/* Original */}
         <div
           ref={origPaneRef}
           onScroll={() => handlePaneScroll('orig')}
-          className="relative min-h-0 min-w-0 overflow-auto custom-scrollbar bg-white rounded-xl shadow-sm border border-slate-200/60 p-2"
+          className={`row-start-1 col-start-1 sm:col-auto ${showResult ? 'invisible sm:visible' : ''} relative min-h-0 min-w-0 overflow-auto custom-scrollbar bg-white rounded-xl shadow-sm border border-slate-200/60 p-2`}
         >
           {!origLoaded && !origError && (
             <div className="absolute inset-0 flex items-center justify-center bg-white/85 z-10">
@@ -264,7 +274,7 @@ function PreviewPages({ originalUrl, compressedUrl }: PdfPreviewProps) {
         <div
           ref={compPaneRef}
           onScroll={() => handlePaneScroll('comp')}
-          className="relative min-h-0 min-w-0 overflow-auto custom-scrollbar bg-white rounded-xl shadow-sm border border-indigo-200/70 p-2"
+          className={`row-start-1 col-start-1 sm:col-auto ${!showResult ? 'invisible sm:visible' : ''} relative min-h-0 min-w-0 overflow-auto custom-scrollbar bg-white rounded-xl shadow-sm border border-indigo-200/70 p-2`}
         >
           {!compLoaded && !compError && (
             <div className="absolute inset-0 flex items-center justify-center bg-white/85 z-10">

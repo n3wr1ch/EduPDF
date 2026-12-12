@@ -1,0 +1,334 @@
+.web-standalone {
+  padding: 24px clamp(12px, 4vw, 48px);
+}
+.web-standalone footer,
+.web-standalone [role="status"] {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.web-app {
+  letter-spacing: -0.02em;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.web-app button:not(:disabled),
+.web-options label {
+  cursor: pointer;
+}
+.web-app button:focus-visible,
+.web-options input:focus-visible + span {
+  outline: 3px solid #4642d4;
+  outline-offset: 2px;
+}
+.web-app button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+.web-app .truncate {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.web-app main > div:last-child {
+  overflow: visible;
+}
+.web-options {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 18px;
+  margin: 0 0 20px;
+}
+.web-options legend {
+  padding: 0 0 7px;
+  font-size: 14px;
+  font-weight: 650;
+  color: #39465d;
+}
+.web-options fieldset > div {
+  display: flex;
+  background: #f1f4f9;
+  border-radius: 11px;
+  padding: 4px;
+  gap: 2px;
+}
+.web-options label {
+  flex: 1;
+  position: relative;
+}
+.web-options span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 39px;
+  font-weight: 580;
+  color: #53617a;
+  font-size: 14px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+}
+.web-options input:checked + span {
+  color: #403eca;
+  background: white;
+  box-shadow: 0 2px 4px #182f6410;
+  border-color: #d9def3;
+  font-weight: 720;
+}
+.web-options span svg {
+  display: none;
+  width: 15px;
+  stroke-width: 2.6;
+}
+.web-options input:checked + span svg {
+  display: inline;
+}
+.web-options input {
+  position: absolute;
+  height: 1px;
+  width: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.web-start {
+  padding: 3px;
+}
+.web-drop {
+  background: #f8f9ff;
+  border: 1.6px dashed #aaaef6;
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 10px 24px;
+  gap: 5px;
+  text-align: center;
+  width: 100%;
+}
+.web-drop:hover {
+  background: #f0f2ff;
+  border-color: #4947d6;
+}
+.web-app .web-drop:focus-visible {
+  outline-offset: -3px;
+}
+.web-drop strong {
+  font-size: 19px;
+  letter-spacing: -0.035em;
+}
+.web-drop strong span:last-child {
+  display: none;
+}
+.web-drop > span {
+  font-size: 13px;
+  letter-spacing: 0.003em;
+  color: #526079;
+}
+.web-drop b {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  margin-top: 11px;
+  min-width: 180px;
+  min-height: 48px;
+  border-radius: 12px;
+  font-size: 16px;
+  color: white;
+  box-shadow: 0 4px 10px #4947d630;
+}
+.web-drop b,
+.web-app .queue-actions button:last-child,
+.web-app .web-result button.bg-gradient-to-r {
+  background: #4947d6;
+}
+.web-drop:hover b,
+.web-app .queue-actions button:last-child:hover,
+.web-app .web-result button.bg-gradient-to-r:hover {
+  background: #3734b9;
+}
+.web-drop img {
+  width: 138px;
+  height: 90px;
+  margin-bottom: 5px;
+}
+.web-example {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: #4541c9;
+  font-size: 14px;
+  font-weight: 650;
+  margin: 10px auto 0;
+  min-height: 40px;
+}
+.web-example:hover {
+  text-decoration: underline;
+}
+.web-example svg {
+  width: 17px;
+}
+.web-app .file-list {
+  max-height: 280px;
+  flex: auto;
+  padding: 3px;
+}
+.web-app .file-list > [draggable="true"] {
+  cursor: grab;
+}
+.web-app .file-list button {
+  width: 36px;
+  height: 40px;
+  color: #54617a;
+}
+.web-app .file-list p.truncate {
+  font-size: 14px;
+}
+.web-app .file-name {
+  flex-wrap: wrap;
+}
+.web-app .file-list p + span {
+  max-width: 100%;
+  display: block;
+}
+.web-app .file-total,
+.web-app .file-list > div {
+  gap: 6px;
+}
+.web-app .file-total {
+  flex-wrap: wrap;
+  border-radius: 12px 12px 0 0;
+}
+.file-meter {
+  height: 5px;
+  border-radius: 0 0 8px 8px;
+  background: #e7eaf5;
+  overflow: hidden;
+}
+.file-meter div {
+  height: 100%;
+}
+.web-app .queue-actions,
+.web-app .web-result {
+  padding: 4px;
+}
+.web-app .file-list button:focus-visible {
+  outline-offset: -3px;
+}
+.web-app .batch-list button {
+  min-height: 38px;
+}
+.web-app .batch-list {
+  max-height: 310px;
+}
+.web-app .text-slate-400 {
+  color: #5e6a80;
+}
+.web-app .web-result > div:first-child {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.web-app .web-result .grid {
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+}
+@media (max-width: 514px) {
+  .web-options {
+    grid-template-columns: 1fr;
+    gap: 10px;
+    margin: 0 0 12px;
+  }
+  .web-options fieldset {
+    position: relative;
+    padding-left: 66px;
+  }
+  .web-options legend {
+    position: absolute;
+    left: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    padding: 0;
+    font-size: 13px;
+  }
+  .web-options span {
+    font-size: 13px;
+    gap: 2px;
+  }
+  .web-app .file-list > div {
+    padding: 7px;
+    flex-wrap: wrap;
+  }
+  .web-app .file-info {
+    gap: 6px;
+    flex: 1 1 145px;
+  }
+  .web-app .file-type {
+    display: none;
+  }
+  .web-app .file-controls {
+    margin-left: auto;
+  }
+  .web-app .queue-actions {
+    flex-direction: column-reverse;
+    gap: 8px;
+  }
+  .web-app .queue-actions button,
+  .web-app .result-actions button {
+    min-height: 45px;
+    flex: auto;
+    width: 100%;
+    white-space: normal;
+  }
+  .web-app .web-result .grid {
+    padding: 12px 6px;
+    gap: 2px;
+  }
+  .web-app .web-result .grid > div:nth-child(2) {
+    padding: 0;
+  }
+  .web-app .web-result .grid p.tabular-nums {
+    font-size: clamp(15px, 5vw, 20px);
+  }
+  .web-app .result-actions,
+  .web-app .batch-list > div {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .web-app .batch-list button {
+    flex: 1;
+  }
+  .web-standalone main > div:last-child {
+    padding: 12px;
+  }
+  .web-drop strong {
+    font-size: 16px;
+  }
+  .web-drop > span {
+    font-size: 12px;
+  }
+  .web-drop {
+    padding: 15px 4px 19px;
+  }
+  .web-drop img {
+    width: 109px;
+    height: 72px;
+  }
+}
+@media (max-width: 490px), (pointer: coarse) {
+  .web-drop strong span:first-child {
+    display: none;
+  }
+  .web-drop strong span:last-child {
+    display: inline;
+  }
+}
+@media (max-width: 298px) {
+  .web-options fieldset {
+    padding-left: 0;
+  }
+  .web-options legend {
+    position: static;
+    transform: none;
+    padding-bottom: 3px;
+  }
+}

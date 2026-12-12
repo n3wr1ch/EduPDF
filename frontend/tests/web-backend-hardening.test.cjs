@@ -2060,7 +2060,7 @@ test("OfflinePreparationCanRecoverFromTheFileSelectionScreen", async t => {
     const app = webApp(f);
     await flush(10);
     assert.equal(f.states.at(-1), "error");
-    const dropzone = app.elements().find(n => n.type === "div" && n.props.onClick && String(n.props.className).includes("border-dashed"));
+    const dropzone = emptyDropzone(app);
     assert.ok(dropzone, "empty file selection screen");
     void dropzone.props.onClick();
     await flush(10);
@@ -2247,7 +2247,7 @@ test("FileDropRecoversAfterInitialBackendChunkFailure", async t => {
     stubFilePicker(t, input => input.choose([file("picked.pdf", 1)]));
     const f = fixture();
     await expectInitialFailure(f);
-    const dropzone = f.app.elements().find(n => n.type === "div" && n.props.onClick && String(n.props.className).includes("border-dashed"));
+    const dropzone = emptyDropzone(f.app);
     assert.ok(dropzone, "empty file selection screen");
     void dropzone.props.onClick();
     await flush(20);
@@ -2562,7 +2562,9 @@ function activationBoundPicker(t) {
     userClick: fn => { active = true; try { return fn(); } finally { active = false; } },
   };
 }
-const emptyDropzone = app => app.elements().find(n => n.type === "div" && n.props.onClick && String(n.props.className).includes("border-dashed"));
+const emptyDropzone = app => app.elements().find(n =>
+  n.type === "button" && n.props.type === "button" && n.props.onClick && n.props.className === "web-drop"
+);
 
 test("SlowBackendLoadCannotStrandPickerAheadOfDrop", async t => {
   const picker = activationBoundPicker(t);
@@ -3293,7 +3295,25 @@ test("OriginalFileSuccessKeepsDifferentReasonSameNamedExclusion", async () => {
   assert.deepEqual(f.app.names(), ["ok1.pdf", "ok2.pdf", "별첨.pdf"]);
 });
 
-test("OfflineStatusBarPersistsWithQueuedFilesAndToastTracksTransitions", async () => {
+test("WebOptionsChangeTheQueuedTargetAndKeepFileOrder", async () => {
+  const f = pdfJsAssetFixture(() => false, url => pdfJsStub(url));
+  const app = mount({}, {}, { isDesktop: false, inspectBrowserFiles: f.backend.inspectBrowserFiles });
+  const options = name => app.elements().filter(n => n.type === "input" && n.props.name === name);
+  assert.deepEqual(options("limit").map(n => n.props.checked), [true, false]);
+  options("limit")[1].props.onChange();
+  app.webDrop([file("first.pdf", 1), file("second.pdf", 2)]);
+  await flush(20);
+  assert.match(app.text(), /5MB 미만으로 압축하기/);
+  assert.match(app.text(), /내 문서 미리보기/);
+  options("output")[1].props.onChange();
+  assert.match(app.text(), /총합 5MB 미만으로 압축하기/);
+  assert.doesNotMatch(app.text(), /내 문서 미리보기/);
+  options("limit")[0].props.onChange();
+  assert.match(app.text(), /총합 10MB 미만으로 압축하기/);
+  assert.deepEqual(app.names(), ["first.pdf", "second.pdf"]);
+});
+
+test("OfflineStatusBarPersistsAndAnnouncesEachTransitionOnce", async () => {
   let stateListener = null;
   const preloadCalls = [];
   const f = pdfJsAssetFixture(() => false, url => pdfJsStub(url));
@@ -3321,29 +3341,19 @@ test("OfflineStatusBarPersistsWithQueuedFilesAndToastTracksTransitions", async (
   assert.deepEqual(app.names(), ["queued.pdf"]);
   assert.match(app.text(), /오프라인 변환 엔진 준비 중/);
 
-  // Transition to error: both persistent status bar and toast notice appear.
+  // Only one persistent announcement and retry action, even with a queue.
   stateListener("error");
-  assert.match(app.text(), /오프라인 준비에 실패했습니다/);
-  assert.match(app.text(), /오프라인 준비 실패/);
-
-  // Clicking the toast retry button triggers preloadEngine.
-  const prevCalls = preloadCalls.length;
-  app.click("다시 시도");
-  assert.equal(preloadCalls.length, prevCalls + 1);
-
-  // Transition to loading then ready: error disappears and ready toast + bar appear.
-  stateListener("loading");
+  assert.equal(app.text().match(/오프라인 준비에 실패했습니다/g)?.length, 1);
   assert.doesNotMatch(app.text(), /오프라인 준비 실패/);
+  assert.equal(app.text().match(/다시 시도/g)?.length, 1);
+  const prevCalls = preloadCalls.length;
+  app.click("오프라인 준비 다시 시도");
+  assert.equal(preloadCalls.length, prevCalls + 1);
+  stateListener("loading");
+  assert.doesNotMatch(app.text(), /오프라인 준비에 실패했습니다|다시 시도/);
   stateListener("ready");
-  assert.match(app.text(), /오프라인 변환 준비 완료/);
-  assert.match(app.text(), /이제 인터넷을 끊어도 내 PC에서 그대로 변환됩니다/);
-
-  // Dismissing the toast keeps the persistent bottom status bar visible.
-  const closeToast = app.elements().find(n => n.type === "button" && n.props["aria-label"] === "알림 닫기");
-  assert.ok(closeToast, "toast close button not found");
-  closeToast.props.onClick();
-  assert.doesNotMatch(app.text(), /이제 인터넷을 끊어도 내 PC에서 그대로 변환됩니다/);
-  assert.match(app.text(), /오프라인 변환 준비 완료/);
+  assert.equal(app.text().match(/오프라인 변환 준비 완료/g)?.length, 1);
+  assert.deepEqual(app.names(), ["queued.pdf"]);
 });
 
 test("PreviewModalAndStandaloneLayoutContracts", () => {

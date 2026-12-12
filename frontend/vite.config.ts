@@ -173,6 +173,17 @@ function wasmAssets(emitToBundle: boolean): Plugin {
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
         const reqPath = req.url?.split("?")[0] ?? "";
+        // In development the app is served at /, outside the docs server.
+        if (/^\/examples\/(seal|photo|scan)-before\.webp$/.test(reqPath)) {
+          try {
+            const image = await readFile(path.join(__dirname, "../docs", reqPath));
+            res.setHeader("Content-Type", "image/webp");
+            res.end(image);
+          } catch (err) {
+            next(err);
+          }
+          return;
+        }
         if (!reqPath.startsWith("/wasm/")) return next();
         const fileName = reqPath.slice("/wasm/".length);
         const entry = files.find((f) => f.name === fileName);
@@ -210,6 +221,14 @@ export default defineConfig(({ mode }) => {
       ? {
           outDir: path.resolve(__dirname, "../docs/app"),
           emptyOutDir: true,
+          // The landing page and embedded app share one local font request.
+          rollupOptions: {
+            output: {
+              assetFileNames: asset => asset.names.includes("PretendardVariable.woff2")
+                ? "assets/PretendardVariable.woff2"
+                : "assets/[name]-[hash][extname]",
+            },
+          },
         }
       : undefined,
   };
