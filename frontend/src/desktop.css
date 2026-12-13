@@ -548,6 +548,9 @@
   .desktop-app {
     padding: 0 16px;
   }
+  .desktop-links {
+    gap: 12px;
+  }
   .desktop-app .web-options {
     gap: 14px;
   }

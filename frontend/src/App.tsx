@@ -87,6 +87,8 @@ interface InspectionWarning {
 
 /** File types the web file picker offers. */
 const WEB_FILE_ACCEPT = ".pdf,.jpg,.jpeg,.png,.bmp,.gif,.webp,.tif,.tiff";
+const TOKTOK_PDF_URL = "https://pdf.toktoktools.com/";
+const TOKTOK_TOOLS_URL = "https://toktoktools.com/";
 
 function webExcludedName(path: string): string | undefined {
   return /^web:(?:file-)?\d+\//.test(path) ? path.slice(path.indexOf("/") + 1) : undefined;
@@ -1087,6 +1089,10 @@ export default function App() {
   const batchResult = lastOutcome?.kind === "batch" ? lastOutcome.result : null;
   const isPassed = singleResult !== null && singleResult.compressedSize <= resultPreset.safeBytes && !singleResult.needsRasterFallback;
   const isBatchPassed = batchResult !== null && batchResult.totalCompressedSize <= resultPreset.safeBytes;
+  const resultBytes = singleResult?.compressedSize ?? batchResult?.totalCompressedSize ?? 0;
+  const resultWarning = resultBytes >= resultPreset.limitBytes
+    ? `${batchResult ? "총합" : "첨부 용량"} ${resultPreset.limitLabel} 이상`
+    : "첨부 전 용량을 확인하세요";
   const isOverSafeTarget = totalOriginalSize > activePreset.safeBytes;
   const isOverHardLimit = totalOriginalSize >= activePreset.limitBytes;
   const isFileQueueView = !isCompressing && !lastOutcome && files.length > 0;
@@ -1100,6 +1106,22 @@ export default function App() {
   );
   const isStandaloneWeb = !isDesktop && !isEmbed;
   const containerWidthClass = isStandaloneWeb ? "max-w-[860px]" : "max-w-[720px]";
+
+  // Only suggest splitting an individual multi-page PDF at the actual attachment limit.
+  const outputs = singleResult ? [singleResult] : batchResult?.items ?? [];
+  const suggestSplit = outputs.some(file => file.pageCount > 1 && file.compressedSize >= resultPreset.limitBytes);
+  const pdfAction = suggestSplit ? "페이지 나누기"
+    : outputs.some(file => file.pageCount > 1) ? "필요한 쪽만 추출하기"
+    : "이미지로 저장하기";
+  const pdfLink = (
+    <a className="web-pdf-link" href={TOKTOK_PDF_URL} target="_blank" rel="noopener noreferrer">
+      <img src="toktok-pdf.svg" width="30" height="30" alt="" />
+      <span>
+        <strong>톡톡PDF에서 {lastOutcome ? pdfAction : "페이지 편집하기"} <ExternalLink size={14} aria-hidden="true" /></strong>
+        {lastOutcome ? "PDF를 저장한 뒤 새 탭에서 직접 선택하세요." : "새 탭에서 페이지를 나누거나 회전할 수 있어요."}
+      </span>
+    </a>
+  );
 
   useEffect(() => {
     if (!isEmbed || typeof window === "undefined" || window.parent === window) return;
@@ -1364,7 +1386,7 @@ export default function App() {
                   </div>
                   <div>
                     <h2 className="text-lg font-bold text-slate-900">
-                      {isPassed ? `${resultPreset.label} 업로드 준비 완료` : "목표 용량 초과 (파일 분할 필요)"}
+                      {isPassed ? `${resultPreset.label} 업로드 준비 완료` : resultWarning}
                     </h2>
                     <p className="text-xs text-slate-500">
                       총 {singleResult.pageCount}페이지
@@ -1457,6 +1479,7 @@ export default function App() {
               <p className="mt-2 text-center text-[11px] text-slate-400">
                 새 작업을 시작하기 전에 결과를 다운로드하세요.
               </p>
+              {pdfLink}
             </div>
           ) : batchResult ? (
             <div role="region" aria-label="변환 결과" className="web-result py-1.5 flex flex-col">
@@ -1467,9 +1490,7 @@ export default function App() {
                   </div>
                   <div>
                     <h2 className="text-lg font-bold text-slate-900">
-                      {isBatchPassed
-                        ? `${resultPreset.label} 개별 파일 준비 완료`
-                        : "총합 목표 용량 초과 (일부 파일 분할 필요)"}
+                      {isBatchPassed ? `${resultPreset.label} 개별 파일 준비 완료` : resultWarning}
                     </h2>
                     <p className="text-xs text-slate-500 tabular-nums">
                       총 {batchResult.items.length}개 파일 · {batchResult.totalPages}페이지
@@ -1592,6 +1613,7 @@ export default function App() {
               <p className="mt-2 text-center text-[11px] text-slate-400">
                 새 작업을 시작하기 전에 결과를 다운로드하세요.
               </p>
+              {pdfLink}
             </div>
           ) : (
             <div className={isDesktop ? "desktop-form" : isEmbed ? "flex flex-col flex-1 min-h-0" : "flex flex-col min-h-0"}>
@@ -1647,6 +1669,7 @@ export default function App() {
                       <ArrowRight />
                     </button>
                   )}
+                  {isStandaloneWeb && pdfLink}
                 </div>
               ) : (
                 /* STATE 4: File Queue Ready */
@@ -1949,6 +1972,28 @@ export default function App() {
                 <RefreshCw size={14} />{appVersion && `v${appVersion} · `}업데이트 확인
               </button>
             )}
+            {lastOutcome && (
+              <button
+                type="button"
+                onClick={() => void ensureBackend().then(b => b.openExternalUrl(TOKTOK_PDF_URL))}
+                title="브라우저에서 저장한 PDF를 직접 선택하세요."
+                className="inline-flex items-center gap-1 hover:underline"
+              >
+                <img src="toktok-pdf.svg" width="18" height="18" alt="" />
+                톡톡PDF에서 {pdfAction}
+                <ExternalLink size={12} aria-hidden="true" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void ensureBackend().then(b => b.openExternalUrl(TOKTOK_TOOLS_URL))}
+              title="선생님을 위한 무료 업무 도구 모음 (브라우저에서 열기)"
+              className="inline-flex items-center gap-1 hover:underline"
+            >
+              <img src="toktok-tools.svg" width="19" height="19" alt="" />
+              톡톡툴즈
+              <ExternalLink size={12} aria-hidden="true" />
+            </button>
             <button
               type="button"
               onClick={() => void ensureBackend().then((b) => b.openExternalUrl("https://n3wr1ch.github.io/EduPDF/"))}

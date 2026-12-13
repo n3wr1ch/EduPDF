@@ -16,6 +16,7 @@
   cursor: pointer;
 }
 .web-app button:focus-visible,
+.web-pdf-link:focus-visible,
 .web-options input:focus-visible + span {
   outline: 3px solid #4642d4;
   outline-offset: 2px;
@@ -168,6 +169,35 @@
 }
 .web-example svg {
   width: 17px;
+}
+.web-pdf-link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #fff9e9;
+  color: #545346;
+  font-size: 12px;
+  text-align: left;
+}
+.web-pdf-link strong {
+  display: block;
+  color: #19382c;
+  font-size: 14px;
+}
+.web-pdf-link svg {
+  display: inline;
+  vertical-align: -2px;
+}
+.web-pdf-link:hover {
+  background: #fff4cf;
+}
+.web-pdf-link:hover strong {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 .web-app .file-list {
   max-height: 280px;
