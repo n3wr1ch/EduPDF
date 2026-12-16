@@ -85,7 +85,7 @@ function pdfjsAssets(): Plugin {
       return { define };
     },
     async generateBundle() {
-      for (const [url, file] of assets) {
+      for (const [url, file] of Array.from(assets)) {
         this.emitFile({ type: "asset", fileName: url.slice(1), source: await readFile(file) });
       }
       this.emitFile({ type: "asset", fileName: offlineAssetsUrl.slice(1), source: await offlineAssetsJson() });
@@ -149,12 +149,19 @@ function wasmAssets(emitToBundle: boolean): Plugin {
   return {
     name: "edupdf-wasm-assets",
     async config(_config, { command }) {
-      if (!emitToBundle || command !== "build") return;
+      if (!emitToBundle && command === "build") return;
+      // Wails emits an unused lazy web-backend chunk. Do not let it pull
+      // the browser decoder into the Windows executable.
+      const photo = await readFile(path.join(__dirname, "src/lib/web/photo.wasm"));
+      if (!WebAssembly.validate(photo)) throw new Error("Invalid photo.wasm. Run scripts/build-photo-codec.sh.");
+      const define: Record<string, string> = { __EDUPDF_PHOTO_WASM__: JSON.stringify(photo.toString("base64")) };
+      if (command !== "build") return { define };
       for (const name of ["edupdf.wasm.gz", "wasm_exec.js", "jpegli.wasm.gz"]) {
         // generateBundle reports the missing artifact with build instructions.
         if (!existsSync(path.join(wasmDir, name))) return;
       }
-      return { define: { __EDUPDF_ENGINE_ASSET_HASHES__: JSON.stringify(await engineAssetHashes()) } };
+      define.__EDUPDF_ENGINE_ASSET_HASHES__ = JSON.stringify(await engineAssetHashes());
+      return { define };
     },
     async generateBundle() {
       if (!emitToBundle) return;

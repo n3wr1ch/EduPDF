@@ -219,9 +219,9 @@ export class WasmWorkerClient {
             const pool = getSharedJpegliPool(this.baseUrl);
             if (pool?.isAvailable?.() && typeof pool.createDirectPorts === "function") {
               try {
-                const { ports, maxInFlightBytes } = pool.createDirectPorts(loaded.jpegliModule);
+                const { ports, maxInFlightBytes, supportsPhotos } = pool.createDirectPorts(loaded.jpegliModule);
                 if (ports.length > 0) {
-                  worker.postMessage({ type: "attach-jpeg-ports", ports, maxInFlightBytes }, ports);
+                  worker.postMessage({ type: "attach-jpeg-ports", ports, maxInFlightBytes, supportsPhotos }, ports);
                 }
               } catch {
                 // Fall back to main-thread relayed pool if direct ports cannot be attached.

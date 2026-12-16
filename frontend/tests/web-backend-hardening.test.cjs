@@ -3384,3 +3384,52 @@ test("PreviewModalAndStandaloneLayoutContracts", () => {
   assert.match(docsIndex, /edupdf-engine-retry/);
   assert.match(docsIndex, /edupdf-embed-preview-close/);
 });
+
+test("WebPreviewReusesOnlyTheSameOrderedInputsAndRequestedBudget", async () => {
+  const f = await compressionFixture();
+  const a = await f.add(file("same.pdf", 1));
+  const b = await f.add(file("same.pdf", 2));
+  f.client.mergeInputs = async () => ({ pdfBytes: Uint8Array.of(0) });
+  await f.backend.createPreview([a,b], 100);
+  await f.backend.cleanupPreview();
+  const saved = await f.backend.compressAndMerge([a,b], "out.pdf", 100);
+  assert.equal(f.calls(), 1, "should save the actual preview");
+  assert.equal(saved.outputPath, "out.pdf");
+  await f.backend.openOrSaveOutput("out.pdf");
+  assert.deepEqual(f.downloads, [1]);
+  await f.backend.createPreview([a,b], 100);
+  await f.backend.compressAndMerge([b,a], "out.pdf", 100);
+  assert.equal(f.calls(), 3);
+  await f.backend.openOrSaveOutput("out.pdf");
+  assert.deepEqual(f.downloads, [1,2]);
+  await f.backend.createPreview([a], 100);
+  await f.backend.compressAndMerge([a], "out.pdf", 99);
+  assert.equal(f.calls(), 5);
+  await f.backend.createPreview([a], 100);
+  await f.backend.compressAndMerge([b], "out.pdf", 100);
+  assert.equal(f.calls(), 7);
+  await f.backend.createPreview([a], 100);
+  await f.backend.cancelCompression();
+  await f.compress(a);
+  assert.equal(f.calls(), 9);
+  await f.backend.createPreview([a], 100);
+  f.backend.disposeInputs([a]);
+  await assert.rejects(f.compress(a), /입력 파일/);
+});
+
+test("WebPreviewOverBudgetDoesNotBypassRasterOrBecomeFinal", async () => {
+  const f = await compressionFixture();
+  const a = await f.add(file("same.pdf", 1));
+  f.client.mergeInputs = async () => ({ pdfBytes: Uint8Array.of(0) });
+  let calls = 0;
+  f.client.compressInputs = async () => {
+    calls++;
+    return {pdfBytes:new Uint8Array(120),result:{pageCount:1,compressedSize:120,
+      originalSize:200,targetBytes:100,needsRasterFallback:true}};
+  };
+  await f.backend.createPreview([a], 100);
+  await f.backend.cleanupPreview();
+  const result = await f.compress(a);
+  assert.equal(calls, 2);
+  assert.equal(result.needsRasterFallback, true);
+});

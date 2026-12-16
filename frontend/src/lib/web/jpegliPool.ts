@@ -49,6 +49,24 @@ function computePoolConfig(): { maxWorkers: number; maxInFlightBytes: number } {
   return { maxWorkers: Math.min(6, Math.max(1, cores - 1)), maxInFlightBytes: 128 * 1024 * 1024 };
 }
 
+// Inlined with the entry chunk so offline restarts never require a fetch.
+// Compile once and clone the module to each slot, never the decoder heap.
+declare const __EDUPDF_PHOTO_WASM__: string | undefined;
+let photoModule: WebAssembly.Module | undefined;
+function getPhotoModule() {
+  if (!photoModule && typeof __EDUPDF_PHOTO_WASM__ === "string") {
+    try {
+      const raw = atob(__EDUPDF_PHOTO_WASM__);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < bytes.length; i++) bytes[i] = raw.charCodeAt(i);
+      photoModule = new WebAssembly.Module(bytes);
+    } catch {
+      // JPEGli and the Go decoder remain usable on their own.
+    }
+  }
+  return photoModule;
+}
+
 export class JpegliWorkerPool {
   private readonly baseUrl: string;
   private readonly maxWorkers: number;
@@ -103,15 +121,18 @@ export class JpegliWorkerPool {
     });
   }
 
-  createDirectPorts(module: WebAssembly.Module): { ports: MessagePort[]; maxInFlightBytes: number } {
+  createDirectPorts(module: WebAssembly.Module) {
     if (!this.isAvailable() || typeof MessageChannel === "undefined") {
-      return { ports: [], maxInFlightBytes: this.maxInFlightBytes };
+      return { ports: [], maxInFlightBytes: this.maxInFlightBytes, supportsPhotos: false };
     }
     const ports: MessagePort[] = [];
+    const photos = getPhotoModule();
     for (let i = 0; i < this.maxWorkers; i++) {
       let slot: WorkerSlot | null = null;
       try {
-        slot = i < this.slots.length ? this.slots[i] : this.ensureSlot();
+        // Direct ports have their own busy flags in the engine worker. During
+        // setup every slot looks idle here, so never pick the first free one.
+        slot = this.slots[i] ?? this.createSlot();
       } catch {
         break;
       }
@@ -119,7 +140,7 @@ export class JpegliWorkerPool {
       try {
         const ch = new MessageChannel();
         slot.worker.postMessage(
-          { type: "attach-port", port: ch.port1, baseUrl: this.baseUrl, module },
+          { type: "attach-port", port: ch.port1, baseUrl: this.baseUrl, module, photos },
           [ch.port1],
         );
         ports.push(ch.port2);
@@ -127,12 +148,10 @@ export class JpegliWorkerPool {
         break;
       }
     }
-    return { ports, maxInFlightBytes: this.maxInFlightBytes };
+    return { ports, maxInFlightBytes: this.maxInFlightBytes, supportsPhotos: !!photos };
   }
 
-  private ensureSlot(): WorkerSlot | null {
-    const free = this.slots.find((s) => !s.busy);
-    if (free) return free;
+  private createSlot(): WorkerSlot | null {
     if (this.slots.length >= this.maxWorkers) return null;
 
     const worker = new JpegliWorker();
@@ -193,7 +212,7 @@ export class JpegliWorkerPool {
 
       let slot: WorkerSlot | null;
       try {
-        slot = this.ensureSlot();
+        slot = this.slots.find(s => !s.busy) ?? this.createSlot();
       } catch (err) {
         // The worker could not be created. Reject this job and drop it from the
         // queue now, so its RGBA is released and never sent with a later job.

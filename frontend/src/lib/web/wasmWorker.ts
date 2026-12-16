@@ -1,3 +1,4 @@
+import type { PhotoSource } from "./photoDecoder";
 import { fetchExecText, fetchWasmBytes, type EngineAssets } from "./engineAssets";
 import { CHROMA_420, CHROMA_444, JpegliRunner } from "./jpegliWasm";
 import { readOPFSBytesInWorker, removeOPFSFile, writeOPFSBytesInWorker } from "./opfsStorage";
@@ -70,19 +71,23 @@ interface AttachJpegPortsMsg {
   type: "attach-jpeg-ports";
   ports: MessagePort[];
   maxInFlightBytes?: number;
+  supportsPhotos?: boolean;
 }
 
 type IncomingMessage = WorkerRequest | JpegEncodeResponse | AttachJpegPortsMsg;
 
 interface DirectPortSlot {
   port: MessagePort;
-  busy: boolean;
-  currentReqId: number | null;
+  ready: boolean;
+  active?: DirectJpegJob;
+  timer?: ReturnType<typeof setTimeout>;
+  lastPhoto?: string;
 }
 
 interface DirectJpegJob {
   id: number;
-  rgba: Uint8Array;
+  bytes: Uint8Array;
+  photo?: PhotoSource;
   width: number;
   height: number;
   quality: number;
@@ -96,10 +101,13 @@ const workerGlobal = self as unknown as typeof globalThis & {
   Go?: new () => GoRuntime;
   __edupdfWasm?: EdupdfWasmAPI;
   __edupdfWasmReady?: () => void;
+  __edupdfTranscodePhoto?: (jpeg: Uint8Array, srcWidth: number, srcHeight: number, width: number,
+    height: number, quality: number, hash: string, requirePhoto: boolean) => Promise<Uint8Array>;
   __edupdfEncodeJPEGAsync?: (rgba: Uint8Array, width: number, height: number, quality: number) => Promise<Uint8Array>;
   __edupdfEncodeJPEG444Async?: (rgba: Uint8Array, width: number, height: number, quality: number) => Promise<Uint8Array>;
 };
 
+let photoHook: typeof workerGlobal.__edupdfTranscodePhoto;
 let initPromise: Promise<EdupdfWasmAPI> | null = null;
 let cachedBaseUrl = "";
 let initAssets: Partial<EngineAssets> = {};
@@ -122,105 +130,98 @@ const pendingJpegReqs = new Map<
 
 let directSlots: DirectPortSlot[] = [];
 const directQueue: DirectJpegJob[] = [];
-const directInFlight = new Map<number, { job: DirectJpegJob; slot: DirectPortSlot }>();
 let directInFlightBytes = 0;
 let directMaxInFlightBytes = 128 * 1024 * 1024;
+
+function releaseSlot(slot: DirectPortSlot) {
+  const job = slot.active;
+  clearTimeout(slot.timer);
+  slot.active = undefined;
+  if (job) directInFlightBytes -= job.byteCost;
+  return job;
+}
+
+// Losing a worker does not necessarily generate a MessagePort error. Stop
+// using the port on timeout, release its budget and let Go retry that image.
+function retireSlot(slot: DirectPortSlot) {
+  const index = directSlots.indexOf(slot);
+  if (index < 0) return;
+  directSlots.splice(index, 1);
+  slot.port.close();
+  const failure = new Error("사진 워커가 응답하지 않습니다.");
+  releaseSlot(slot)?.reject(failure);
+  if (!directSlots.length) {
+    workerGlobal.__edupdfTranscodePhoto = undefined;
+    for (const job of directQueue.splice(0)) job.reject(failure);
+  }
+}
 
 function pumpDirectPorts(): void {
   while (directQueue.length > 0) {
     const next = directQueue[0];
-    const budgetAllows =
-      directInFlight.size === 0 || directInFlightBytes + next.byteCost <= directMaxInFlightBytes;
-    if (!budgetAllows) return;
-    const slot = directSlots.find((s) => !s.busy);
+    if (directInFlightBytes && directInFlightBytes + next.byteCost > directMaxInFlightBytes) return;
+    const hash = next.photo?.hash;
+    const cached = hash && directSlots.find(s => s.ready && !s.active && s.lastPhoto === hash);
+    const slot = cached || directSlots.find(s => s.ready && !s.active);
     if (!slot) return;
 
     directQueue.shift();
-    slot.busy = true;
-    slot.currentReqId = next.id;
+    slot.active = next;
+    if (hash) slot.lastPhoto = hash;
     directInFlightBytes += next.byteCost;
-    directInFlight.set(next.id, { job: next, slot });
-
     try {
-      let transferBuf: ArrayBuffer;
-      if (
-        next.rgba.byteOffset === 0 &&
-        next.rgba.byteLength === next.rgba.buffer.byteLength &&
-        next.rgba.buffer instanceof ArrayBuffer
-      ) {
-        transferBuf = next.rgba.buffer;
-      } else {
-        transferBuf = next.rgba.slice().buffer;
-      }
-      slot.port.postMessage(
-        {
-          type: "encode",
-          id: next.id,
-          rgba: transferBuf,
-          width: next.width,
-          height: next.height,
-          quality: next.quality,
-          chroma: next.chroma,
-        },
-        [transferBuf],
-      );
-    } catch (err) {
-      slot.busy = false;
-      slot.currentReqId = null;
-      directInFlight.delete(next.id);
-      directInFlightBytes = Math.max(0, directInFlightBytes - next.byteCost);
-      next.reject(err instanceof Error ? err : new Error(String(err)));
+      const bytes = next.bytes;
+      const buffer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength &&
+        bytes.buffer instanceof ArrayBuffer ? bytes.buffer : bytes.slice().buffer;
+      slot.timer = setTimeout(() => {
+        if (slot.active !== next) return;
+        retireSlot(slot);
+        pumpDirectPorts();
+      }, next.photo ? 10_000 : 60_000);
+      slot.port.postMessage({
+        type: "encode", id: next.id, rgba: buffer, photo: next.photo,
+        width: next.width, height: next.height, quality: next.quality, chroma: next.chroma,
+      }, [buffer]);
+    } catch {
+      retireSlot(slot);
     }
   }
 }
 
 function attachDirectPorts(ports: MessagePort[], maxBytes?: number): void {
-  for (const s of directSlots) {
-    try {
-      s.port.close();
-    } catch {
-      // Ignore close error.
-    }
-  }
-  if (typeof maxBytes === "number" && maxBytes > 0) {
-    directMaxInFlightBytes = maxBytes;
-  }
+  for (const old of [...directSlots]) retireSlot(old);
+  if (typeof maxBytes === "number" && maxBytes > 0) directMaxInFlightBytes = maxBytes;
   directSlots = ports.map((port) => {
-    const slot: DirectPortSlot = { port, busy: false, currentReqId: null };
+    const slot: DirectPortSlot = { port, ready: false };
     port.onmessage = (event: MessageEvent<{ type: string; id: number; ok: boolean; jpeg?: ArrayBuffer; error?: string }>) => {
       const msg = event.data;
-      if (!msg || msg.type !== "result") return;
-      slot.busy = false;
-      slot.currentReqId = null;
-      const entry = directInFlight.get(msg.id);
-      if (entry) {
-        directInFlight.delete(msg.id);
-        directInFlightBytes = Math.max(0, directInFlightBytes - entry.job.byteCost);
-        if (msg.ok && msg.jpeg) {
-          entry.job.resolve(new Uint8Array(msg.jpeg));
-        } else {
-          entry.job.reject(new Error(msg.error || "jpegli 인코딩 실패"));
-        }
+      if (msg?.type === "ready" && !slot.ready) {
+        clearTimeout(slot.timer);
+        slot.ready = true;
+        pumpDirectPorts();
+        return;
+      }
+      if (!msg || msg.type !== "result" || slot.active?.id !== msg.id) return;
+      const job = releaseSlot(slot);
+      if (!job) return;
+      if (msg.ok && msg.jpeg) {
+        job.resolve(new Uint8Array(msg.jpeg));
+      } else {
+        job.reject(new Error(msg.error || "jpegli 인코딩 실패"));
       }
       pumpDirectPorts();
     };
-    port.onmessageerror = () => {
-      slot.busy = false;
-      const activeId = slot.currentReqId;
-      slot.currentReqId = null;
-      if (activeId !== null) {
-        const entry = directInFlight.get(activeId);
-        if (entry) {
-          directInFlight.delete(activeId);
-          directInFlightBytes = Math.max(0, directInFlightBytes - entry.job.byteCost);
-          entry.job.reject(new Error("jpegli 포트 메시지 오류"));
-        }
-      }
+    const disconnect = () => {
+      retireSlot(slot);
       pumpDirectPorts();
     };
+    port.onmessageerror = disconnect;
+    port.addEventListener("close", disconnect);
+    // A failed worker can disappear before it ever installs its handler.
+    // Healthy workers keep draining the queue while this port starts.
+    slot.timer = setTimeout(disconnect, 5_000);
     return slot;
   });
-  pumpDirectPorts();
 }
 
 function postToMain(message: unknown, transfer?: Transferable[]): void {
@@ -232,23 +233,27 @@ function setupExternalJPEGHook(baseUrl: string, jpegliModule?: WebAssembly.Modul
     localJpegli = new JpegliRunner(baseUrl, jpegliModule);
   }
   const enqueueJpegEncode = (
-    rgba: Uint8Array,
+    bytes: Uint8Array,
     width: number,
     height: number,
     quality: number,
     chroma: number,
+    photo?: PhotoSource,
   ): Promise<Uint8Array> => {
     if (directSlots.length > 0) {
       return new Promise<Uint8Array>((resolve, reject) => {
         const id = jpegReqSeq++;
         directQueue.push({
           id,
-          rgba,
+          bytes,
           width,
           height,
           quality,
           chroma,
-          byteCost: Math.max(1, width * height * 4),
+          photo,
+          byteCost: photo
+            ? 4 * (photo.width * photo.height + width * height) + bytes.byteLength
+            : Math.max(1, width * height * 4),
           resolve,
           reject,
         });
@@ -256,12 +261,13 @@ function setupExternalJPEGHook(baseUrl: string, jpegliModule?: WebAssembly.Modul
       });
     }
 
+    if (photo) return Promise.reject(new Error("사진 워커 미연결"));
     return new Promise<Uint8Array>((resolve, reject) => {
       const reqId = jpegReqSeq++;
       // Keep a fallback copy for local worker encoding only if the main-thread pool fails;
       // copy into an owned buffer for zero-copy transfer without mutating Go WASM memory.
-      const transferBuf = new Uint8Array(rgba.byteLength);
-      transferBuf.set(rgba);
+      const transferBuf = new Uint8Array(bytes.byteLength);
+      transferBuf.set(bytes);
       pendingJpegReqs.set(reqId, {
         rgba: transferBuf.slice(),
         width,
@@ -291,6 +297,12 @@ function setupExternalJPEGHook(baseUrl: string, jpegliModule?: WebAssembly.Modul
         throw err;
       }
     });
+  };
+  photoHook = (jpeg, srcWidth, srcHeight, width, height, quality, hash, requirePhoto) => {
+    if (directMaxInFlightBytes < 128 * 1024 * 1024 && srcWidth * srcHeight > 4_000_000) {
+      return Promise.reject(new Error("사진 워커 메모리 한도 초과"));
+    }
+    return enqueueJpegEncode(jpeg, width, height, quality, CHROMA_420, { width: srcWidth, height: srcHeight, hash, requirePhoto });
   };
   workerGlobal.__edupdfEncodeJPEGAsync = (rgba, width, height, quality) =>
     enqueueJpegEncode(rgba, width, height, quality, CHROMA_420);
@@ -350,16 +362,7 @@ async function ensureWasmReady(baseUrl: string, assets: Partial<EngineAssets>): 
           pendingJpegReqs.delete(jId);
           pending.reject(exitErr);
         }
-        for (const [dId, entry] of directInFlight.entries()) {
-          directInFlight.delete(dId);
-          entry.slot.busy = false;
-          entry.slot.currentReqId = null;
-          entry.job.reject(exitErr);
-        }
-        directInFlightBytes = 0;
-        while (directQueue.length > 0) {
-          directQueue.shift()?.reject(exitErr);
-        }
+        for (const slot of [...directSlots]) retireSlot(slot);
         for (const reqId of Array.from(activeReqIds)) {
           activeReqIds.delete(reqId);
           postToMain({
@@ -436,6 +439,7 @@ self.addEventListener("message", async (event: MessageEvent<IncomingMessage>) =>
 
   if (msg.type === "attach-jpeg-ports") {
     attachDirectPorts(msg.ports, msg.maxInFlightBytes);
+    workerGlobal.__edupdfTranscodePhoto = msg.supportsPhotos && directSlots.length ? photoHook : undefined;
     return;
   }
 
@@ -558,5 +562,17 @@ self.addEventListener("message", async (event: MessageEvent<IncomingMessage>) =>
       ok: false,
       error: err instanceof Error ? err.message : String(err),
     });
+  } finally {
+    if (req.type === "compress") {
+      for (const slot of [...directSlots]) {
+        if (!slot.lastPhoto) continue;
+        slot.lastPhoto = undefined;
+        try {
+          slot.port.postMessage({ type: "clear" });
+        } catch {
+          retireSlot(slot);
+        }
+      }
+    }
   }
 });

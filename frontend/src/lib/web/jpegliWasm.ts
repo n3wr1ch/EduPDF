@@ -63,6 +63,7 @@ export function assertJpegliExports(mod: WebAssembly.Module): void {
   }
 }
 
+const JCS_GRAYSCALE = 1;
 const JCS_RGB = 2; // Configured inside jpegli.wasm as JCS_EXT_RGBA (4 bytes/px).
 export const CHROMA_444 = 0;
 export const CHROMA_420 = 2;
@@ -244,6 +245,7 @@ export function encodeRGBAWithExports(
   height: number,
   quality: number,
   chroma: number = CHROMA_420,
+  neutral = false,
 ): Uint8Array {
   if (width <= 0 || height <= 0) {
     throw new Error("유효하지 않은 이미지 크기입니다.");
@@ -258,11 +260,22 @@ export function encodeRGBAWithExports(
   let outPtr = 0;
 
   try {
-    inPtr = wasmExports.malloc(expectedLen) >>> 0;
+    // JPEGli's raw gray path reads blocks of eight rows, including the
+    // bottom edge. Provide complete rows and extend the last image row.
+    const gray = neutral && width % 8 === 0;
+    const byteLength = gray ? width * Math.ceil(height / 8) * 8 : expectedLen;
+    inPtr = wasmExports.malloc(byteLength) >>> 0;
     if (inPtr === 0) {
       throw new Error("jpegli 입력 메모리 할당 실패");
     }
-    new Uint8Array(wasmExports.memory.buffer, inPtr, expectedLen).set(rgba.subarray(0, expectedLen));
+    const dest = new Uint8Array(wasmExports.memory.buffer, inPtr, byteLength);
+    if (gray) {
+      const count = width * height;
+      for (let i = 0; i < count; i++) dest[i] = rgba[4 * i];
+      for (let i = count; i < byteLength; i += width) dest.copyWithin(i, count - width, count);
+    } else {
+      dest.set(rgba.subarray(0, expectedLen));
+    }
 
     sizePtr = wasmExports.malloc(8) >>> 0;
     if (sizePtr === 0) {
@@ -277,7 +290,7 @@ export function encodeRGBAWithExports(
         inPtr,
         width,
         height,
-        JCS_RGB,
+        gray ? JCS_GRAYSCALE : JCS_RGB,
         chroma,
         sizePtr,
         q,
@@ -322,15 +335,17 @@ export class JpegliRunner {
     height: number,
     quality: number,
     chroma: number = CHROMA_420,
+    photo?: { neutral: boolean },
   ): Promise<Uint8Array> {
     if (!this.mod) {
       this.mod = await loadJpegliModule(this.baseUrl);
     }
-    if (!this.instance || this.instance.memory.buffer.byteLength > MAX_INSTANCE_MEMORY_BYTES) {
+    const reuseLimit = photo && width * height > 4_000_000 ? 128 * 1024 * 1024 : MAX_INSTANCE_MEMORY_BYTES;
+    if (!this.instance || this.instance.memory.buffer.byteLength > reuseLimit) {
       this.instance = await instantiateJpegli(this.mod);
     }
     try {
-      return encodeRGBAWithExports(this.instance, rgba, width, height, quality, chroma);
+      return encodeRGBAWithExports(this.instance, rgba, width, height, quality, chroma, photo?.neutral);
     } catch (err) {
       // Reset instance after any trap (e.g., proc_exit or OOM).
       this.instance = null;

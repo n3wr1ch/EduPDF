@@ -3,6 +3,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ func main() {
 	debug.SetGCPercent(25)
 
 	registerExternalJPEGEncoder()
+	registerImageDigest()
 
 	apiObj := js.Global().Get("Object").New()
 	apiObj.Set("inspectFile", makePromiseFunc(handleInspectFile))
@@ -35,7 +37,45 @@ func main() {
 	select {}
 }
 
+func registerImageDigest() {
+	crypto := js.Global().Get("crypto")
+	if !crypto.Truthy() {
+		return
+	}
+	subtle := crypto.Get("subtle")
+	if !subtle.Truthy() || subtle.Get("digest").Type() != js.TypeFunction {
+		return
+	}
+	pdfcomp.SetImageDigest(func(data []byte) (sum [sha256.Size]byte) {
+		// Some hosts expose crypto but reject the call synchronously.
+		defer func() {
+			if recover() != nil {
+				sum = sha256.Sum256(data)
+			}
+		}()
+		buf, err := awaitPromise(subtle.Call("digest", "SHA-256", bytesToJSUint8Array(data)))
+		if err != nil || buf.Get("byteLength").Int() != sha256.Size {
+			return sha256.Sum256(data)
+		}
+		js.CopyBytesToGo(sum[:], js.Global().Get("Uint8Array").New(buf))
+		return sum
+	})
+}
+
 func registerExternalJPEGEncoder() {
+	pdfcomp.SetPhotoTranscoder(func(data []byte, w, h, dstW, dstH, quality int, digest string, requirePhoto bool) ([]byte, error) {
+		// Ports attach after Go reports ready. Look up the optional hook at use time.
+		fn := js.Global().Get("__edupdfTranscodePhoto")
+		if fn.Type() != js.TypeFunction {
+			return nil, errors.New("photo workers unavailable")
+		}
+		val, err := awaitPromise(fn.Invoke(bytesToJSUint8Array(data), w, h, dstW, dstH, quality, digest, requirePhoto))
+		if err != nil {
+			return nil, err
+		}
+		return jsUint8ArrayToBytes(val)
+	})
+
 	asyncFn := js.Global().Get("__edupdfEncodeJPEGAsync")
 	if asyncFn.Type() == js.TypeFunction {
 		pdfcomp.SetExternalJPEGEncoder(func(rgba []byte, width, height, quality int) ([]byte, error) {

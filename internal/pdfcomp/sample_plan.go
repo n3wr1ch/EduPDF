@@ -29,7 +29,7 @@ type samplePlan struct {
 	uniqueTotalOrig int64
 }
 
-// buildStratifiedSample selects 8..16 unique representative jobs stratified across
+// buildStratifiedSample selects unique representative jobs stratified across
 // the origRawLen distribution so heavy photo pages and light scan/text pages are
 // both proportionally represented. Exact raw-byte duplicates are folded into one
 // unique representative so repeated headers/logos do not skew predictions.
@@ -63,8 +63,12 @@ func buildStratifiedSample(jobs []imageJob) (samplePlan, bool) {
 		} else {
 			raw = jobs[i].sdForDecode.Raw
 		}
+		digest := jobs[i].rawHash
+		if runtime.GOOS != "js" || !jobs[i].hasRawHash {
+			digest = sha256.Sum256(raw)
+		}
 		key := rawKey{
-			hash:                  sha256.Sum256(raw),
+			hash:                  digest,
 			w:                     jobs[i].w,
 			h:                     jobs[i].h,
 			colorComp:             jobs[i].colorComp,
@@ -103,7 +107,13 @@ func buildStratifiedSample(jobs []imageJob) (samplePlan, bool) {
 		return 0
 	})
 
-	k := max(samplePlanMinN, min(samplePlanMaxN, len(uniqueIdx)/6))
+	minSamples := samplePlanMinN
+	if runtime.GOOS == "js" && len(uniqueIdx) <= 36 && webUniformPhotos(jobs) {
+		// One probe image per desktop decoder. Keep all size strata for
+		// heterogeneous, large, or scan-heavy PDFs.
+		minSamples = 6
+	}
+	k := max(minSamples, min(samplePlanMaxN, len(uniqueIdx)/6))
 	if k > len(uniqueIdx) {
 		k = len(uniqueIdx)
 	}
@@ -145,7 +155,7 @@ func buildStratifiedSample(jobs []imageJob) (samplePlan, bool) {
 		strata:          strata,
 		sampleJobs:      sampleJobs,
 		uniqueTotalOrig: uniqueTotalOrig,
-	}, len(strata) >= samplePlanMinN
+	}, len(strata) >= minSamples
 }
 
 func (sp *samplePlan) predictImageBytes(jobs []imageJob, sampleResults []encodedImageResult) int64 {
@@ -369,7 +379,7 @@ func encodePassWithPrecomputed(
 	return results, effectiveImageBytes(jobs, results)
 }
 
-// optimizePDFPassesSampled uses stratified sampling (8..16 unique images) to
+// optimizePDFPassesSampled uses stratified sampling (6..16 unique images) to
 // predict the winning (DPI, Quality) — including sample-guided quality refinement
 // even for large documents whose decoded bitmaps exceed cacheLimit — and then
 // encodes all remaining images in 1 pass (with calibrated adjacent correction if
@@ -418,6 +428,7 @@ func optimizePDFPassesSampledWithCompact(
 	predImg := make([]int64, len(passes))
 	predTotal := make([]int64, len(passes))
 	fitIdx := -1
+	var predictedQuality int
 	for p, spec := range passes {
 		perPassSamples[p] = runSampleSubsetParallel(jobs, plan.sampleJobs, spec, keepSampleDecoded, keptBytes)
 		predImg[p] = plan.predictImageBytes(jobs, perPassSamples[p])
@@ -425,6 +436,17 @@ func optimizePDFPassesSampledWithCompact(
 		if predTotal[p] <= safeGoal {
 			fitIdx = p
 			break
+		}
+		if runtime.GOOS == "js" && !compactMode && p == 1 && spec.DPI == 200 &&
+			predTotal[p]-safeGoal <= safeGoal/2 && webFullSizePhotos(jobs) {
+			// The first two rungs differ only in quality. Try the predicted
+			// full-size JPEG before spending a pass on downsampling.
+			q, samples, size := webProbeQuality(jobs, &plan, passes[0], spec, predImg[0], predImg[1], safeGoal-*nonImageOverhead)
+			if q > 0 {
+				fitIdx, predictedQuality = p, q
+				perPassSamples[p], predImg[p] = samples, size
+				break
+			}
 		}
 	}
 	if fitIdx < 0 {
@@ -440,11 +462,14 @@ func optimizePDFPassesSampledWithCompact(
 	}
 
 	chosenSpec := passes[fitIdx]
+	if predictedQuality != 0 {
+		chosenSpec.Quality = predictedQuality
+	}
 	chosenPredImg := predImg[fitIdx]
 	chosenSampleRes := perPassSamples[fitIdx]
 
 	// Sample-guided quality refinement: recover unused budget even on huge documents!
-	if !compactMode && fitIdx > 0 && *nonImageOverhead+chosenPredImg < targetBytes*92/100 {
+	if !compactMode && predictedQuality == 0 && fitIdx > 0 && *nonImageOverhead+chosenPredImg < targetBytes*92/100 {
 		reportProgress(onProgress, 30, "표본 기반 세부 화질 최적화 중...")
 		refineSample := func(dpi, lo, hi int, seedQ int, seedTotal int64) (passSpec, int64, []encodedImageResult, bool) {
 			var bestSpec passSpec

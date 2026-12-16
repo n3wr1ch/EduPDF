@@ -441,6 +441,7 @@ type imageJob struct {
 	rawBytes              []byte
 	rawHash               [sha256.Size]byte
 	hasRawHash            bool
+	webPhoto              bool // validated once, before concurrent passes
 	isGray                bool
 	colorComp             int
 	decodeInverted        bool
@@ -897,8 +898,16 @@ func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64, bool) {
 			}
 		}
 
-		job.rawHash = sha256.Sum256(sd.Raw)
+		if runtime.GOOS == "js" && len(sd.Raw) >= 128<<10 {
+			job.rawHash = webImageDigest(sd.Raw)
+		} else {
+			job.rawHash = sha256.Sum256(sd.Raw)
+		}
 		job.hasRawHash = true
+		if runtime.GOOS == "js" && sd.Dict["ColorSpace"] == types.Name("DeviceRGB") &&
+			sd.Dict["BitsPerComponent"] == types.Integer(8) {
+			job.webPhoto = canTranscodePhoto(&job)
+		}
 
 		// A potential match warrants measuring Q85. Only OptimizeContext
 		// determines which image objects actually disappear from the output.
@@ -1093,6 +1102,11 @@ func encodeOneJob(job *imageJob, spec passSpec, useDecodedCache bool) encodedIma
 	}
 	if job.decodeFailed {
 		return encodedImageResult{}
+	}
+	if runtime.GOOS == "js" {
+		if result, handled := tryWebPhoto(job, spec); handled {
+			return result
+		}
 	}
 	var img image.Image
 	var isGray bool
@@ -1321,6 +1335,7 @@ type passDedupKey struct {
 	dctColorTransformZero bool
 	ccittParms            ccittDecodeParms
 	targetLongEdge        int
+	webPhoto              bool
 	hasSMask              bool
 	canResizeSMask        bool
 	smaskHash             [sha256.Size]byte
@@ -1345,6 +1360,7 @@ func encodePassParallelWithEncoderAndProgress(jobs []imageJob, spec passSpec, us
 			continue
 		}
 		key := passDedupKey{
+			webPhoto:              j.webPhoto,
 			rawHash:               j.rawHash,
 			w:                     j.w,
 			h:                     j.h,

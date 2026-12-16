@@ -81,6 +81,9 @@ export function createWebBackend(): EduPDFBackend {
   const storedOutputs = new Map<string, StoredOutput>();
   const candidateSrcs = new Map<string, StoredCandidate>();
   const activePreviewUrls: string[] = [];
+  // At most one verified in-memory result for the next save. Input IDs are
+  // unique per inspection, including files with identical names and sizes.
+  let previewOutput: { ids: string[]; target: number; out: WasmPdfOutput } | undefined;
   const activeRasterUrls: string[] = [];
   const progressListeners = new Set<(ev: ProgressEvent) => void>();
   let seq = 1;
@@ -435,6 +438,12 @@ export function createWebBackend(): EduPDFBackend {
     async compressAndMerge(inputPaths, savePath, targetBytes) {
       const epoch = cancelEpoch;
       clearCandidate(savePath);
+      const preview = previewOutput;
+      previewOutput = undefined;
+      if (preview && preview.target === targetBytes && preview.ids.length === inputPaths.length &&
+          preview.ids.every((id, i) => id === inputPaths[i] && storedInputs.has(id))) {
+        return recordOutput(savePath, preview.out);
+      }
       emitProgress(5, "로컬 PDF 엔진 준비 중...");
       await client.preload();
       checkEpoch(epoch);
@@ -622,6 +631,8 @@ export function createWebBackend(): EduPDFBackend {
       retryPendingOpfsDeletes();
     },
     async createPreview(inputPaths, targetBytes) {
+      const epoch = cancelEpoch;
+      previewOutput = undefined;
       cleanupUrls(activePreviewUrls);
       emitProgress(5, "미리보기 생성 중...");
       await client.preload();
@@ -636,10 +647,17 @@ export function createWebBackend(): EduPDFBackend {
       });
       const compBlob = await outputToBlob({ name: "comp.pdf", opfsKey: compOut.opfsKey, bytes: compOut.pdfBytes });
       safeDeleteOpfsKey(compOut.opfsKey);
+      checkEpoch(epoch);
       const origUrl = URL.createObjectURL(origBlob);
       const compUrl = URL.createObjectURL(compBlob);
       activePreviewUrls.push(origUrl, compUrl);
       const res = compOut.result as pdfcomp.CompressResult;
+      if (!res.needsRasterFallback && res.pageCount > 0 && res.compressedSize > 0 &&
+          res.compressedSize <= res.targetBytes && res.compressedSize <= 10_000_000 &&
+          compOut.pdfBytes?.byteLength === res.compressedSize && !compOut.opfsKey &&
+          inputPaths.every(id => storedInputs.has(id))) {
+        previewOutput = { ids: [...inputPaths], target: targetBytes, out: compOut };
+      }
       recycleIfNeeded();
       return {
         origUrl,
@@ -715,6 +733,7 @@ export function createWebBackend(): EduPDFBackend {
       );
     },
     disposeInputs(paths) {
+      if (previewOutput && paths.some(id => previewOutput?.ids.includes(id))) previewOutput = undefined;
       for (const p of paths) {
         const entry = storedInputs.get(p);
         storedInputs.delete(p);
@@ -756,6 +775,7 @@ export function createWebBackend(): EduPDFBackend {
     },
     async cancelCompression() {
       cancelEpoch++;
+      previewOutput = undefined;
       client.cancelActive("변환이 취소되었습니다.");
       disposeSharedJpegliPool();
       for (const key of inFlightOutOpfsKeys) safeDeleteOpfsKey(key);
