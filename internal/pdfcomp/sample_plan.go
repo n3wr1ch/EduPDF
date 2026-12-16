@@ -43,6 +43,9 @@ func buildStratifiedSample(jobs []imageJob) (samplePlan, bool) {
 		hasSMask              bool
 		decodeInverted        bool
 		dctColorTransformZero bool
+		stripGroupMaxLongEdge int
+		stripForceColor       bool
+		stripQualityOffset    int
 	}
 	seen := make(map[rawKey]bool, len(jobs))
 	uniqueIdx := make([]int, 0, len(jobs))
@@ -77,6 +80,11 @@ func buildStratifiedSample(jobs []imageJob) (samplePlan, bool) {
 			hasSMask:              jobs[i].hasSMask,
 			decodeInverted:        jobs[i].decodeInverted,
 			dctColorTransformZero: jobs[i].dctColorTransformZero,
+		}
+		if runtime.GOOS == "js" && jobs[i].isStrip {
+			key.stripGroupMaxLongEdge = jobs[i].stripGroupMaxLongEdge
+			key.stripForceColor = jobs[i].stripForceColor
+			key.stripQualityOffset = jobs[i].qualityOffset
 		}
 		if seen[key] {
 			continue
@@ -118,8 +126,14 @@ func buildStratifiedSample(jobs []imageJob) (samplePlan, bool) {
 		k = len(uniqueIdx)
 	}
 
-	strata := make([]sampleStratum, 0, k)
-	sampleJobs := make([]int, 0, k)
+	plan := samplePlan{uniqueTotalOrig: uniqueTotalOrig}
+	if runtime.GOOS != "js" || !webStripSample(jobs, uniqueIdx, &plan) {
+		plan.addStrata(jobs, uniqueIdx, k)
+	}
+	return plan, len(plan.strata) >= minSamples
+}
+
+func (plan *samplePlan) addStrata(jobs []imageJob, uniqueIdx []int, k int) {
 	n := len(uniqueIdx)
 	for s := range k {
 		lo := s * n / k
@@ -143,19 +157,14 @@ func buildStratifiedSample(jobs []imageJob) (samplePlan, bool) {
 				break
 			}
 		}
-		strata = append(strata, sampleStratum{
+		plan.strata = append(plan.strata, sampleStratum{
 			repIdx:      rep,
 			origSum:     origSum,
 			repOrigLen:  int64(jobs[rep].origRawLen),
 			memberCount: hi - lo,
 		})
-		sampleJobs = append(sampleJobs, rep)
+		plan.sampleJobs = append(plan.sampleJobs, rep)
 	}
-	return samplePlan{
-		strata:          strata,
-		sampleJobs:      sampleJobs,
-		uniqueTotalOrig: uniqueTotalOrig,
-	}, len(strata) >= minSamples
 }
 
 func (sp *samplePlan) predictImageBytes(jobs []imageJob, sampleResults []encodedImageResult) int64 {
@@ -379,7 +388,7 @@ func encodePassWithPrecomputed(
 	return results, effectiveImageBytes(jobs, results)
 }
 
-// optimizePDFPassesSampled uses stratified sampling (6..16 unique images) to
+// optimizePDFPassesSampled uses stratified sampling to
 // predict the winning (DPI, Quality) — including sample-guided quality refinement
 // even for large documents whose decoded bitmaps exceed cacheLimit — and then
 // encodes all remaining images in 1 pass (with calibrated adjacent correction if

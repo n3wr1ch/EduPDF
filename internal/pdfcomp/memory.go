@@ -118,6 +118,9 @@ func CompressBytesWithTarget(inputs []MemoryInput, targetBytes int64, onProgress
 			return nil, nil, fmt.Errorf("파일 병합 실패: %w", err)
 		}
 		srcBytes = merged
+		if runtime.GOOS == "js" {
+			reportProgress(onProgress, 12, "병합 완료 · PDF 이미지 확인 중...")
+		}
 	}
 
 	srcSize := int64(len(srcBytes))

@@ -1,4 +1,4 @@
-// Separable, anti-aliased Catmull-Rom. The Rust caller supplies normalized
+// Separable, anti-aliased Catmull-Rom or bilinear. The Rust caller supplies normalized
 // plans and a ring buffer. Each SIMD lane accumulates one RGBA channel.
 using Byte = unsigned char;
 using Pixel = Byte __attribute__((ext_vector_type(4), aligned(1)));

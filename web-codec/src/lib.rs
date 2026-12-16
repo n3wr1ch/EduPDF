@@ -14,6 +14,7 @@ struct Photo {
     pixels: Vec<u8>,
     scaled: Vec<u8>,
     neutral: bool,
+    strip: bool,
     width: usize,
     height: usize,
 }
@@ -40,10 +41,19 @@ pub extern "C" fn input(len: usize) -> *mut u8 {
 const FALLBACK: i32 = -100;
 
 #[unsafe(no_mangle)]
-pub extern "C" fn decode(w: usize, h: usize, require_photo: bool) -> i32 {
+pub extern "C" fn decode(w: usize, h: usize, require_photo: bool, strip: bool) -> i32 {
     PHOTO.with_borrow_mut(|photo| {
         photo.width = 0;
-        if !(2..=MAX_SIDE).contains(&w) || !(2..=MAX_SIDE).contains(&h) || w * h > MAX_PIXELS {
+        let (side, pixels) = if strip {
+            (32768, 2_000_000)
+        } else {
+            (MAX_SIDE, MAX_PIXELS)
+        };
+        if !(2..=side).contains(&w)
+            || !(2..=side).contains(&h)
+            || w * h > pixels
+            || (strip && (w.min(h) > 360 || w.max(h) < 3 * w.min(h)))
+        {
             return FALLBACK;
         }
         let options = DecoderOptions::default()
@@ -70,13 +80,20 @@ pub extern "C" fn decode(w: usize, h: usize, require_photo: bool) -> i32 {
         if require_photo && !color_photo(&photo.pixels) {
             return FALLBACK;
         }
-        photo.neutral = photo
-            .pixels
-            .chunks_exact(4)
-            .all(|p| p[0] == p[1] && p[1] == p[2]);
+        // Go already chose a shared quality and color model for the group.
+        photo.strip = strip;
+        photo.neutral = !strip
+            && photo
+                .pixels
+                .chunks_exact(4)
+                .all(|p| p[0] == p[1] && p[1] == p[2]);
         photo.width = w;
         photo.height = h;
-        quality_offset(&photo.pixels, w, h)
+        if strip {
+            0
+        } else {
+            quality_offset(&photo.pixels, w, h)
+        }
     })
 }
 
@@ -147,25 +164,28 @@ struct Axis {
 
 // Widen the filter for strong reductions just like buildResamplePlan.
 // A four-point interpolation without widening would alias fine text.
-fn plan(src: usize, dst: usize) -> Axis {
+fn plan(src: usize, dst: usize, strip: bool) -> Axis {
     let scale = src as f64 / dst as f64;
+    let support = if strip { 1. } else { 2. };
     let mut offsets = Vec::with_capacity(dst + 1);
-    let mut taps = Vec::with_capacity(4 * src + dst);
+    let mut taps = Vec::with_capacity(2 * support as usize * src + dst);
     let mut rows = 1;
     offsets.push(0);
     for i in 0..dst {
         let center = (i as f64 + 0.5) * scale - 0.5;
-        let start = (center - 2. * scale).floor() as usize;
-        let end = src.min((center + 2. * scale).ceil() as usize);
+        let start = (center - support * scale).floor() as usize;
+        let end = src.min((center + support * scale).ceil() as usize);
         rows = rows.max(end - start);
         let first = taps.len();
         let mut total = 0.;
         for x in start..end {
             let t = ((center - x as f64) * (1. / scale)).abs();
-            if t >= 2. {
+            if t >= support {
                 continue;
             }
-            let weight = if t < 1. {
+            let weight = if strip {
+                1. - t
+            } else if t < 1. {
                 ((1.5 * t) - 2.5) * t * t + 1.
             } else {
                 ((-0.5 * t + 2.5) * t - 4.) * t + 2.
@@ -217,8 +237,8 @@ pub extern "C" fn pixels(nw: usize, nh: usize) -> *const u8 {
         if (nw, nh) == (w, h) {
             return photo.pixels.as_ptr();
         }
-        let x = plan(w, nw);
-        let y = plan(h, nh);
+        let x = plan(w, nw, photo.strip);
+        let y = plan(h, nh, photo.strip);
         if y.rows * nw > 512 * 1024 {
             return std::ptr::null();
         }
@@ -248,6 +268,22 @@ pub extern "C" fn pixels(nw: usize, nh: usize) -> *const u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_use_widened_bilinear_weights_at_edges_and_interior() {
+        let axis = plan(12, 3, true);
+        let weights = |i: usize| &axis.taps[axis.offsets[i] as usize..axis.offsets[i + 1] as usize];
+        for i in 0..3 {
+            let taps = weights(i);
+            assert!(taps.iter().all(|t| t.index < 12 && t.weight > 0.));
+            assert!((taps.iter().map(|t| t.weight).sum::<f32>() - 1.).abs() < 1e-6);
+        }
+        let center = weights(1);
+        assert_eq!(center.len(), 8);
+        assert_eq!((center[0].index, center[7].index), (2, 9));
+        assert_eq!(center[0].weight, 1. / 32.);
+        assert_eq!(center[3].weight, 7. / 32.);
+    }
 
     #[test]
     fn protect_paper_and_small_color_marks() {

@@ -441,7 +441,7 @@ type imageJob struct {
 	rawBytes              []byte
 	rawHash               [sha256.Size]byte
 	hasRawHash            bool
-	webPhoto              bool // validated once, before concurrent passes
+	webPhoto              bool // candidate for a worker, subject to JPEG and group checks
 	isGray                bool
 	colorComp             int
 	decodeInverted        bool
@@ -608,6 +608,29 @@ func optimizePDFPasses(
 		return best, passesRun
 	}
 
+	if runtime.GOOS == "js" && !compactMode && hasDuplicateCandidates &&
+		srcSize > targetBytes && repeatedStripBytes(jobs) >= srcSize-targetBytes {
+		// Repeated tiles can fit without another lossy JPEG generation.
+		reportProgress(onProgress, 14, "중복 사진 조각 정리 중...")
+		overhead := nonImageOverhead
+		trial, ok := writePass("strips.pdf", passSpec{TargetBytes: targetBytes}, make([]encodedImageResult, len(jobs)))
+		if ok && trial.size <= targetBytes {
+			return trial, 1
+		}
+		// The next pass reopens the source. Discard the trial's accounting.
+		nonImageOverhead = overhead
+		for i := range jobs {
+			jobs[i].duplicate = false
+		}
+	}
+	if runtime.GOOS == "js" {
+		for i := range jobs {
+			if jobs[i].isStrip {
+				reportProgress(onProgress, 15, "사진 조각 분석 중...")
+				break
+			}
+		}
+	}
 	alignPageStripGroups(jobs, useDecodedCache)
 
 	extendPureImageIfOver := func(curBest passCandidate, curPasses int) (passCandidate, int) {
@@ -898,14 +921,16 @@ func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64, bool) {
 			}
 		}
 
-		if runtime.GOOS == "js" && len(sd.Raw) >= 128<<10 {
+		// Thousands of small strips can outweigh all the large photos combined.
+		if runtime.GOOS == "js" && (job.isStrip || len(sd.Raw) >= 128<<10) {
 			job.rawHash = webImageDigest(sd.Raw)
 		} else {
 			job.rawHash = sha256.Sum256(sd.Raw)
 		}
 		job.hasRawHash = true
 		if runtime.GOOS == "js" && sd.Dict["ColorSpace"] == types.Name("DeviceRGB") &&
-			sd.Dict["BitsPerComponent"] == types.Integer(8) {
+			sd.Dict["BitsPerComponent"] == types.Integer(8) &&
+			(job.mode != decodeFlateDCT || !sd.Dict.HasEntry("DecodeParms")) {
 			job.webPhoto = canTranscodePhoto(&job)
 		}
 
@@ -1344,6 +1369,7 @@ type passDedupKey struct {
 	isStrip               bool
 	stripForceColor       bool
 	stripGroupMaxLongEdge int
+	stripQualityOffset    int
 }
 
 func encodePassParallelWithEncoderAndProgress(jobs []imageJob, spec passSpec, useDecodedCache bool, encode func(*imageJob, passSpec, bool) encodedImageResult, onJobDone func(done, total int)) ([]encodedImageResult, int64) {
@@ -1379,6 +1405,10 @@ func encodePassParallelWithEncoderAndProgress(jobs []imageJob, spec passSpec, us
 			isStrip:               j.isStrip,
 			stripForceColor:       j.stripForceColor,
 			stripGroupMaxLongEdge: j.stripGroupMaxLongEdge,
+		}
+		if runtime.GOOS == "js" && j.isStrip {
+			// Identical source tiles may belong to groups with different quality.
+			key.stripQualityOffset = j.qualityOffset
 		}
 		if leaderIdx, exists := dedupLeaders[key]; exists {
 			followers[leaderIdx] = append(followers[leaderIdx], i)

@@ -63,13 +63,20 @@ func registerImageDigest() {
 }
 
 func registerExternalJPEGEncoder() {
-	pdfcomp.SetPhotoTranscoder(func(data []byte, w, h, dstW, dstH, quality int, digest string, requirePhoto bool) ([]byte, error) {
+	pdfcomp.SetPhotoTranscoder(func(data []byte, w, h, dstW, dstH, quality int, digest string, requirePhoto, strip bool) (out []byte, err error) {
+		// A synchronous JS exception must retry the same tile in Go, just
+		// like a rejected Promise or a worker timeout.
+		defer func() {
+			if recover() != nil {
+				out, err = nil, errors.New("photo worker call failed")
+			}
+		}()
 		// Ports attach after Go reports ready. Look up the optional hook at use time.
 		fn := js.Global().Get("__edupdfTranscodePhoto")
 		if fn.Type() != js.TypeFunction {
 			return nil, errors.New("photo workers unavailable")
 		}
-		val, err := awaitPromise(fn.Invoke(bytesToJSUint8Array(data), w, h, dstW, dstH, quality, digest, requirePhoto))
+		val, err := awaitPromise(fn.Invoke(bytesToJSUint8Array(data), w, h, dstW, dstH, quality, digest, requirePhoto, strip))
 		if err != nil {
 			return nil, err
 		}

@@ -56,7 +56,7 @@ test("real Rust JPEG decoder and SIMD resize preserve colors and isolate cached 
     return jpegli.encodeRGBAWithExports(enc, rgba, width, height, 95);
   }
   const red = jpeg([250,5,5]), blue = jpeg([5,5,250]), gray = jpeg([160,160,160]);
-  const source = {width,height,hash:"R",requirePhoto:false};
+  const source = {width,height,hash:"R",requirePhoto:false,strip:false};
   const full = decoder.prepare(source,red,width,height);
   assert.equal(full.neutral,false);
   assert.equal(full.pixels.length,width*height*4);
@@ -79,6 +79,33 @@ test("real Rust JPEG decoder and SIMD resize preserve colors and isolate cached 
   assert.ok(decoder.prepare(source,red,width,height));
 });
 
+test("wide strips retain faint ink and use the group color and quality policy", async () => {
+  const jpegli = load("jpegliWasm", {});
+  const enc = await jpegli.instantiateJpegli(jpegliModule);
+  const {PhotoDecoder} = load("photoDecoder", {});
+  const decoder = new PhotoDecoder(new WebAssembly.Module(photoBytes));
+  const width = 12000, height = 64;
+  const rgba = new Uint8Array(width * height * 4).fill(200);
+  const source = {width, height, hash:"neutral", requirePhoto:false, strip:true};
+  const gray = jpegli.encodeRGBAWithExports(enc, rgba, width, height, 95);
+  const tile = decoder.prepare(source, gray, 1500, 8);
+  assert.equal(tile.offset, 0, "the group quality must not be adjusted twice");
+  assert.equal(tile.neutral, false, "do not change the color model of individual tiles");
+  assert.ok(Math.abs(tile.pixels[0] - tile.pixels[2]) <= 1);
+  assert.equal(decoder.prepare({...source,strip:false}, gray, 1500, 8), undefined,
+    "ordinary images must not inherit the wider limit through the cache");
+
+  for (let y = 16; y < 48; ++y) {
+    for (let x = 6000; x < 6256; ++x) rgba[4 * (y * width + x)] = 224;
+  }
+  const stamp = jpegli.encodeRGBAWithExports(enc, rgba, width, height, 95);
+  const ink = decoder.prepare({...source,hash:"stamp"}, stamp, 1500, 8);
+  const center = 4 * (4 * 1500 + 765);
+  assert.ok(ink.pixels[center] - ink.pixels[center + 1] > 16);
+  assert.equal(ink.offset, 0);
+  assert.equal(ink.neutral, false);
+});
+
 test("JPEGli neutral input pads the last row and refuses a partial horizontal block", async () => {
   const jpegli = load("jpegliWasm", {});
   const enc = await jpegli.instantiateJpegli(jpegliModule);
@@ -94,7 +121,7 @@ test("JPEGli neutral input pads the last row and refuses a partial horizontal bl
   }
 });
 
-test("a silent photo worker releases its budget, ignores late results and falls back", async () => {
+async function directWorkerFixture() {
   let receive;
   const timers = new Set();
   const self = {
@@ -123,13 +150,19 @@ test("a silent photo worker releases its budget, ignores late results and falls 
   });
   const a=port(),b=port();
   await receive({data:{type:"attach-jpeg-ports",ports:[a,b],maxInFlightBytes:100,supportsPhotos:true}});
-  const request = tag => self.__edupdfTranscodePhoto(Uint8Array.of(tag),4,4,4,4,80,String(tag),false);
+  const request = tag => self.__edupdfTranscodePhoto(Uint8Array.of(tag),4,4,4,4,80,String(tag),false,true);
+  return {self, timers, a, b, request};
+}
+
+test("a silent photo worker releases its budget, ignores late results and falls back", async () => {
+  const {self, timers, a, b, request} = await directWorkerFixture();
   const stalled = request(1);
   assert.equal(a.messages.length + b.messages.length,0,"unresponsive ports must not receive uploads");
   a.onmessage({data:{type:"ready"}});
   b.onmessage({data:{type:"ready"}});
   const queued = request(2);
   assert.equal(a.messages.length,1);
+  assert.equal(a.messages[0].photo.strip,true);
   assert.equal(b.messages.length,0);
   const rejection = assert.rejects(stalled,/응답/);
   [...timers][0]();
@@ -146,5 +179,23 @@ test("a silent photo worker releases its budget, ignores late results and falls 
   b.onmessageerror();
   await rejected;
   assert.equal(self.__edupdfTranscodePhoto,undefined);
+  assert.equal(timers.size,0);
+});
+
+test("a failed strip encoder cannot take its own Go retry, but a decoder opt-out can", async () => {
+  const {self, timers, a, b, request} = await directWorkerFixture();
+  for (const p of [a,b]) p.onmessage({data:{type:"ready"}});
+  const unsupported = request(1);
+  a.onmessage({data:{type:"result",id:a.messages[0].id,ok:false,decodeFallback:true}});
+  await assert.rejects(unsupported);
+  assert.ok(!a.closed);
+  const failed = request(2);
+  a.onmessage({data:{type:"result",id:a.messages[1].id,ok:false}});
+  await assert.rejects(failed);
+  assert.equal(a.closed,true);
+  const retry = self.__edupdfEncodeJPEGAsync(new Uint8Array(64),4,4,80);
+  assert.equal(b.messages.length,1);
+  b.reply(0,3);
+  assert.deepEqual([...(await retry)],[3]);
   assert.equal(timers.size,0);
 });

@@ -116,7 +116,7 @@ for (const fn of ["getuid", "getgid", "geteuid", "getegid"]) {
       pdfLen: compressed.pdfBytes.byteLength,
       pdfInfo,
       plan,
-      progressCount: progressEvents.length,
+      progressStart: progressEvents.slice(0, 2),
       externalEncodeCalls,
       heap,
     });
@@ -167,7 +167,9 @@ test("GoWasmEndToEndInspectMergeCompressWithJpegliHook", async () => {
   assert.equal(outcome.pdfInfo.kind, "pdf");
   assert.equal(outcome.pdfInfo.pageCount, 2);
   assert.equal(outcome.plan.pageCount, 2);
-  assert.ok(outcome.progressCount > 0, "expected progress callbacks");
+  assert.deepEqual(outcome.progressStart.map(({pct}) => pct), [10, 12]);
+  assert.match(outcome.progressStart[0].msg, /병합 중/);
+  assert.match(outcome.progressStart[1].msg, /병합 완료/);
   assert.ok(outcome.externalEncodeCalls >= 2, `expected >=2 external jpegli calls, got ${outcome.externalEncodeCalls}`);
   assert.ok(outcome.heap.sys > 0);
 });

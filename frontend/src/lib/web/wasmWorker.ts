@@ -102,7 +102,7 @@ const workerGlobal = self as unknown as typeof globalThis & {
   __edupdfWasm?: EdupdfWasmAPI;
   __edupdfWasmReady?: () => void;
   __edupdfTranscodePhoto?: (jpeg: Uint8Array, srcWidth: number, srcHeight: number, width: number,
-    height: number, quality: number, hash: string, requirePhoto: boolean) => Promise<Uint8Array>;
+    height: number, quality: number, hash: string, requirePhoto: boolean, strip: boolean) => Promise<Uint8Array>;
   __edupdfEncodeJPEGAsync?: (rgba: Uint8Array, width: number, height: number, quality: number) => Promise<Uint8Array>;
   __edupdfEncodeJPEG444Async?: (rgba: Uint8Array, width: number, height: number, quality: number) => Promise<Uint8Array>;
 };
@@ -193,7 +193,9 @@ function attachDirectPorts(ports: MessagePort[], maxBytes?: number): void {
   if (typeof maxBytes === "number" && maxBytes > 0) directMaxInFlightBytes = maxBytes;
   directSlots = ports.map((port) => {
     const slot: DirectPortSlot = { port, ready: false };
-    port.onmessage = (event: MessageEvent<{ type: string; id: number; ok: boolean; jpeg?: ArrayBuffer; error?: string }>) => {
+    port.onmessage = (event: MessageEvent<{
+      type: string; id: number; ok: boolean; jpeg?: ArrayBuffer; error?: string; decodeFallback?: boolean;
+    }>) => {
       const msg = event.data;
       if (msg?.type === "ready" && !slot.ready) {
         clearTimeout(slot.timer);
@@ -207,6 +209,9 @@ function attachDirectPorts(ports: MessagePort[], maxBytes?: number): void {
       if (msg.ok && msg.jpeg) {
         job.resolve(new Uint8Array(msg.jpeg));
       } else {
+        // Never send the Go RGBA retry back to a failed strip encoder.
+        // A decoder declining a particular JPEG leaves the encoder usable.
+        if (job.photo?.strip && !msg.decodeFallback) retireSlot(slot);
         job.reject(new Error(msg.error || "jpegli 인코딩 실패"));
       }
       pumpDirectPorts();
@@ -298,11 +303,11 @@ function setupExternalJPEGHook(baseUrl: string, jpegliModule?: WebAssembly.Modul
       }
     });
   };
-  photoHook = (jpeg, srcWidth, srcHeight, width, height, quality, hash, requirePhoto) => {
+  photoHook = (jpeg, srcWidth, srcHeight, width, height, quality, hash, requirePhoto, strip) => {
     if (directMaxInFlightBytes < 128 * 1024 * 1024 && srcWidth * srcHeight > 4_000_000) {
       return Promise.reject(new Error("사진 워커 메모리 한도 초과"));
     }
-    return enqueueJpegEncode(jpeg, width, height, quality, CHROMA_420, { width: srcWidth, height: srcHeight, hash, requirePhoto });
+    return enqueueJpegEncode(jpeg, width, height, quality, CHROMA_420, { width: srcWidth, height: srcHeight, hash, requirePhoto, strip });
   };
   workerGlobal.__edupdfEncodeJPEGAsync = (rgba, width, height, quality) =>
     enqueueJpegEncode(rgba, width, height, quality, CHROMA_420);

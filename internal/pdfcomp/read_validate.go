@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu"
@@ -216,6 +217,23 @@ func mergePDFBuffers(c context.Context, pdfSlices [][]byte, conf *model.Configur
 	}
 
 	var out bytes.Buffer
+	if runtime.GOOS == "js" && ctxDest.Optimize != nil {
+		// A growing bytes.Buffer keeps both copies live while it doubles.
+		// Reserve once only when retained images already account for most
+		// input bytes. Duplicate-heavy merges can be much smaller.
+		var inputBytes, imageBytes int64
+		for _, data := range pdfSlices {
+			inputBytes += int64(len(data))
+		}
+		for _, im := range ctxDest.Optimize.ImageObjects {
+			if im != nil && im.ImageDict != nil {
+				imageBytes += int64(len(im.ImageDict.Raw))
+			}
+		}
+		if inputBytes >= 8<<20 && inputBytes <= 512<<20 && imageBytes >= inputBytes*9/10 {
+			out.Grow(int(inputBytes + inputBytes/32))
+		}
+	}
 	if err := api.WriteContext(c, ctxDest, &out); err != nil {
 		return nil, fmt.Errorf("merge: write output: %w", err)
 	}

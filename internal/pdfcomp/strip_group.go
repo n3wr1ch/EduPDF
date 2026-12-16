@@ -1,11 +1,30 @@
 package pdfcomp
 
 import (
+	"crypto/sha256"
 	"image"
 	"slices"
 	"sync"
 	"sync/atomic"
 )
+
+// This is an upper bound. Only the PDF writer can decide whether image
+// dictionaries with matching JPEG bytes are equivalent.
+func repeatedStripBytes(jobs []imageJob) int64 {
+	seen := make(map[[sha256.Size]byte]bool)
+	var savings int64
+	for i := range jobs {
+		j := &jobs[i]
+		if !j.isStrip || !j.webPhoto || j.mode != decodeDCT {
+			continue
+		}
+		if seen[j.rawHash] {
+			savings += int64(j.origRawLen)
+		}
+		seen[j.rawHash] = true
+	}
+	return savings
+}
 
 // alignPageStripGroups harmonizes grayscale detection, qualityOffset, and resize
 // scale across tiled horizontal/vertical strips (e.g. HWP/Office photo splits)
@@ -56,8 +75,10 @@ func alignPageStripGroups(jobs []imageJob, useDecodedCache bool) {
 			}
 			if end-start >= 2 {
 				cluster := idxs[start:end]
-				groups = append(groups, cluster)
-				grouped = append(grouped, cluster...)
+				if !alignWebColorStrips(jobs, cluster, clusterMax) {
+					groups = append(groups, cluster)
+					grouped = append(grouped, cluster...)
+				}
 			}
 			start = end
 		}

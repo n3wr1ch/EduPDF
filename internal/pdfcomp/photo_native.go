@@ -11,9 +11,12 @@ func tryWebPhoto(*imageJob, passSpec) (encodedImageResult, bool) {
 	return encodedImageResult{}, false
 }
 
-func canTranscodePhoto(*imageJob) bool  { return false }
-func webFullSizePhotos([]imageJob) bool { return false }
-func webUniformPhotos([]imageJob) bool  { return false }
+func alignWebColorStrips([]imageJob, []int, int) bool { return false }
+func canTranscodePhoto(*imageJob) bool                { return false }
+func webFullSizePhotos([]imageJob) bool               { return false }
+func webUniformPhotos([]imageJob) bool                { return false }
 func webProbeQuality([]imageJob, *samplePlan, passSpec, passSpec, int64, int64, int64) (int, []encodedImageResult, int64) {
 	return 0, nil, 0
 }
+
+func webStripSample([]imageJob, []int, *samplePlan) bool { return false }

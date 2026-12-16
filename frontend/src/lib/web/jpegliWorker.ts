@@ -43,7 +43,10 @@ async function handleEncode(
     }
     const input = new Uint8Array(msg.rgba);
     const decoded = msg.photo && decoder?.prepare(msg.photo, input, msg.width, msg.height);
-    if (msg.photo && !decoded) throw new Error("Go 디코더로 재시도");
+    if (msg.photo && !decoded) {
+      reply({ type: "result", id: msg.id, ok: false, decodeFallback: true, error: "Go 디코더로 재시도" });
+      return;
+    }
     const jpeg = await runner.encodeRGBA(
       decoded?.pixels ?? input,
       msg.width,
