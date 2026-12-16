@@ -66,7 +66,31 @@ interface JpegEncodeResponse {
   error?: string;
 }
 
-type IncomingMessage = WorkerRequest | JpegEncodeResponse;
+interface AttachJpegPortsMsg {
+  type: "attach-jpeg-ports";
+  ports: MessagePort[];
+  maxInFlightBytes?: number;
+}
+
+type IncomingMessage = WorkerRequest | JpegEncodeResponse | AttachJpegPortsMsg;
+
+interface DirectPortSlot {
+  port: MessagePort;
+  busy: boolean;
+  currentReqId: number | null;
+}
+
+interface DirectJpegJob {
+  id: number;
+  rgba: Uint8Array;
+  width: number;
+  height: number;
+  quality: number;
+  chroma: number;
+  byteCost: number;
+  resolve: (jpeg: Uint8Array) => void;
+  reject: (err: Error) => void;
+}
 
 const workerGlobal = self as unknown as typeof globalThis & {
   Go?: new () => GoRuntime;
@@ -96,6 +120,109 @@ const pendingJpegReqs = new Map<
   }
 >();
 
+let directSlots: DirectPortSlot[] = [];
+const directQueue: DirectJpegJob[] = [];
+const directInFlight = new Map<number, { job: DirectJpegJob; slot: DirectPortSlot }>();
+let directInFlightBytes = 0;
+let directMaxInFlightBytes = 128 * 1024 * 1024;
+
+function pumpDirectPorts(): void {
+  while (directQueue.length > 0) {
+    const next = directQueue[0];
+    const budgetAllows =
+      directInFlight.size === 0 || directInFlightBytes + next.byteCost <= directMaxInFlightBytes;
+    if (!budgetAllows) return;
+    const slot = directSlots.find((s) => !s.busy);
+    if (!slot) return;
+
+    directQueue.shift();
+    slot.busy = true;
+    slot.currentReqId = next.id;
+    directInFlightBytes += next.byteCost;
+    directInFlight.set(next.id, { job: next, slot });
+
+    try {
+      let transferBuf: ArrayBuffer;
+      if (
+        next.rgba.byteOffset === 0 &&
+        next.rgba.byteLength === next.rgba.buffer.byteLength &&
+        next.rgba.buffer instanceof ArrayBuffer
+      ) {
+        transferBuf = next.rgba.buffer;
+      } else {
+        transferBuf = next.rgba.slice().buffer;
+      }
+      slot.port.postMessage(
+        {
+          type: "encode",
+          id: next.id,
+          rgba: transferBuf,
+          width: next.width,
+          height: next.height,
+          quality: next.quality,
+          chroma: next.chroma,
+        },
+        [transferBuf],
+      );
+    } catch (err) {
+      slot.busy = false;
+      slot.currentReqId = null;
+      directInFlight.delete(next.id);
+      directInFlightBytes = Math.max(0, directInFlightBytes - next.byteCost);
+      next.reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+}
+
+function attachDirectPorts(ports: MessagePort[], maxBytes?: number): void {
+  for (const s of directSlots) {
+    try {
+      s.port.close();
+    } catch {
+      // Ignore close error.
+    }
+  }
+  if (typeof maxBytes === "number" && maxBytes > 0) {
+    directMaxInFlightBytes = maxBytes;
+  }
+  directSlots = ports.map((port) => {
+    const slot: DirectPortSlot = { port, busy: false, currentReqId: null };
+    port.onmessage = (event: MessageEvent<{ type: string; id: number; ok: boolean; jpeg?: ArrayBuffer; error?: string }>) => {
+      const msg = event.data;
+      if (!msg || msg.type !== "result") return;
+      slot.busy = false;
+      slot.currentReqId = null;
+      const entry = directInFlight.get(msg.id);
+      if (entry) {
+        directInFlight.delete(msg.id);
+        directInFlightBytes = Math.max(0, directInFlightBytes - entry.job.byteCost);
+        if (msg.ok && msg.jpeg) {
+          entry.job.resolve(new Uint8Array(msg.jpeg));
+        } else {
+          entry.job.reject(new Error(msg.error || "jpegli 인코딩 실패"));
+        }
+      }
+      pumpDirectPorts();
+    };
+    port.onmessageerror = () => {
+      slot.busy = false;
+      const activeId = slot.currentReqId;
+      slot.currentReqId = null;
+      if (activeId !== null) {
+        const entry = directInFlight.get(activeId);
+        if (entry) {
+          directInFlight.delete(activeId);
+          directInFlightBytes = Math.max(0, directInFlightBytes - entry.job.byteCost);
+          entry.job.reject(new Error("jpegli 포트 메시지 오류"));
+        }
+      }
+      pumpDirectPorts();
+    };
+    return slot;
+  });
+  pumpDirectPorts();
+}
+
 function postToMain(message: unknown, transfer?: Transferable[]): void {
   (self as unknown as Worker).postMessage(message, transfer ?? []);
 }
@@ -111,6 +238,24 @@ function setupExternalJPEGHook(baseUrl: string, jpegliModule?: WebAssembly.Modul
     quality: number,
     chroma: number,
   ): Promise<Uint8Array> => {
+    if (directSlots.length > 0) {
+      return new Promise<Uint8Array>((resolve, reject) => {
+        const id = jpegReqSeq++;
+        directQueue.push({
+          id,
+          rgba,
+          width,
+          height,
+          quality,
+          chroma,
+          byteCost: Math.max(1, width * height * 4),
+          resolve,
+          reject,
+        });
+        pumpDirectPorts();
+      });
+    }
+
     return new Promise<Uint8Array>((resolve, reject) => {
       const reqId = jpegReqSeq++;
       // Keep a fallback copy for local worker encoding only if the main-thread pool fails;
@@ -205,6 +350,16 @@ async function ensureWasmReady(baseUrl: string, assets: Partial<EngineAssets>): 
           pendingJpegReqs.delete(jId);
           pending.reject(exitErr);
         }
+        for (const [dId, entry] of directInFlight.entries()) {
+          directInFlight.delete(dId);
+          entry.slot.busy = false;
+          entry.slot.currentReqId = null;
+          entry.job.reject(exitErr);
+        }
+        directInFlightBytes = 0;
+        while (directQueue.length > 0) {
+          directQueue.shift()?.reject(exitErr);
+        }
         for (const reqId of Array.from(activeReqIds)) {
           activeReqIds.delete(reqId);
           postToMain({
@@ -278,6 +433,11 @@ async function packPdfOutput(
 self.addEventListener("message", async (event: MessageEvent<IncomingMessage>) => {
   const msg = event.data;
   if (!msg) return;
+
+  if (msg.type === "attach-jpeg-ports") {
+    attachDirectPorts(msg.ports, msg.maxInFlightBytes);
+    return;
+  }
 
   if (msg.type === "jpeg-encode-res") {
     const pending = pendingJpegReqs.get(msg.reqId);

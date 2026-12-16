@@ -745,7 +745,7 @@ export function createWebBackend(): EduPDFBackend {
       const pool = getSharedJpegliPool();
       if (!pool.isAvailable()) return undefined;
       return {
-        encodeRGBA: (rgba, width, height, quality) => pool.encodeRGBA(rgba, width, height, quality),
+        encodeRGBA: (rgba, width, height, quality) => pool.encodeRGBA(rgba, width, height, quality, undefined, true),
       };
     },
     preloadEngine,

@@ -210,6 +210,24 @@ export class WasmWorkerClient {
       assets.then(loaded => {
         if (this.worker !== worker) return;
         return this.postInit(worker, loaded).then(() => {
+          if (
+            this.worker === worker &&
+            loaded.jpegliModule &&
+            typeof MessageChannel !== "undefined" &&
+            typeof getSharedJpegliPool === "function"
+          ) {
+            const pool = getSharedJpegliPool(this.baseUrl);
+            if (pool?.isAvailable?.() && typeof pool.createDirectPorts === "function") {
+              try {
+                const { ports, maxInFlightBytes } = pool.createDirectPorts(loaded.jpegliModule);
+                if (ports.length > 0) {
+                  worker.postMessage({ type: "attach-jpeg-ports", ports, maxInFlightBytes }, ports);
+                }
+              } catch {
+                // Fall back to main-thread relayed pool if direct ports cannot be attached.
+              }
+            }
+          }
           if (this.assets === assets) {
             this.assetsVerified = true;
             clearEngineAssetRevalidation(this.baseUrl, !!loaded.jpegliModule);

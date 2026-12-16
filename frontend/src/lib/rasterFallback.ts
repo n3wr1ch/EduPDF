@@ -439,87 +439,159 @@ async function renderPages(
   options?: RasterOptions,
 ) {
   const pages: string[] = [];
-  const rawPages: Uint8Array[] | undefined = options?.encodeRGBA ? [] : undefined;
+  const rawPages: Uint8Array[] | undefined = options?.encodeRGBA
+    ? new Array<Uint8Array>(pageNumbers.length)
+    : undefined;
   const pageDims: pdfcomp.PageDim[] = [];
   let estimatedBytes = 0;
+  const maxInFlightEncodes = 3;
+  const inFlightEncodes = new Set<Promise<void>>();
 
-  for (const [index, pageNumber] of pageNumbers.entries()) {
-    throwIfAborted(options?.signal);
-    const i = index + 1;
-    onProgress?.(
-      progressBase + Math.round(i / pageNumbers.length * progressSpan),
-      selective
-        ? `선별 고강도 변환 중 (${i}/${pageNumbers.length}, 원본 ${pageNumber}쪽, ${dpi} DPI)...`
-        : `${targetLabel} 목표 ${pass}차 변환 중 (${i}/${pageNumbers.length}페이지, ${dpi} DPI)...`,
-    );
-    const page = await pdfDoc.getPage(pageNumber);
-    const canvas = document.createElement('canvas');
-    try {
+  const drainOne = async () => {
+    if (inFlightEncodes.size > 0) {
+      await Promise.race(inFlightEncodes);
+    }
+  };
+
+  try {
+    for (const [index, pageNumber] of pageNumbers.entries()) {
       throwIfAborted(options?.signal);
-      const base = page.getViewport({ scale: 1 });
-      pageDims.push({ widthPt: base.width, heightPt: base.height });
-      const viewport = page.getViewport({ scale: dpi / 72 });
-      canvas.width = Math.max(1, Math.round(viewport.width));
-      canvas.height = Math.max(1, Math.round(viewport.height));
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error(`${pageNumber}페이지의 캔버스 컨텍스트를 생성할 수 없습니다.`);
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      const renderTask = page.render({ canvasContext: ctx, viewport, canvas });
-      const onAbort = () => {
-        try {
-          renderTask.cancel();
-        } catch {
-          // Ignore cancel error.
-        }
-      };
-      options?.signal?.addEventListener('abort', onAbort, { once: true });
+      const i = index + 1;
+      onProgress?.(
+        progressBase + Math.round(i / pageNumbers.length * progressSpan),
+        selective
+          ? `선별 고강도 변환 중 (${i}/${pageNumbers.length}, 원본 ${pageNumber}쪽, ${dpi} DPI)...`
+          : `${targetLabel} 목표 ${pass}차 변환 중 (${i}/${pageNumbers.length}페이지, ${dpi} DPI)...`,
+      );
+      const page = await pdfDoc.getPage(pageNumber);
+      const canvas = document.createElement('canvas');
+      let imageData: ImageData | null = null;
+      let width = 0;
+      let height = 0;
+      let fallbackDataUrl = '';
       try {
-        await renderTask.promise;
-      } finally {
-        options?.signal?.removeEventListener('abort', onAbort);
-      }
-      throwIfAborted(options?.signal);
-
-      let encodedBytes: Uint8Array | null = null;
-      if (options?.encodeRGBA) {
+        throwIfAborted(options?.signal);
+        const base = page.getViewport({ scale: 1 });
+        pageDims.push({ widthPt: base.width, heightPt: base.height });
+        const viewport = page.getViewport({ scale: dpi / 72 });
+        width = Math.max(1, Math.round(viewport.width));
+        height = Math.max(1, Math.round(viewport.height));
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error(`${pageNumber}페이지의 캔버스 컨텍스트를 생성할 수 없습니다.`);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        const renderTask = page.render({ canvasContext: ctx, viewport, canvas });
+        const onAbort = () => {
+          try {
+            renderTask.cancel();
+          } catch {
+            // Ignore cancel error.
+          }
+        };
+        options?.signal?.addEventListener('abort', onAbort, { once: true });
         try {
-          const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-          const q = Math.max(1, Math.min(100, Math.round(quality * 100)));
-          encodedBytes = await options.encodeRGBA(
-            new Uint8Array(imageData.data.buffer, imageData.data.byteOffset, imageData.data.byteLength),
-            canvas.width,
-            canvas.height,
-            q,
-          );
-        } catch {
-          throwIfAborted(options?.signal);
-          encodedBytes = null;
+          await renderTask.promise;
+        } finally {
+          options?.signal?.removeEventListener('abort', onAbort);
         }
+        throwIfAborted(options?.signal);
+
+        if (options?.encodeRGBA) {
+          imageData = ctx.getImageData(0, 0, width, height);
+        } else {
+          fallbackDataUrl = canvas.toDataURL('image/jpeg', quality);
+        }
+      } finally {
+        canvas.width = canvas.height = 0;
+        page.cleanup();
       }
       throwIfAborted(options?.signal);
 
-      if (encodedBytes && encodedBytes.byteLength > 0) {
-        estimatedBytes += encodedBytes.byteLength;
-        rawPages!.push(encodedBytes);
+      if (options?.encodeRGBA && imageData) {
+        while (inFlightEncodes.size >= maxInFlightEncodes) {
+          await drainOne();
+          throwIfAborted(options?.signal);
+        }
+        const rgbaBytes = new Uint8Array(
+          imageData.data.buffer,
+          imageData.data.byteOffset,
+          imageData.data.byteLength,
+        );
+        const q = Math.max(1, Math.min(100, Math.round(quality * 100)));
+        const encodePromise = (async () => {
+          let encodedBytes: Uint8Array | null = null;
+          try {
+            encodedBytes = await options.encodeRGBA!(rgbaBytes, width, height, q);
+          } catch {
+            throwIfAborted(options?.signal);
+            encodedBytes = null;
+          }
+          if (encodedBytes && encodedBytes.byteLength > 0) {
+            estimatedBytes += encodedBytes.byteLength;
+            rawPages![index] = encodedBytes;
+            return;
+          }
+          throwIfAborted(options?.signal);
+          // Re-render only this page if worker encoding failed or detached the RGBA buffer.
+          const fbPage = await pdfDoc.getPage(pageNumber);
+          const fbCanvas = document.createElement('canvas');
+          try {
+            const fbViewport = fbPage.getViewport({ scale: dpi / 72 });
+            fbCanvas.width = Math.max(1, Math.round(fbViewport.width));
+            fbCanvas.height = Math.max(1, Math.round(fbViewport.height));
+            const fbCtx = fbCanvas.getContext('2d');
+            if (!fbCtx) throw new Error(`${pageNumber}페이지를 JPEG로 변환하지 못했습니다.`);
+            fbCtx.fillStyle = '#ffffff';
+            fbCtx.fillRect(0, 0, fbCanvas.width, fbCanvas.height);
+            const fbRenderTask = fbPage.render({ canvasContext: fbCtx, viewport: fbViewport, canvas: fbCanvas });
+            const onFbAbort = () => {
+              try {
+                fbRenderTask.cancel();
+              } catch {
+                // Ignore cancel error.
+              }
+            };
+            options?.signal?.addEventListener('abort', onFbAbort, { once: true });
+            try {
+              await fbRenderTask.promise;
+            } finally {
+              options?.signal?.removeEventListener('abort', onFbAbort);
+            }
+            throwIfAborted(options?.signal);
+            const dataUrl = fbCanvas.toDataURL('image/jpeg', quality);
+            if (!dataUrl || dataUrl.length < 32 || !dataUrl.startsWith('data:image/jpeg;base64,')) {
+              throw new Error(`${pageNumber}페이지를 JPEG로 변환하지 못했습니다.`);
+            }
+            const fallbackBytes = base64DataUrlToBytes(dataUrl);
+            estimatedBytes += fallbackBytes.byteLength;
+            rawPages![index] = fallbackBytes;
+          } finally {
+            fbCanvas.width = fbCanvas.height = 0;
+            fbPage.cleanup();
+          }
+        })();
+        const tracked = encodePromise.finally(() => {
+          inFlightEncodes.delete(tracked);
+        });
+        inFlightEncodes.add(tracked);
       } else {
-        const dataUrl = canvas.toDataURL('image/jpeg', quality);
-        if (!dataUrl || dataUrl.length < 32 || !dataUrl.startsWith('data:image/jpeg;base64,')) {
+        if (!fallbackDataUrl || fallbackDataUrl.length < 32 || !fallbackDataUrl.startsWith('data:image/jpeg;base64,')) {
           throw new Error(`${pageNumber}페이지를 JPEG로 변환하지 못했습니다.`);
         }
-        if (rawPages) {
-          const fallbackBytes = base64DataUrlToBytes(dataUrl);
-          estimatedBytes += fallbackBytes.byteLength;
-          rawPages.push(fallbackBytes);
-        } else {
-          estimatedBytes += estimateBase64Bytes(dataUrl);
-          pages.push(dataUrl);
-        }
+        estimatedBytes += estimateBase64Bytes(fallbackDataUrl);
+        pages.push(fallbackDataUrl);
       }
-    } finally {
-      canvas.width = canvas.height = 0;
-      page.cleanup();
     }
+
+    await Promise.all(inFlightEncodes);
+    throwIfAborted(options?.signal);
+  } catch (err) {
+    if (inFlightEncodes.size > 0) {
+      await Promise.allSettled(inFlightEncodes);
+    }
+    throw err;
   }
   return { pages, rawPages, pageDims, estimatedBytes };
 }

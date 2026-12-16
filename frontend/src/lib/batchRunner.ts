@@ -120,6 +120,8 @@ export interface SeparateBatchParams {
   outputNames?: ReadonlyArray<string>;
   resolveOutputPath: (outputName: string, index: number) => string;
   totalSafeBytes: number;
+  compactMode?: boolean;
+  compactTargetSentinel?: number;
   targetLabel?: string;
   rasterSafetyRatio?: number;
   backend: SeparateBatchBackend;
@@ -165,6 +167,8 @@ export async function runSeparateBatchCompression(
     usedSubfolder = false,
     resolveOutputPath,
     totalSafeBytes,
+    compactMode = false,
+    compactTargetSentinel = -2,
     targetLabel = "10MB",
     rasterSafetyRatio = 0.92,
     backend,
@@ -233,7 +237,8 @@ export async function runSeparateBatchCompression(
       const stage1Percent = 5 + Math.round((step / nativeOrder.length) * 55);
       emitProgress(stage1Percent, `${st.outputName} 최적화 중 (${step + 1}/${files.length})...`);
 
-      const res = await backend.compressSingle(st.file.path, st.outputPath, fileBudget);
+      const nativeTarget = compactMode ? compactTargetSentinel : fileBudget;
+      const res = await backend.compressSingle(st.file.path, st.outputPath, nativeTarget);
       st.originalSize = res.originalSize || st.file.size;
       st.compressedSize = res.compressedSize;
       st.pageCount = res.pageCount || st.file.pageCount;

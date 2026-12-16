@@ -15,6 +15,7 @@ interface PendingJob {
   height: number;
   quality: number;
   chroma: number;
+  transfer: boolean;
   byteCost: number;
   resolve: (bytes: Uint8Array) => void;
   reject: (err: Error) => void;
@@ -45,7 +46,7 @@ function computePoolConfig(): { maxWorkers: number; maxInFlightBytes: number } {
   if (typeof deviceMemory === "number" && deviceMemory <= 4) {
     return { maxWorkers: Math.min(3, Math.max(1, cores - 1)), maxInFlightBytes: 64 * 1024 * 1024 };
   }
-  return { maxWorkers: Math.min(4, Math.max(1, cores - 1)), maxInFlightBytes: 96 * 1024 * 1024 };
+  return { maxWorkers: Math.min(6, Math.max(1, cores - 1)), maxInFlightBytes: 128 * 1024 * 1024 };
 }
 
 export class JpegliWorkerPool {
@@ -76,6 +77,7 @@ export class JpegliWorkerPool {
     height: number,
     quality: number,
     chroma: number = CHROMA_420,
+    transfer: boolean = false,
   ): Promise<Uint8Array> {
     if (!this.isAvailable()) {
       return Promise.reject(new Error("jpegli 워커 풀을 사용할 수 없습니다."));
@@ -92,12 +94,40 @@ export class JpegliWorkerPool {
         height,
         quality,
         chroma,
+        transfer,
         byteCost,
         resolve,
         reject,
       });
       this.pump();
     });
+  }
+
+  createDirectPorts(module: WebAssembly.Module): { ports: MessagePort[]; maxInFlightBytes: number } {
+    if (!this.isAvailable() || typeof MessageChannel === "undefined") {
+      return { ports: [], maxInFlightBytes: this.maxInFlightBytes };
+    }
+    const ports: MessagePort[] = [];
+    for (let i = 0; i < this.maxWorkers; i++) {
+      let slot: WorkerSlot | null = null;
+      try {
+        slot = i < this.slots.length ? this.slots[i] : this.ensureSlot();
+      } catch {
+        break;
+      }
+      if (!slot) break;
+      try {
+        const ch = new MessageChannel();
+        slot.worker.postMessage(
+          { type: "attach-port", port: ch.port1, baseUrl: this.baseUrl, module },
+          [ch.port1],
+        );
+        ports.push(ch.port2);
+      } catch {
+        break;
+      }
+    }
+    return { ports, maxInFlightBytes: this.maxInFlightBytes };
   }
 
   private ensureSlot(): WorkerSlot | null {
@@ -180,22 +210,33 @@ export class JpegliWorkerPool {
       this.inflight.set(next.id, { job: next, slot });
 
       try {
-        // Copy into an owned ArrayBuffer so transferring never detaches caller buffers.
-        const copy = new Uint8Array(next.rgba.byteLength);
-        copy.set(next.rgba);
+        let transferBuf: ArrayBuffer;
+        if (
+          next.transfer &&
+          next.rgba.byteOffset === 0 &&
+          next.rgba.byteLength === next.rgba.buffer.byteLength &&
+          next.rgba.buffer instanceof ArrayBuffer
+        ) {
+          transferBuf = next.rgba.buffer;
+        } else {
+          // Copy into an owned ArrayBuffer so transferring never detaches caller buffers.
+          const copy = new Uint8Array(next.rgba.byteLength);
+          copy.set(next.rgba);
+          transferBuf = copy.buffer;
+        }
         slot.worker.postMessage(
           {
             type: "encode",
             module: next.module,
             id: next.id,
             baseUrl: this.baseUrl,
-            rgba: copy.buffer,
+            rgba: transferBuf,
             width: next.width,
             height: next.height,
             quality: next.quality,
             chroma: next.chroma,
           },
-          [copy.buffer],
+          [transferBuf],
         );
       } catch (err) {
         // Nothing reached the worker, so no reply will free this slot: release

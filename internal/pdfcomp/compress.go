@@ -34,6 +34,10 @@ const (
 	// TargetPoomuiBytes is 4.75 MiB (safety margin below Edufine's 5 MB approval/품의 attachment limit, also < 5,000,000 bytes).
 	TargetPoomuiBytes int64 = 4_980_736
 
+	// TargetCompactMode requests aggressive compact compression without upward
+	// quality refinement, capped at TargetPoomuiBytes.
+	TargetCompactMode int64 = -2
+
 	// TempOwnerMarker holds the PID of the process that owns a work directory.
 	TempOwnerMarker = ".edupdf.pid"
 
@@ -57,8 +61,16 @@ func NewOwnedTempDir(pattern string) (string, error) {
 	return dir, nil
 }
 
+// IsCompactMode reports whether targetBytes selects ultra-compact mode.
+func IsCompactMode(targetBytes int64) bool {
+	return targetBytes == TargetCompactMode
+}
+
 // ResolveTargetBytes normalizes a target byte budget; non-positive values default to TargetEdufineBytes.
 func ResolveTargetBytes(targetBytes int64) int64 {
+	if targetBytes == TargetCompactMode {
+		return TargetPoomuiBytes
+	}
 	if targetBytes <= 0 {
 		return TargetEdufineBytes
 	}
@@ -180,7 +192,15 @@ func countPagesBytesRelaxed(data []byte) (int, error) {
 	return countPagesReadSeekerRelaxed(bytes.NewReader(data))
 }
 
-func passScheduleForTarget(targetBytes int64) []passSpec {
+func passScheduleForTarget(targetBytes int64, compactMode bool) []passSpec {
+	if compactMode {
+		return []passSpec{
+			{DPI: 120, Quality: 62, TargetBytes: targetBytes},
+			{DPI: 95, Quality: 50, TargetBytes: targetBytes},
+			{DPI: 75, Quality: 38, TargetBytes: targetBytes},
+			{DPI: 60, Quality: 32, TargetBytes: targetBytes},
+		}
+	}
 	passes := []passSpec{
 		{DPI: 0, Quality: 85, TargetBytes: targetBytes},
 		{DPI: 200, Quality: 82, TargetBytes: targetBytes},
@@ -219,6 +239,7 @@ func CompressAndMerge(inputPaths []string, outputPath string, onProgress Progres
 
 // CompressAndMergeWithTarget merges inputPaths (if >1) and optimizes under targetBytes (defaults to TargetEdufineBytes when <= 0).
 func CompressAndMergeWithTarget(inputPaths []string, outputPath string, targetBytes int64, onProgress ProgressFunc) (*CompressResult, error) {
+	compactMode := IsCompactMode(targetBytes)
 	targetBytes = ResolveTargetBytes(targetBytes)
 	if len(inputPaths) == 0 {
 		return nil, fmt.Errorf("입력 PDF 파일이 없습니다")
@@ -269,6 +290,7 @@ func CompressAndMergeWithTarget(inputPaths []string, outputPath string, targetBy
 	best, passesRun := optimizePDFPasses(
 		srcStat.Size(),
 		targetBytes,
+		compactMode,
 		onProgress,
 		func() (*model.Context, error) {
 			c, err := readPDFContext(srcPath)
@@ -405,11 +427,20 @@ type imageJob struct {
 	hasDisplaySize        bool
 	pageNr                int
 	hasSMask              bool
+	canResizeSMask        bool
+	smaskObjNr            int
+	smaskOrigLen          int
+	smaskHash             [sha256.Size]byte
+	smaskSD               types.StreamDict
+	smaskDecoded          *image.Gray
+	smaskDecodeTried      bool
 	isStrip               bool
 	stripForceColor       bool
 	stripGroupMaxLongEdge int
 	mode                  imageDecodeMode
 	rawBytes              []byte
+	rawHash               [sha256.Size]byte
+	hasRawHash            bool
 	isGray                bool
 	colorComp             int
 	decodeInverted        bool
@@ -442,16 +473,20 @@ const (
 )
 
 type encodedImageResult struct {
-	changed     bool
-	kind        encodedKind
-	jpegBytes   []byte
-	maskG4      []byte
-	maskW       int
-	maskH       int
-	newW        int
-	newH        int
-	isGray      bool
-	sealPatches []mrcSealPatch
+	changed      bool
+	kind         encodedKind
+	jpegBytes    []byte
+	maskG4       []byte
+	maskW        int
+	maskH        int
+	newW         int
+	newH         int
+	isGray       bool
+	sealPatches  []mrcSealPatch
+	smaskChanged bool
+	smaskBytes   []byte
+	smaskW       int
+	smaskH       int
 }
 
 func (r *encodedImageResult) payloadBytes() int64 {
@@ -461,6 +496,9 @@ func (r *encodedImageResult) payloadBytes() int64 {
 		for _, p := range r.sealPatches {
 			size += int64(len(p.jpeg)) + 96
 		}
+	}
+	if r.smaskChanged {
+		size += int64(len(r.smaskBytes))
 	}
 	return size
 }
@@ -479,6 +517,7 @@ type contextWriterFunc func(name string, ctx *model.Context) (size int64, pages 
 func optimizePDFPasses(
 	srcSize int64,
 	targetBytes int64,
+	compactMode bool,
 	onProgress ProgressFunc,
 	openCtx func() (*model.Context, error),
 	writeOut contextWriterFunc,
@@ -503,7 +542,7 @@ func optimizePDFPasses(
 	if capMargin := targetBytes / 20; capMargin < margin {
 		margin = capMargin
 	}
-	passes := passScheduleForTarget(targetBytes)
+	passes := passScheduleForTarget(targetBytes, compactMode)
 	var best passCandidate
 	passesRun := 0
 
@@ -520,6 +559,7 @@ func optimizePDFPasses(
 	defer func() {
 		for i := range jobs {
 			jobs[i].decoded = nil
+			jobs[i].smaskDecoded = nil
 			jobs[i].bilevel.g4 = nil
 			jobs[i].mrc.bg = nil
 			jobs[i].mrc.maskG4 = nil
@@ -607,8 +647,8 @@ func optimizePDFPasses(
 	}
 
 	if !useDecodedCache && len(jobs) >= samplePlanMinJobs && nonImageOverhead <= targetBytes/2 {
-		if sampledBest, sampledPasses, handled := optimizePDFPassesSampled(
-			jobs, passes, &nonImageOverhead, targetBytes, margin, onProgress, writePass,
+		if sampledBest, sampledPasses, handled := optimizePDFPassesSampledWithCompact(
+			jobs, passes, &nonImageOverhead, targetBytes, margin, compactMode, onProgress, writePass,
 		); handled {
 			return extendPureImageIfOver(sampledBest, sampledPasses)
 		}
@@ -650,7 +690,7 @@ func optimizePDFPasses(
 			break
 		}
 	}
-	if fitIdx > 0 && useDecodedCache && best.hasResult && best.size < targetBytes*95/100 {
+	if !compactMode && fitIdx > 0 && useDecodedCache && best.hasResult && best.size < targetBytes*95/100 {
 		reportProgress(onProgress, 87, "목표 용량에 맞춰 이미지 품질 조정 중...")
 		refine := func(dpi, lo, hi int, measureAll bool, seedQ int, seedSize int64) bool {
 			found := false
@@ -732,7 +772,7 @@ func readPDFContextBytes(data []byte) (*model.Context, error) {
 }
 
 func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64, bool) {
-	maskObjNrs := collectMaskObjectNumbers(ctx)
+	maskCounts := collectMaskRefCounts(ctx)
 	imageGroups := make(map[[sha256.Size]byte][]types.Dict)
 	var jobs []imageJob
 	var totalOrigRaw int64
@@ -740,7 +780,7 @@ func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64, bool) {
 	var hasDuplicateCandidates bool
 
 	for objNr, entry := range ctx.XRefTable.Table {
-		if entry == nil || entry.Free || maskObjNrs[objNr] {
+		if entry == nil || entry.Free || maskCounts[objNr] > 0 {
 			continue
 		}
 		sd, ok := entry.Object.(types.StreamDict)
@@ -836,18 +876,41 @@ func collectImageJobs(ctx *model.Context) ([]imageJob, int64, int64, bool) {
 			continue
 		}
 
+		if job.hasSMask && job.mode != decodeCCITT {
+			if maskRef, isRef := mask.(types.IndirectRef); isRef {
+				smaskNr := int(maskRef.ObjectNumber)
+				if maskCounts[smaskNr] == 1 {
+					if smaskSD, _, err := ctx.DereferenceStreamDict(maskRef); err == nil && smaskSD != nil && isImageStream(*smaskSD) {
+						if canCoDownsampleSMask(ctx, smaskSD, w, h) {
+							smaskCopy := *smaskSD
+							smaskCopy.Dict = smaskSD.Dict.Clone().(types.Dict)
+							smaskCopy.Content = nil
+							job.canResizeSMask = true
+							job.smaskObjNr = smaskNr
+							job.smaskOrigLen = len(smaskSD.Raw)
+							job.smaskHash = sha256.Sum256(smaskSD.Raw)
+							job.smaskSD = smaskCopy
+							totalOrigRaw += int64(job.smaskOrigLen)
+						}
+					}
+				}
+			}
+		}
+
+		job.rawHash = sha256.Sum256(sd.Raw)
+		job.hasRawHash = true
+
 		// A potential match warrants measuring Q85. Only OptimizeContext
 		// determines which image objects actually disappear from the output.
 		if !hasDuplicateCandidates {
-			hash := sha256.Sum256(sd.Raw)
 			dict := jpegBaseDict(sd.Dict)
-			for _, other := range imageGroups[hash] {
+			for _, other := range imageGroups[job.rawHash] {
 				if equal, err := model.EqualObjects(context.Background(), other, dict, ctx.XRefTable, nil); err == nil && equal {
 					hasDuplicateCandidates = true
 					break
 				}
 			}
-			imageGroups[hash] = append(imageGroups[hash], dict)
+			imageGroups[job.rawHash] = append(imageGroups[job.rawHash], dict)
 		}
 		totalOrigRaw += int64(job.origRawLen)
 		jobs = append(jobs, job)
@@ -987,7 +1050,7 @@ func decodeJobImage(job *imageJob) (image.Image, bool, bool) {
 }
 
 func (job *imageJob) targetLongEdge(dpi int) int {
-	if dpi <= 0 || job.hasSMask {
+	if dpi <= 0 || (job.hasSMask && !job.canResizeSMask) {
 		return 0
 	}
 	if job.isStrip && job.stripGroupMaxLongEdge > 0 {
@@ -1149,6 +1212,29 @@ func encodeOneJob(job *imageJob, spec passSpec, useDecodedCache bool) encodedIma
 		}
 	}
 
+	if job.canResizeSMask && (newW != job.w || newH != job.h) {
+		smaskGray, smaskOK := decodeSMaskGray(job, useDecodedCache)
+		if smaskOK {
+			resizedMask := resampleGray(smaskGray, newW, newH, kernelBiLinear)
+			if smaskCompressed, flateOK := compressGrayFlate(resizedMask); flateOK {
+				if len(jpegBytes)+len(smaskCompressed) < job.origRawLen+job.smaskOrigLen {
+					return encodedImageResult{
+						changed:      true,
+						jpegBytes:    jpegBytes,
+						newW:         newW,
+						newH:         newH,
+						isGray:       isGray,
+						smaskChanged: true,
+						smaskBytes:   smaskCompressed,
+						smaskW:       newW,
+						smaskH:       newH,
+					}
+				}
+				return encodedImageResult{}
+			}
+		}
+	}
+
 	if len(jpegBytes) >= job.origRawLen {
 		return encodedImageResult{}
 	}
@@ -1175,7 +1261,7 @@ func effectiveParallelWorkers(jobCount int) int {
 	}
 	workers := runtime.GOMAXPROCS(0)
 	if runtime.GOOS == "js" && hasExternalJPEGEncoder() {
-		workers = 4
+		workers = 6
 	}
 	if workers > maxParallelWorkers {
 		workers = maxParallelWorkers
@@ -1225,16 +1311,75 @@ func encodePassParallelWithEncoder(jobs []imageJob, spec passSpec, useDecodedCac
 	return encodePassParallelWithEncoderAndProgress(jobs, spec, useDecodedCache, encode, nil)
 }
 
+type passDedupKey struct {
+	rawHash               [sha256.Size]byte
+	w, h                  int
+	mode                  imageDecodeMode
+	colorComp             int
+	isGray                bool
+	decodeInverted        bool
+	dctColorTransformZero bool
+	ccittParms            ccittDecodeParms
+	targetLongEdge        int
+	hasSMask              bool
+	canResizeSMask        bool
+	smaskHash             [sha256.Size]byte
+	mrcEligible           bool
+	scanEligible          bool
+	isStrip               bool
+	stripForceColor       bool
+	stripGroupMaxLongEdge int
+}
+
 func encodePassParallelWithEncoderAndProgress(jobs []imageJob, spec passSpec, useDecodedCache bool, encode func(*imageJob, passSpec, bool) encodedImageResult, onJobDone func(done, total int)) ([]encodedImageResult, int64) {
 	results := make([]encodedImageResult, len(jobs))
-	workers := effectiveParallelWorkers(len(jobs))
 	total := len(jobs)
 
+	leaders := make([]int, 0, len(jobs))
+	followers := make([][]int, len(jobs))
+	dedupLeaders := make(map[passDedupKey]int, len(jobs))
+	for i := range jobs {
+		j := &jobs[i]
+		if !j.hasRawHash {
+			leaders = append(leaders, i)
+			continue
+		}
+		key := passDedupKey{
+			rawHash:               j.rawHash,
+			w:                     j.w,
+			h:                     j.h,
+			mode:                  j.mode,
+			colorComp:             j.colorComp,
+			isGray:                j.isGray,
+			decodeInverted:        j.decodeInverted,
+			dctColorTransformZero: j.dctColorTransformZero,
+			ccittParms:            j.ccittParms,
+			targetLongEdge:        j.targetLongEdge(spec.DPI),
+			hasSMask:              j.hasSMask,
+			canResizeSMask:        j.canResizeSMask,
+			smaskHash:             j.smaskHash,
+			mrcEligible:           j.mrcEligible,
+			scanEligible:          j.scanResolutionEligible(),
+			isStrip:               j.isStrip,
+			stripForceColor:       j.stripForceColor,
+			stripGroupMaxLongEdge: j.stripGroupMaxLongEdge,
+		}
+		if leaderIdx, exists := dedupLeaders[key]; exists {
+			followers[leaderIdx] = append(followers[leaderIdx], i)
+		} else {
+			dedupLeaders[key] = i
+			leaders = append(leaders, i)
+		}
+	}
+
+	workers := effectiveParallelWorkers(len(leaders))
 	if workers <= 1 {
-		for i := range jobs {
-			results[i] = encode(&jobs[i], spec, useDecodedCache)
+		done := 0
+		for _, idx := range leaders {
+			results[idx] = encode(&jobs[idx], spec, useDecodedCache)
+			done += 1 + len(followers[idx])
 			if onJobDone != nil {
-				onJobDone(i+1, total)
+				onJobDone(done, total)
 			}
 		}
 	} else {
@@ -1250,10 +1395,11 @@ func encodePassParallelWithEncoderAndProgress(jobs []imageJob, spec passSpec, us
 			go func() {
 				defer wg.Done()
 				for {
-					idx := int(nextIdx.Add(1) - 1)
-					if idx >= len(jobs) {
+					pos := int(nextIdx.Add(1) - 1)
+					if pos >= len(leaders) {
 						return
 					}
+					idx := leaders[pos]
 					weight := min(jobs[idx].parallelWorkBytes(spec.DPI), limit)
 					budget.L.Lock()
 					for weight > available {
@@ -1271,7 +1417,7 @@ func encodePassParallelWithEncoderAndProgress(jobs []imageJob, spec passSpec, us
 							budget.Broadcast()
 							budget.L.Unlock()
 							if onJobDone != nil {
-								onJobDone(int(completed.Add(1)), total)
+								onJobDone(int(completed.Add(int64(1+len(followers[idx])))), total)
 							}
 						}()
 						results[idx] = encode(&jobs[idx], spec, useDecodedCache)
@@ -1280,6 +1426,12 @@ func encodePassParallelWithEncoderAndProgress(jobs []imageJob, spec passSpec, us
 			}()
 		}
 		wg.Wait()
+	}
+
+	for _, idx := range leaders {
+		for _, fIdx := range followers[idx] {
+			results[fIdx] = results[idx]
+		}
 	}
 
 	updatePassDuplicates(jobs, results)
@@ -1342,8 +1494,14 @@ func effectiveImageBytes(jobs []imageJob, results []encodedImageResult) int64 {
 		}
 		if results[i].changed {
 			totalImgBytes += results[i].payloadBytes()
+			if jobs[i].canResizeSMask && !results[i].smaskChanged {
+				totalImgBytes += int64(jobs[i].smaskOrigLen)
+			}
 		} else {
 			totalImgBytes += int64(jobs[i].origRawLen)
+			if jobs[i].canResizeSMask {
+				totalImgBytes += int64(jobs[i].smaskOrigLen)
+			}
 		}
 	}
 	return totalImgBytes
@@ -1416,6 +1574,24 @@ func applyEncodedResultsToContext(ctx *model.Context, jobs []imageJob, results [
 		}
 		switch r.kind {
 		case kindJPEG:
+			if r.smaskChanged && jobs[i].canResizeSMask {
+				mEntry := ctx.Table[jobs[i].smaskObjNr]
+				if mEntry == nil || mEntry.Free {
+					continue
+				}
+				mSD, ok := mEntry.Object.(types.StreamDict)
+				if !ok || !isImageStream(mSD) {
+					continue
+				}
+				mSD.Dict = jpegBaseDict(mSD.Dict)
+				mSD.Update("Width", types.Integer(r.smaskW))
+				mSD.Update("Height", types.Integer(r.smaskH))
+				mSD.Update("BitsPerComponent", types.Integer(8))
+				mSD.Update("ColorSpace", types.Name("DeviceGray"))
+				setEncodedStream(&mSD, r.smaskBytes, "FlateDecode", nil)
+				mEntry.Object = mSD
+				skipStreamObjs[jobs[i].smaskObjNr] = true
+			}
 			entry.Object = applyJPEG(sd, r)
 		case kindG4:
 			entry.Object = applyG4(sd, r)
@@ -1472,8 +1648,93 @@ func applyEncodedResultsAndWrite(ctx *model.Context, jobs []imageJob, results []
 	return st.Size(), pages, nil
 }
 
-func collectMaskObjectNumbers(ctx *model.Context) map[int]bool {
-	masks := make(map[int]bool)
+func canCoDownsampleSMask(ctx *model.Context, smaskSD *types.StreamDict, wantW, wantH int) bool {
+	if smaskSD.Dict.HasEntry("Matte") || smaskSD.Dict.HasEntry("Mask") || smaskSD.Dict.HasEntry("SMask") {
+		return false
+	}
+	if im := smaskSD.BooleanEntry("ImageMask"); im != nil && *im {
+		return false
+	}
+	sw, sh, ok := resolveImageDimensions(ctx, smaskSD)
+	if !ok || sw != wantW || sh != wantH || exceedsPixelLimit(sw, sh) {
+		return false
+	}
+	comp, isGray, ok := resolveColorComponents(ctx, smaskSD)
+	if !ok || !isGray || comp != 1 {
+		return false
+	}
+	if obj, found := smaskSD.Dict.Find("BitsPerComponent"); found {
+		value, err := ctx.DereferenceInteger(obj)
+		if err != nil || value == nil || *value != 8 {
+			return false
+		}
+	}
+	inv, ok := classifyDecodeArray(ctx, smaskSD, 1)
+	if !ok || inv {
+		return false
+	}
+	fpl := nonCryptFilters(smaskSD)
+	return len(fpl) == 0 || (len(fpl) == 1 && fpl[0].Name == "FlateDecode")
+}
+
+func decodeSMaskGray(job *imageJob, useDecodedCache bool) (*image.Gray, bool) {
+	if useDecodedCache && job.smaskDecodeTried {
+		return job.smaskDecoded, job.smaskDecoded != nil
+	}
+	sdCopy := job.smaskSD
+	sdCopy.Content = nil
+	if err := sdCopy.DecodeWithLimit(maxStreamDecodeBytes); err != nil {
+		if useDecodedCache {
+			job.smaskDecodeTried = true
+		}
+		return nil, false
+	}
+	expected := job.w * job.h
+	if len(sdCopy.Content) < expected {
+		if useDecodedCache {
+			job.smaskDecodeTried = true
+		}
+		return nil, false
+	}
+	gray := image.NewGray(image.Rect(0, 0, job.w, job.h))
+	copy(gray.Pix, sdCopy.Content[:expected])
+	if useDecodedCache {
+		job.smaskDecoded = gray
+		job.smaskDecodeTried = true
+	}
+	return gray, true
+}
+
+func compressGrayFlate(gray *image.Gray) ([]byte, bool) {
+	b := gray.Bounds()
+	w, h := b.Dx(), b.Dy()
+	var buf bytes.Buffer
+	zw, err := zlib.NewWriterLevel(&buf, zlib.BestCompression)
+	if err != nil {
+		return nil, false
+	}
+	if b.Min == gray.Rect.Min && gray.Stride == w {
+		if _, err := zw.Write(gray.Pix[:w*h]); err != nil {
+			_ = zw.Close()
+			return nil, false
+		}
+	} else {
+		rowStart := gray.PixOffset(b.Min.X, b.Min.Y)
+		for y := range h {
+			if _, err := zw.Write(gray.Pix[rowStart+y*gray.Stride : rowStart+y*gray.Stride+w]); err != nil {
+				_ = zw.Close()
+				return nil, false
+			}
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil, false
+	}
+	return buf.Bytes(), true
+}
+
+func collectMaskRefCounts(ctx *model.Context) map[int]int {
+	masks := make(map[int]int)
 	for _, entry := range ctx.XRefTable.Table {
 		if entry == nil || entry.Free {
 			continue
@@ -1489,7 +1750,7 @@ func collectMaskObjectNumbers(ctx *model.Context) map[int]bool {
 		}
 		for _, key := range []string{"SMask", "Mask"} {
 			if ir := dict.IndirectRefEntry(key); ir != nil {
-				masks[int(ir.ObjectNumber)] = true
+				masks[int(ir.ObjectNumber)]++
 			}
 		}
 	}

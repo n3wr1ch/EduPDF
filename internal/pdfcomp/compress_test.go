@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -2321,4 +2322,208 @@ func TestMRCDuplicateAccountingTracksPassChanges(t *testing.T) {
 	check(scan.payloadBytes())
 	results[1] = encodedImageResult{changed: true, kind: kindJPEG, jpegBytes: []byte{7, 8}}
 	check(scan.payloadBytes() + 2)
+}
+
+func TestCompactModeSkipsUpwardRefine(t *testing.T) {
+	if !IsCompactMode(TargetCompactMode) || IsCompactMode(-1) || IsCompactMode(0) {
+		t.Fatal("IsCompactMode mismatch")
+	}
+	if got := ResolveTargetBytes(TargetCompactMode); got != TargetPoomuiBytes {
+		t.Fatalf("ResolveTargetBytes(TargetCompactMode) = %d, want %d", got, TargetPoomuiBytes)
+	}
+
+	dir := t.TempDir()
+	var pngData, pdfData bytes.Buffer
+	img := jpegScanColor(1400, 1800)
+	if err := png.Encode(&pngData, img); err != nil {
+		t.Fatal(err)
+	}
+	imp := api.DefaultImportConfig()
+	imp.Pos, imp.Scale = types.Center, 1
+	imp.PageDim = types.PaperSize["A4"]
+	readers := []io.Reader{bytes.NewReader(pngData.Bytes()), bytes.NewReader(pngData.Bytes())}
+	if err := api.ImportImages(context.Background(), nil, &pdfData, readers, imp, newRelaxedConfig()); err != nil {
+		t.Fatal(err)
+	}
+	in := filepath.Join(dir, "compact-in.pdf")
+	if err := os.WriteFile(in, pdfData.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	out := filepath.Join(dir, "compact-out.pdf")
+	r, err := CompressAndMergeWithTarget([]string{in}, out, TargetCompactMode, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Passes != 1 || r.UsedDPI != 120 || r.UsedQuality != 62 {
+		t.Fatalf("expected single 120 DPI Q62 compact pass without upward refine, got %+v", r)
+	}
+	if r.NeedsRasterFallback || r.CompressedSize > TargetPoomuiBytes || r.CompressedSize >= r.OriginalSize/2 {
+		t.Fatalf("expected strong compact reduction without fallback, got %+v", r)
+	}
+}
+
+func TestDuplicateImagesEncodeOnce(t *testing.T) {
+	dir := t.TempDir()
+	p := duplicateImagesPDF(t, dir, 4)
+	ctx, err := readPDFContext(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, _, _, hasDup := collectImageJobs(ctx)
+	if !hasDup || len(jobs) != 4 {
+		t.Fatalf("expected 4 duplicate jobs, got len=%d hasDup=%t", len(jobs), hasDup)
+	}
+	var calls atomic.Int32
+	results, _ := encodePassParallelWithEncoder(jobs, passSpec{DPI: 150, Quality: 74}, true, func(j *imageJob, sp passSpec, c bool) encodedImageResult {
+		calls.Add(1)
+		return encodeOneJob(j, sp, c)
+	})
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 1 encoder invocation for 4 identical images, got %d", got)
+	}
+	for i, r := range results {
+		if !r.changed || len(r.jpegBytes) == 0 {
+			t.Fatalf("job %d missing result: %+v", i, r)
+		}
+	}
+}
+
+func TestSMaskCoDownsample(t *testing.T) {
+	makeSMaskStream := func(t *testing.T, ctx *model.Context, w, h int) types.IndirectRef {
+		t.Helper()
+		raw := make([]byte, w*h)
+		for y := range h {
+			for x := range w {
+				raw[y*w+x] = uint8((x + y) & 0xff)
+			}
+		}
+		var zbuf bytes.Buffer
+		zw, err := zlib.NewWriterLevel(&zbuf, zlib.BestSpeed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := zw.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		sd := types.StreamDict{
+			Dict: types.Dict{
+				"Type":             types.Name("XObject"),
+				"Subtype":          types.Name("Image"),
+				"ColorSpace":       types.Name("DeviceGray"),
+				"Width":            types.Integer(w),
+				"Height":           types.Integer(h),
+				"BitsPerComponent": types.Integer(8),
+			},
+		}
+		setEncodedStream(&sd, zbuf.Bytes(), "FlateDecode", nil)
+		ref, err := ctx.IndRefForNewObject(sd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *ref
+	}
+
+	t.Run("unshared matching SMask is co-downsampled", func(t *testing.T) {
+		dir := t.TempDir()
+		base := buildLargeScannedPDF(t, dir, "smask", 1, 1200, 1200)
+		ctx, err := readPDFContext(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		page, _, _, err := ctx.PageDict(context.Background(), 1, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var imgNr int
+		for nr, entry := range ctx.Table {
+			if sd, ok := entry.Object.(types.StreamDict); ok && sd.Image() {
+				imgNr = nr
+				break
+			}
+		}
+		if imgNr == 0 {
+			t.Fatal("missing image")
+		}
+		maskRef := makeSMaskStream(t, ctx, 1200, 1200)
+		imgSD := ctx.Table[imgNr].Object.(types.StreamDict)
+		imgSD.Update("SMask", maskRef)
+		ctx.Table[imgNr].Object = imgSD
+		page.Update("Contents", ctmTestStream(t, ctx, "q 72 0 0 72 0 0 cm /Scan Do Q", nil))
+		page.Update("Resources", types.Dict{"XObject": types.Dict{"Scan": *types.NewIndirectRef(imgNr, 0)}})
+
+		jobs, _, _, _ := collectImageJobs(ctx)
+		if len(jobs) != 1 || !jobs[0].canResizeSMask {
+			t.Fatalf("expected 1 job with canResizeSMask=true, got %+v", jobs)
+		}
+		results, _ := encodePassParallel(jobs, passSpec{DPI: 150, Quality: 74}, true)
+		if !results[0].changed || !results[0].smaskChanged || results[0].smaskW != 150 || results[0].smaskH != 150 {
+			t.Fatalf("expected 150x150 SMask co-downsample, got %+v", results[0])
+		}
+		out := filepath.Join(dir, "out-smask.pdf")
+		if _, _, err := applyEncodedResultsAndWrite(ctx, jobs, results, out); err != nil {
+			t.Fatal(err)
+		}
+		written := scanOutputContext(t, out)
+		for _, entry := range written.Table {
+			if sd, ok := entry.Object.(types.StreamDict); ok && sd.Image() {
+				if ref, ok := sd.Dict["SMask"].(types.IndirectRef); ok {
+					msd, _, err := written.DereferenceStreamDict(ref)
+					if err != nil || msd == nil {
+						t.Fatalf("unreadable SMask: %v", err)
+					}
+					mw, mh, okDim := resolveImageDimensions(written, msd)
+					if !okDim || mw != 150 || mh != 150 {
+						t.Fatalf("written SMask dimensions = %dx%d, want 150x150", mw, mh)
+					}
+					return
+				}
+			}
+		}
+		t.Fatal("written PDF missing SMask reference")
+	})
+
+	t.Run("shared SMask stays untouched", func(t *testing.T) {
+		dir := t.TempDir()
+		base := buildLargeScannedPDF(t, dir, "smask-shared", 1, 1200, 1200)
+		ctx, err := readPDFContext(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var imgNr int
+		for nr, entry := range ctx.Table {
+			if sd, ok := entry.Object.(types.StreamDict); ok && sd.Image() {
+				imgNr = nr
+				break
+			}
+		}
+		maskRef := makeSMaskStream(t, ctx, 1200, 1200)
+		imgSD := ctx.Table[imgNr].Object.(types.StreamDict)
+		imgSD.Update("SMask", maskRef)
+		ctx.Table[imgNr].Object = imgSD
+		cloneSD := imgSD.Clone().(types.StreamDict)
+		cloneRef, err := ctx.IndRefForNewObject(cloneSD)
+		if err != nil {
+			t.Fatal(err)
+		}
+		page, _, _, err := ctx.PageDict(context.Background(), 1, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		page.Update("Contents", ctmTestStream(t, ctx, "q 72 0 0 72 0 0 cm /Im0 Do /Im1 Do Q", nil))
+		page.Update("Resources", types.Dict{"XObject": types.Dict{"Im0": *types.NewIndirectRef(imgNr, 0), "Im1": *cloneRef}})
+
+		jobs, _, _, _ := collectImageJobs(ctx)
+		if len(jobs) != 2 {
+			t.Fatalf("expected 2 jobs, got %d", len(jobs))
+		}
+		for _, j := range jobs {
+			if j.canResizeSMask {
+				t.Fatalf("shared SMask must not be resized: %+v", j)
+			}
+		}
+	})
 }

@@ -1058,3 +1058,41 @@ test("runSeparateBatchCompression: early overflow does not starve subsequent fil
   assert.ok(stage1Budgets.get("/out/사진2.pdf") > 3 * MB, `f2 was starved: ${stage1Budgets.get("/out/사진2.pdf")}`);
   assert.ok(stage1Budgets.get("/out/사진3.pdf") > 3 * MB, `f3 was starved: ${stage1Budgets.get("/out/사진3.pdf")}`);
 });
+
+test("runSeparateBatchCompression: compactMode forwards sentinel target -2 to compressSingle", async () => {
+  const files = [
+    makeItem("a", "파일A.pdf", 2 * MB),
+    makeItem("b", "파일B.pdf", 3 * MB),
+  ];
+  const passedTargets = [];
+  const { rasterizer } = createFakeRasterizer();
+  await batchRunner.runSeparateBatchCompression({
+    files,
+    outputDir: "/out",
+    resolveOutputPath: (name) => `/out/${name}`,
+    totalSafeBytes: 4_980_736,
+    compactMode: true,
+    compactTargetSentinel: -2,
+    backend: {
+      async compressSingle(_inputPath, savePath, targetBytes) {
+        passedTargets.push(targetBytes);
+        return {
+          outputPath: savePath,
+          originalSize: 2 * MB,
+          compressedSize: 900_000,
+          targetBytes: 4_980_736,
+          pageCount: 2,
+          needsRasterFallback: false,
+        };
+      },
+      async planRasterPages() { return null; },
+      async prepareMergedForRaster() { return "blob:src"; },
+      async saveSelectiveRasterPDF() { return { saved: false }; },
+      async saveRasterizedPDF() { throw new Error("unexpected"); },
+      async commitCandidate() {},
+      async discardCandidate() {},
+    },
+    rasterizer,
+  });
+  assert.deepEqual(passedTargets, [-2, -2]);
+});

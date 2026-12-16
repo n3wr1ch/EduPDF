@@ -383,6 +383,19 @@ func optimizePDFPassesSampled(
 	onProgress ProgressFunc,
 	writePass func(name string, spec passSpec, results []encodedImageResult) (passCandidate, bool),
 ) (passCandidate, int, bool) {
+	return optimizePDFPassesSampledWithCompact(jobs, passes, nonImageOverhead, targetBytes, margin, false, onProgress, writePass)
+}
+
+func optimizePDFPassesSampledWithCompact(
+	jobs []imageJob,
+	passes []passSpec,
+	nonImageOverhead *int64,
+	targetBytes int64,
+	margin int64,
+	compactMode bool,
+	onProgress ProgressFunc,
+	writePass func(name string, spec passSpec, results []encodedImageResult) (passCandidate, bool),
+) (passCandidate, int, bool) {
 	plan, ok := buildStratifiedSample(jobs)
 	if !ok {
 		return passCandidate{}, 0, false
@@ -431,7 +444,7 @@ func optimizePDFPassesSampled(
 	chosenSampleRes := perPassSamples[fitIdx]
 
 	// Sample-guided quality refinement: recover unused budget even on huge documents!
-	if fitIdx > 0 && *nonImageOverhead+chosenPredImg < targetBytes*92/100 {
+	if !compactMode && fitIdx > 0 && *nonImageOverhead+chosenPredImg < targetBytes*92/100 {
 		reportProgress(onProgress, 30, "표본 기반 세부 화질 최적화 중...")
 		refineSample := func(dpi, lo, hi int, seedQ int, seedTotal int64) (passSpec, int64, []encodedImageResult, bool) {
 			var bestSpec passSpec

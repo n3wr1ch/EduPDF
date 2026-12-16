@@ -126,7 +126,8 @@ interface ProgressState {
   message: string;
 }
 
-type TargetMode = "general" | "poomui";
+const TARGET_COMPACT_MODE = -2;
+type TargetMode = "general" | "poomui" | "compact";
 
 export type CompressionOutcome = { excludedCount: number } & (
   | { kind: "single"; mode: TargetMode; inputPaths: string[]; result: pdfcomp.CompressResult }
@@ -160,6 +161,7 @@ export interface TargetPreset {
   safeLabel: string;
   limitBytes: number;
   safeBytes: number;
+  requestTargetBytes: number;
   rasterTargetBytes: number;
   fileSuffix: string;
   mergedDefaultName: string;
@@ -175,6 +177,7 @@ const TARGET_PRESETS: Record<TargetMode, TargetPreset> = {
     safeLabel: "9.5MiB",
     limitBytes: 10_000_000,
     safeBytes: 9_961_472,
+    requestTargetBytes: 9_961_472,
     rasterTargetBytes: 9_200_000,
     fileSuffix: "_에듀PDF.pdf",
     mergedDefaultName: "에듀PDF_병합최적화.pdf",
@@ -188,10 +191,25 @@ const TARGET_PRESETS: Record<TargetMode, TargetPreset> = {
     safeLabel: "4.75MiB",
     limitBytes: 5_000_000,
     safeBytes: 4_980_736,
+    requestTargetBytes: 4_980_736,
     rasterTargetBytes: 4_450_000,
     fileSuffix: "_품의용.pdf",
     mergedDefaultName: "에듀PDF_품의용_병합.pdf",
     batchZipName: "에듀PDF_품의용_개별최적화.zip",
+  },
+  compact: {
+    mode: "compact",
+    label: "초경량",
+    badgeLabel: "최소 용량",
+    limitLabel: "5MB",
+    safeLabel: "4.75MiB",
+    limitBytes: 5_000_000,
+    safeBytes: 4_980_736,
+    requestTargetBytes: TARGET_COMPACT_MODE,
+    rasterTargetBytes: 3_600_000,
+    fileSuffix: "_초경량.pdf",
+    mergedDefaultName: "에듀PDF_초경량_병합.pdf",
+    batchZipName: "에듀PDF_초경량_개별최적화.zip",
   },
 };
 
@@ -625,10 +643,6 @@ export default function App() {
     () => files.reduce((acc, f) => acc + f.size, 0),
     [files],
   );
-  const totalPages = useMemo(
-    () => files.reduce((acc, f) => acc + f.pageCount, 0),
-    [files],
-  );
   const plannedBatchNames = useMemo(() => planBatchOutputNames(files), [files]);
   const isSeparateMulti = outputMode === "separate" && files.length > 1;
 
@@ -811,6 +825,8 @@ export default function App() {
           outputNames,
           resolveOutputPath: (_name, idx) => batchPlan.outputPaths[idx],
           totalSafeBytes: preset.safeBytes,
+          compactMode: preset.mode === "compact",
+          compactTargetSentinel: TARGET_COMPACT_MODE,
           targetLabel: preset.limitLabel,
           rasterSafetyRatio: preset.rasterTargetBytes / preset.safeBytes,
           backend: {
@@ -873,7 +889,7 @@ export default function App() {
         message: `${preset.label}(${preset.badgeLabel}) 최적화 준비 중...`,
       });
 
-      let result = await backend.compressAndMerge(inputPaths, savePath, preset.safeBytes);
+      let result = await backend.compressAndMerge(inputPaths, savePath, preset.requestTargetBytes);
       if (runId !== compressionRunIdRef.current || controller.signal.aborted) return;
 
       if (result.needsRasterFallback) {
@@ -973,7 +989,7 @@ export default function App() {
             singleOutcome.result.outputPath,
             TARGET_PRESETS[singleOutcome.mode].safeBytes,
           )
-        : await backend.createPreview(files.map((f) => f.path), activePreset.safeBytes);
+        : await backend.createPreview(files.map((f) => f.path), activePreset.requestTargetBytes);
       if (request !== previewReqIdRef.current) {
         await backend.cleanupPreview();
         return;
@@ -1093,8 +1109,6 @@ export default function App() {
   const resultWarning = resultBytes >= resultPreset.limitBytes
     ? `${batchResult ? "총합" : "첨부 용량"} ${resultPreset.limitLabel} 이상`
     : "첨부 전 용량을 확인하세요";
-  const isOverSafeTarget = totalOriginalSize > activePreset.safeBytes;
-  const isOverHardLimit = totalOriginalSize >= activePreset.limitBytes;
   const isFileQueueView = !isCompressing && !lastOutcome && files.length > 0;
   const isEmbed = useMemo(
     () =>
@@ -1619,11 +1633,11 @@ export default function App() {
                 <fieldset>
                   <legend>첨부 용량</legend>
                   <div>
-                    {(["general", "poomui"] as const).map(mode => (
+                    {(["general", "poomui", "compact"] as const).map(mode => (
                       <label key={mode}>
                         <input type="radio" name="limit" value={mode} checked={targetMode === mode}
                           onChange={() => { invalidatePreview(); setTargetMode(mode); }} />
-                        <span><Check />{mode === "general" ? "일반" : "품의"} {TARGET_PRESETS[mode].limitLabel}</span>
+                        <span><Check />{mode === "general" ? "일반 10MB" : mode === "poomui" ? "품의 5MB" : "초경량"}</span>
                       </label>
                     ))}
                   </div>
@@ -1656,8 +1670,12 @@ export default function App() {
                     <p className="desktop-hint">
                       <Info size={16} />
                       {outputMode === "separate"
-                        ? `파일마다 PDF로 저장하고 총합 ${activePreset.limitLabel} 미만을 목표로 압축합니다.`
-                        : `여러 파일을 목록 순서대로 합쳐 ${activePreset.limitLabel} 미만을 목표로 압축합니다.`}
+                        ? activePreset.mode === "compact"
+                          ? "파일마다 PDF로 저장하고 읽기 좋은 수준에서 용량을 최대한 줄입니다."
+                          : `파일마다 PDF로 저장하고 총합 ${activePreset.limitLabel} 미만을 목표로 압축합니다.`
+                        : activePreset.mode === "compact"
+                          ? "여러 파일을 목록 순서대로 합쳐 읽기 좋은 수준에서 용량을 최대한 줄입니다."
+                          : `여러 파일을 목록 순서대로 합쳐 ${activePreset.limitLabel} 미만을 목표로 압축합니다.`}
                     </p>
                   ) : (
                     <button type="button" onClick={loadExamples} disabled={loadingExamples} className="web-example"
@@ -1672,13 +1690,9 @@ export default function App() {
               ) : (
                 /* STATE 4: File Queue Ready */
                 <div className={isDesktop ? "desktop-queue" : isEmbed ? "flex flex-col flex-1 min-h-0" : "flex flex-col min-h-0"}>
-                  <div className={`queue-head flex items-center justify-between ${isEmbed ? "mb-2" : "mb-3"} shrink-0`}>
-                    {isDesktop && (
-                      <>
-                        <h2>선택한 파일 {files.length}개</h2>
-                        <span>파일을 끌어 추가할 수 있어요</span>
-                      </>
-                    )}
+                  <div className="queue-head flex items-center justify-between shrink-0">
+                    <h2>선택한 파일 {files.length}개</h2>
+                    <span>파일을 끌어 추가할 수 있어요</span>
                     <button
                       type="button"
                       onClick={handleSelectFiles}
@@ -1696,7 +1710,7 @@ export default function App() {
                     </button>
                   </div>
 
-                  <div className={`file-list min-h-0 ${isDesktop ? "" : isEmbed ? "flex-1 space-y-1.5" : "space-y-2"} overflow-y-auto pr-1 custom-scrollbar`}>
+                  <div className="file-list min-h-0 overflow-y-auto custom-scrollbar">
                     {files.map((fileObj, idx) => (
                       <div
                         key={fileObj.id}
@@ -1725,7 +1739,7 @@ export default function App() {
                         className={`group flex items-center justify-between ${isEmbed ? "px-3 py-2" : "p-3"} rounded-xl border border-slate-200/70 bg-slate-50/60 hover:bg-white hover:border-indigo-200 hover:shadow-xs transition-all`}
                       >
                         <div className="file-info flex items-center gap-3 min-w-0">
-                          {isDesktop && !isSeparateMulti && files.length > 1 && <GripVertical size={18} className="grip" />}
+                          {!isSeparateMulti && files.length > 1 && <GripVertical size={18} className="grip" />}
                           <span className="w-6 h-6 rounded-lg bg-slate-200/80 text-slate-700 text-xs font-bold flex items-center justify-center shrink-0 tabular-nums">
                             {idx + 1}
                           </span>
@@ -1754,20 +1768,13 @@ export default function App() {
                               )}
                             </div>
                             <p className="text-xs text-slate-500 tabular-nums">
-                              {isDesktop ? (fileObj.kind === "image" ? "사진 · A4 1쪽" : `PDF · ${fileObj.pageCount}쪽`) : (
-                                <>
-                                  {formatSize(fileObj.size)} ·{" "}
-                                  {fileObj.kind === "image" ? "이미지 (A4 1페이지)" : `${fileObj.pageCount}페이지`}
-                                </>
-                              )}
+                              {fileObj.kind === "image" ? "사진 · A4 1쪽" : `PDF · ${fileObj.pageCount}쪽`}
                             </p>
                           </div>
                         </div>
 
                         <div className="file-controls flex items-center gap-1 shrink-0 ml-2">
-                          {isDesktop && (
-                            <span className="desktop-bytes">{displaySize(fileObj.size, { preset: activePreset, formatSize })}</span>
-                          )}
+                          <span className="desktop-bytes">{displaySize(fileObj.size, { preset: activePreset, formatSize })}</span>
                           {files.length > 1 && !isSeparateMulti && (
                             <>
                               <Button
@@ -1806,59 +1813,15 @@ export default function App() {
                     ))}
                   </div>
 
-                  {isDesktop ? (
-                    <DesktopCapacity bytes={totalOriginalSize} preset={activePreset} formatSize={formatSize} separate={isSeparateMulti} />
-                  ) : (
-                    <>
-                      <div className={`file-total ${isEmbed ? "mt-2.5 px-3 py-2.5" : "mt-4 p-3.5"} rounded-xl bg-slate-50 border border-slate-200/70 flex items-center justify-between gap-3 shrink-0`}>
-                        <div className="text-xs text-slate-600 tabular-nums">
-                          {isSeparateMulti ? (
-                            <>
-                              총 <span className="font-bold text-slate-800">{files.length}개 파일</span> ({totalPages}페이지) · 원본{" "}
-                              <span className="font-bold text-slate-800">{formatSize(totalOriginalSize)}</span>
-                            </>
-                          ) : (
-                            <>
-                              총 <span className="font-bold text-slate-800">{totalPages}페이지</span> · 원본{" "}
-                              <span className="font-bold text-slate-800">{formatSize(totalOriginalSize)}</span>
-                            </>
-                          )}
-                        </div>
-                        <span
-                          className={`text-xs font-semibold px-2.5 py-1 rounded-full ${
-                            isOverSafeTarget
-                              ? "bg-amber-100/80 text-amber-800"
-                              : "bg-emerald-100/80 text-emerald-800"
-                          }`}
-                        >
-                          {isSeparateMulti
-                            ? isOverHardLimit
-                              ? `총합 ${activePreset.limitLabel} 초과 → 개별 파일 총합 ${activePreset.safeLabel} 이하로 자동 압축`
-                              : isOverSafeTarget
-                                ? `총합 ${activePreset.limitLabel} 근접 → 개별 파일 총합 ${activePreset.safeLabel} 이하로 안전 압축`
-                                : `총합 ${activePreset.limitLabel} 미만 · 파일명 유지 경량 최적화`
-                            : isOverHardLimit
-                              ? `${activePreset.limitLabel} 초과 → ${activePreset.safeLabel} 이하로 자동 압축`
-                              : isOverSafeTarget
-                                ? `${activePreset.limitLabel} 근접 → ${activePreset.safeLabel} 이하로 안전 압축`
-                                : `이미 ${activePreset.limitLabel} 미만 · 병합 및 경량 최적화`}
-                        </span>
-                      </div>
-
-                      <div className="file-meter" aria-hidden="true">
-                        <div style={{ width: `${Math.min(100, totalOriginalSize / activePreset.limitBytes * 100)}%`,
-                          background: isOverSafeTarget ? "#bc670e" : "#4a49da" }} />
-                      </div>
-                    </>
-                  )}
+                  <DesktopCapacity bytes={totalOriginalSize} preset={activePreset} formatSize={formatSize} separate={isSeparateMulti} />
                   {!isDesktop && totalOriginalSize > 100_000_000 && (
-                    <div className="mt-2.5 px-3 py-2 rounded-xl bg-amber-50/80 border border-amber-200/70 text-[11px] text-amber-800 shrink-0">
+                    <div className="mb-2.5 px-3 py-2 rounded-xl bg-amber-50/80 border border-amber-200/70 text-[11px] text-amber-800 shrink-0">
                       100MB 이상 대용량 문서는 브라우저 메모리 한계로 느릴 수 있습니다. 대용량·다중 작업은 Windows 앱을 권장합니다.
                     </div>
                   )}
 
                   {/* Action Buttons */}
-                  <div className={`queue-actions ${isEmbed ? "mt-2.5" : "mt-4"} flex gap-3 shrink-0`}>
+                  <div className="queue-actions flex gap-3 shrink-0">
                     {!isSeparateMulti && (
                       <Button
                         variant="outline"
@@ -1877,9 +1840,11 @@ export default function App() {
 
                     <Button
                       className={`flex-1 ${isEmbed ? "h-11" : "h-12"} rounded-xl text-white shadow-lg font-semibold gap-2 text-sm ${
-                        targetMode === "poomui"
-                          ? "bg-gradient-to-r from-violet-600 to-purple-600 hover:from-violet-700 hover:to-purple-700 shadow-violet-500/25"
-                          : "bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 shadow-indigo-500/25"
+                        targetMode === "compact"
+                          ? "bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 shadow-emerald-500/25"
+                          : targetMode === "poomui"
+                            ? "bg-gradient-to-r from-violet-600 to-purple-600 hover:from-violet-700 hover:to-purple-700 shadow-violet-500/25"
+                            : "bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 shadow-indigo-500/25"
                       }`}
                       disabled={isPreviewLoading || isCompressing}
                       onClick={startCompression}
@@ -1887,7 +1852,9 @@ export default function App() {
                       {isDesktop ? <Save /> : <Sparkles className="w-4 h-4" />}
                       {isDesktop
                         ? (isSeparateMulti ? `PDF ${files.length}개로 압축 저장` : "PDF로 압축 저장")
-                        : `${isSeparateMulti ? "총합 " : ""}${activePreset.limitLabel} 미만으로 압축하기`}
+                        : activePreset.mode === "compact"
+                          ? `${isSeparateMulti ? "개별 " : ""}초경량으로 압축하기`
+                          : `${isSeparateMulti ? "총합 " : ""}${activePreset.limitLabel} 미만으로 압축하기`}
                     </Button>
                   </div>
                 </div>

@@ -91,6 +91,7 @@ func MergeBytes(inputs []MemoryInput) ([]byte, error) {
 
 // CompressBytesWithTarget merges inputs (if >1) and optimizes under targetBytes entirely in memory.
 func CompressBytesWithTarget(inputs []MemoryInput, targetBytes int64, onProgress ProgressFunc) ([]byte, *CompressResult, error) {
+	compactMode := IsCompactMode(targetBytes)
 	targetBytes = ResolveTargetBytes(targetBytes)
 	if len(inputs) == 0 {
 		return nil, nil, fmt.Errorf("입력 PDF 파일이 없습니다")
@@ -124,6 +125,7 @@ func CompressBytesWithTarget(inputs []MemoryInput, targetBytes int64, onProgress
 	best, passesRun := optimizePDFPasses(
 		srcSize,
 		targetBytes,
+		compactMode,
 		onProgress,
 		func() (*model.Context, error) {
 			c, err := readPDFContextBytes(srcBytes)

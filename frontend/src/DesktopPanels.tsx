@@ -60,8 +60,7 @@ export function DesktopCapacity(props: SizeProps & { bytes: number; separate: bo
           원본 합계 <strong>{displaySize(bytes, props)}</strong>
         </span>
         <b>
-          {preset.label} · {separate ? "총합 " : ""}
-          {preset.limitLabel} 미만
+          {preset.label} · {preset.mode === "compact" ? "최소 용량" : `${separate ? "총합 " : ""}${preset.limitLabel} 미만`}
         </b>
       </div>
       <div className="capacity-track" aria-hidden="true">
@@ -83,6 +82,8 @@ export function DesktopCapacity(props: SizeProps & { bytes: number; separate: bo
             여유를 두고 {separate && "총합 "}
             {safeTarget(preset)}를 목표로 압축합니다.
           </>
+        ) : preset.mode === "compact" ? (
+          "이미 기준 미만이어도 읽기 좋은 수준에서 용량을 최대한 줄입니다."
         ) : (
           "이미 기준 미만입니다. 화질을 우선해 최적화합니다."
         )}

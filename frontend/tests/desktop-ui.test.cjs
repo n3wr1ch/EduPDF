@@ -75,3 +75,27 @@ test("Desktop hides input reuse after overwriting the source and reports a size 
   app.click("새 작업");
   assert.deepEqual(app.names(), []);
 });
+
+test("Desktop compact mode passes sentinel -2 and displays compact capacity message", async () => {
+  const seenTargets = [];
+  const app = mount({
+    CompressAndMerge: async (_, outputPath, target) => {
+      seenTargets.push(target);
+      return { originalSize: 3_000_000, compressedSize: 1_200_000, outputPath, pageCount: 2 };
+    },
+  });
+  const task = app.drop("공문.pdf");
+  const result = inspection("공문.pdf");
+  result.files[0].size = 3_000_000;
+  app.finish("공문.pdf", result);
+  await task;
+  app.choose("limit", "compact");
+  assert.match(app.text(), /초경량\s*·\s*최소 용량/);
+  assert.match(app.text(), /읽기 좋은 수준에서 용량을 최대한 줄입니다/);
+  const saving = app.save();
+  app.closeSave("초경량결과.pdf");
+  await saving;
+  assert.deepEqual(seenTargets, [-2]);
+  assert.match(app.text(), /초경량\s*·/);
+  assert.match(app.text(), /60% 감소/);
+});

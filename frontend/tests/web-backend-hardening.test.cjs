@@ -3299,7 +3299,7 @@ test("WebOptionsChangeTheQueuedTargetAndKeepFileOrder", async () => {
   const f = pdfJsAssetFixture(() => false, url => pdfJsStub(url));
   const app = mount({}, {}, { isDesktop: false, inspectBrowserFiles: f.backend.inspectBrowserFiles });
   const options = name => app.elements().filter(n => n.type === "input" && n.props.name === name);
-  assert.deepEqual(options("limit").map(n => n.props.checked), [true, false]);
+  assert.deepEqual(options("limit").map(n => n.props.checked), [true, false, false]);
   options("limit")[1].props.onChange();
   app.webDrop([file("first.pdf", 1), file("second.pdf", 2)]);
   await flush(20);
@@ -3308,6 +3308,8 @@ test("WebOptionsChangeTheQueuedTargetAndKeepFileOrder", async () => {
   options("output")[1].props.onChange();
   assert.match(app.text(), /총합 5MB 미만으로 압축하기/);
   assert.doesNotMatch(app.text(), /내 문서 미리보기/);
+  options("limit")[2].props.onChange();
+  assert.match(app.text(), /개별 초경량으로 압축하기/);
   options("limit")[0].props.onChange();
   assert.match(app.text(), /총합 10MB 미만으로 압축하기/);
   assert.deepEqual(app.names(), ["first.pdf", "second.pdf"]);

@@ -7,6 +7,12 @@
   gap: 8px;
 }
 .web-app {
+  --accent-ink: #4947d6;
+  --line: #dce3f1;
+  --muted: #53647f;
+  --action-height: 46px;
+  color: #15223c;
+  font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
   word-break: keep-all;
   overflow-wrap: anywhere;
@@ -34,7 +40,7 @@
 }
 .web-options {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
   gap: 18px;
   margin: 0 0 20px;
 }
@@ -61,9 +67,11 @@
   justify-content: center;
   gap: 4px;
   min-height: 39px;
+  padding: 0 6px;
   font-weight: 580;
   color: #53617a;
   font-size: 14px;
+  white-space: nowrap;
   border-radius: 8px;
   border: 1px solid transparent;
 }
@@ -199,21 +207,104 @@
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+.web-app .queue-head {
+  margin-bottom: 9px;
+  gap: 10px;
+}
+.web-app .queue-head h2 {
+  font-size: 15px;
+  font-weight: 730;
+  color: #15223c;
+  white-space: nowrap;
+}
+.web-app .queue-head span {
+  font-size: 13px;
+  color: var(--muted);
+  margin-right: auto;
+  white-space: nowrap;
+}
+.web-app .queue-head button {
+  font-size: 13px;
+  min-height: 34px;
+}
+.web-app .queue-head button:last-child {
+  color: var(--muted);
+  padding-right: 0;
+}
+.web-app .queue-head button:last-child:hover {
+  color: #be3030;
+}
 .web-app .file-list {
   max-height: 280px;
   flex: auto;
-  padding: 3px;
+  padding: 0;
+  border-top: 1px solid var(--line);
+}
+.web-app .file-list > div {
+  margin: 0;
+  padding: 7px 2px;
+  min-height: 56px;
+  border: 0;
+  border-bottom: 1px solid #e4e9f4;
+  box-shadow: none;
+  background: white;
+  border-radius: 0;
+  gap: 6px;
+}
+.web-app .file-list > div:hover {
+  background: #f9faff;
 }
 .web-app .file-list > [draggable="true"] {
   cursor: grab;
 }
-.web-app .file-list button {
-  width: 36px;
-  height: 40px;
-  color: #54617a;
+.web-app .file-list > [data-drop] {
+  background: #eeefff;
+  box-shadow: inset 0 0 0 2px #b3b5fc;
 }
-.web-app .file-list p.truncate {
+.web-app .file-info {
+  gap: 10px;
+}
+.web-app .file-info > span {
+  background: none;
+  width: auto;
+  min-width: 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.web-app .file-type {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 36px;
+  background: white;
+  border: 1.5px solid #c6cfe3;
+  border-radius: 4px;
+  color: #697b99;
+  padding: 0 0 9px;
+}
+.web-app .file-type::after {
+  content: attr(data-type);
+  position: absolute;
+  bottom: 3px;
+  left: -3px;
+  color: white;
+  background: #ce373f;
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0;
+  line-height: 15px;
+  padding: 0 3px;
+  border-radius: 3px;
+}
+.web-app .file-type[data-type="IMG"]::after {
+  background: #4165c4;
+}
+.web-app .file-list p.truncate,
+.web-app .file-name p {
   font-size: 14px;
+  font-weight: 650;
 }
 .web-app .file-name {
   flex-wrap: wrap;
@@ -222,29 +313,70 @@
   max-width: 100%;
   display: block;
 }
-.web-app .file-total,
-.web-app .file-list > div {
-  gap: 6px;
+.web-app .file-name + p {
+  font-size: 12.5px;
+  color: var(--muted);
+  margin-top: 2px;
 }
-.web-app .file-total {
-  flex-wrap: wrap;
-  border-radius: 12px 12px 0 0;
+.web-app .desktop-bytes {
+  margin-right: 8px;
 }
-.file-meter {
-  height: 5px;
-  border-radius: 0 0 8px 8px;
-  background: #e7eaf5;
-  overflow: hidden;
+.web-app .file-controls button {
+  width: 34px;
+  height: 36px;
+  color: var(--muted);
 }
-.file-meter div {
-  height: 100%;
+.web-app .file-controls button:hover {
+  color: var(--accent-ink);
 }
-.web-app .queue-actions,
-.web-app .web-result {
-  padding: 4px;
+.web-app .file-controls button:last-child:hover {
+  color: #b61c31;
 }
 .web-app .file-list button:focus-visible {
   outline-offset: -3px;
+}
+.web-app .desktop-capacity {
+  padding: 12px 0 14px;
+}
+.web-app .queue-actions {
+  display: flex;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+}
+.web-app .queue-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 1px solid #ccd7ef;
+  background: white;
+  color: #263754;
+  font-size: 15px;
+  font-weight: 630;
+  border-radius: 11px;
+  height: var(--action-height);
+  padding: 0 16px;
+  box-shadow: 0 2px 4px #0d1d3f06;
+}
+.web-app .queue-actions button:hover {
+  background: #f4f6ff;
+  color: #3430bf;
+}
+.web-app .queue-actions button:last-child {
+  flex: 1;
+  background: var(--accent-ink);
+  border-color: transparent;
+  color: white;
+  font-size: 15px;
+  box-shadow: 0 3px 9px #4441c526;
+}
+.web-app .queue-actions button:last-child:hover {
+  background: #3734b9;
+  color: white;
+}
+.web-app .web-result {
+  padding: 4px;
 }
 .web-app .batch-list button {
   min-height: 38px;
@@ -284,8 +416,15 @@
     font-size: 13px;
     gap: 2px;
   }
+  .web-app .queue-head span {
+    display: none;
+  }
+  .web-app .queue-head h2 {
+    margin-right: auto;
+    font-size: 14px;
+  }
   .web-app .file-list > div {
-    padding: 7px;
+    padding: 7px 2px;
     flex-wrap: wrap;
   }
   .web-app .file-info {
@@ -297,6 +436,14 @@
   }
   .web-app .file-controls {
     margin-left: auto;
+  }
+  .web-app .desktop-bytes {
+    margin-right: 4px;
+    font-size: 13px;
+  }
+  .web-app .capacity-title {
+    flex-wrap: wrap;
+    gap: 4px;
   }
   .web-app .queue-actions {
     flex-direction: column-reverse;
