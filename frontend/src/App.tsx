@@ -1117,8 +1117,8 @@ export default function App() {
     <a className="web-pdf-link" href={TOKTOK_PDF_URL} target="_blank" rel="noopener noreferrer">
       <img src="toktok-pdf.svg" width="30" height="30" alt="" />
       <span>
-        <strong>톡톡PDF에서 {lastOutcome ? pdfAction : "페이지 편집하기"} <ExternalLink size={14} aria-hidden="true" /></strong>
-        {lastOutcome ? "PDF를 저장한 뒤 새 탭에서 직접 선택하세요." : "새 탭에서 페이지를 나누거나 회전할 수 있어요."}
+        <strong>톡톡PDF에서 페이지 편집하기 <ExternalLink size={14} aria-hidden="true" /></strong>
+        새 탭에서 페이지를 나누거나 회전할 수 있어요.
       </span>
     </a>
   );
@@ -1479,7 +1479,6 @@ export default function App() {
               <p className="mt-2 text-center text-[11px] text-slate-400">
                 새 작업을 시작하기 전에 결과를 다운로드하세요.
               </p>
-              {pdfLink}
             </div>
           ) : batchResult ? (
             <div role="region" aria-label="변환 결과" className="web-result py-1.5 flex flex-col">
@@ -1613,7 +1612,6 @@ export default function App() {
               <p className="mt-2 text-center text-[11px] text-slate-400">
                 새 작업을 시작하기 전에 결과를 다운로드하세요.
               </p>
-              {pdfLink}
             </div>
           ) : (
             <div className={isDesktop ? "desktop-form" : isEmbed ? "flex flex-col flex-1 min-h-0" : "flex flex-col min-h-0"}>

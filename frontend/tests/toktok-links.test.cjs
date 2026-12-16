@@ -10,12 +10,12 @@ async function addFile(app, name) {
   await pending;
 }
 
-test("Web links open a fresh tab without document data and only suggest splitting at the attachment limit", async () => {
-  for (const [limit, bytes, pages, action] of [
-    [10, 9_999_999, 3, "필요한 쪽만 추출하기"],
-    [10, 10_000_000, 3, "페이지 나누기"],
-    [5, 5_000_000, 3, "페이지 나누기"],
-    [5, 5_000_001, 1, "이미지로 저장하기"],
+test("Web completion screen omits the redundant bottom TalkTalk PDF banner while standalone start keeps its link", async () => {
+  for (const [limit, bytes, pages] of [
+    [10, 9_999_999, 3],
+    [10, 10_000_000, 3],
+    [5, 5_000_000, 3],
+    [5, 5_000_001, 1],
   ]) {
     const app = mount({}, {}, {
       isDesktop: false,
@@ -25,21 +25,22 @@ test("Web links open a fresh tab without document data and only suggest splittin
     });
     const link = () => app.elements().find(n => n.type === "a" && n.props.href === pdfUrl);
     assert.ok(link());
+    assert.equal(link().props.target, "_blank");
+    assert.equal(link().props.rel, "noopener noreferrer");
     await addFile(app, "비공개.pdf");
     assert.equal(link(), undefined);
     app.choose("limit", limit === 5 ? "poomui" : "general");
     const saving = app.click(`${limit}MB 미만으로 압축하기`);
     app.closeSave("비공개_결과.pdf");
     await saving;
-    assert.equal(link().props.target, "_blank");
-    assert.equal(link().props.rel, "noopener noreferrer");
-    assert.ok(app.text().includes(action));
+    assert.equal(link(), undefined);
+    assert.doesNotMatch(app.text(), /톡톡PDF/);
     assert.equal(app.text().includes(`첨부 용량 ${limit}MB 이상`), bytes >= limit * 1_000_000);
     assert.match(app.text(), /PDF 다운로드/);
   }
 });
 
-test("Separate output suggests editing the individual PDFs and keeps the ZIP download", async () => {
+test("Separate web output omits the bottom TalkTalk PDF banner and keeps the ZIP download", async () => {
   const app = mount({}, {}, { isDesktop: false });
   await addFile(app, "A.pdf");
   await addFile(app, "B.pdf");
@@ -48,8 +49,8 @@ test("Separate output suggests editing the individual PDFs and keeps the ZIP dow
   app.closeSaveDir("output");
   await saving;
   assert.match(app.text(), /전체 ZIP 다운로드/);
-  assert.match(app.text(), /이미지로 저장하기/);
-  assert.ok(app.elements().some(n => n.type === "a" && n.props.href === pdfUrl));
+  assert.doesNotMatch(app.text(), /톡톡PDF/);
+  assert.equal(app.elements().some(n => n.type === "a" && n.props.href === pdfUrl), false);
 });
 
 test("Desktop opens only the requested public URL and keeps the saved result", async () => {
